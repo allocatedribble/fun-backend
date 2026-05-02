@@ -14,8 +14,10 @@ in-memory account flow is a development scaffold only.
 - Prefer pseudonymous subject IDs over reusable public identifiers.
 - Do not log passwords, auth tickets, session tokens, raw emails, profile
   images, IP addresses, or private user content.
-- Password storage must move to a reviewed memory-hard verifier such as
-  Argon2id before production.
+- Password storage and verification uses the Rust `argon2` crate with Argon2id
+  PHC password verifiers and per-account salts.
+- Any future encryption key establishment must use hybrid X25519 + ML-KEM-768
+  through the Rust `aws-lc-rs` crate.
 - Tickets must stay short-lived, scoped, audience-bound, revocable, and stored
   hashed when persistence is added.
 - Hosted web traffic must use HTTPS with a current strong TLS configuration

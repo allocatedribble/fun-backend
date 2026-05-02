@@ -5,9 +5,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use argon2::{
+    Argon2,
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
+};
 use salvo::{http::StatusCode, prelude::*, serve_static::StaticDir};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -18,7 +21,7 @@ struct AccountRecord {
     id: Uuid,
     email: String,
     display_name: String,
-    password_hash: String,
+    password_verifier: String,
     avatar_url: String,
 }
 
@@ -132,13 +135,26 @@ async fn register_account(req: &mut Request, res: &mut Response) {
         return;
     }
 
+    let password_verifier = match password_verifier(&payload.password) {
+        Ok(verifier) => verifier,
+        Err(_) => {
+            render_error(
+                res,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "password_verifier_failed",
+                "Could not prepare the password verifier.",
+            );
+            return;
+        }
+    };
+
     let account = AccountRecord {
         id: Uuid::new_v4(),
         email: email.clone(),
         display_name: payload
             .display_name
             .unwrap_or_else(|| display_name_from_email(&email)),
-        password_hash: password_hash(&payload.password),
+        password_verifier,
         avatar_url: avatar_data_url(&email),
     };
 
@@ -181,7 +197,7 @@ async fn login_account(req: &mut Request, res: &mut Response) {
         return;
     };
 
-    if account.password_hash != password_hash(&payload.password) {
+    if !verify_password(&payload.password, &account.password_verifier) {
         render_error(
             res,
             StatusCode::UNAUTHORIZED,
@@ -362,12 +378,20 @@ fn display_name_from_email(email: &str) -> String {
         .replace(['.', '_', '-'], " ")
 }
 
-fn password_hash(password: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"fun-backend-v1:");
-    hasher.update(password.as_bytes());
-    let digest = hasher.finalize();
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+fn password_verifier(password: &str) -> Result<String, argon2::password_hash::Error> {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+}
+
+fn verify_password(password: &str, verifier: &str) -> bool {
+    let Ok(parsed_hash) = PasswordHash::new(verifier) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed_hash)
+        .is_ok()
 }
 
 fn avatar_data_url(seed: &str) -> String {
@@ -390,4 +414,26 @@ fn unix_ms() -> u64 {
         .unwrap_or_default()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{password_verifier, verify_password};
+
+    #[test]
+    fn password_verifiers_use_argon2id_and_per_account_salts() {
+        let first = password_verifier("correct horse battery staple").unwrap();
+        let second = password_verifier("correct horse battery staple").unwrap();
+
+        assert!(first.starts_with("$argon2id$"));
+        assert!(second.starts_with("$argon2id$"));
+        assert_ne!(first, second);
+        assert!(verify_password("correct horse battery staple", &first));
+        assert!(!verify_password("wrong password", &first));
+    }
+
+    #[test]
+    fn malformed_password_verifiers_are_rejected() {
+        assert!(!verify_password("password", "fun-backend-v1:legacy-sha256"));
+    }
 }
