@@ -1,0 +1,161 @@
+:root {
+  color: #d9e2e8;
+  background: #080b0e;
+  font-family:
+    Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+    sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+.account-page {
+  display: grid;
+  min-height: 100vh;
+  place-items: center;
+  padding: 24px;
+  background:
+    radial-gradient(circle at 30% -10%, rgba(95, 168, 211, 0.14), transparent 34%),
+    #080b0e;
+}
+
+.account-shell {
+  display: grid;
+  grid-template-columns: minmax(0, 0.95fr) minmax(320px, 420px);
+  gap: 18px;
+  width: min(960px, 100%);
+  min-width: 0;
+}
+
+.account-copy,
+.account-card {
+  border: 1px solid rgba(138, 156, 170, 0.18);
+  border-radius: 8px;
+  background: #0d1115;
+}
+
+.account-copy {
+  display: grid;
+  align-content: end;
+  padding: clamp(24px, 5vw, 46px);
+}
+
+.account-copy span {
+  color: #d7a85b;
+  font-size: 0.75rem;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.account-copy h1 {
+  margin: 8px 0 10px;
+  color: #f3f7fa;
+  font-size: clamp(2rem, 6vw, 4.5rem);
+  line-height: 0.98;
+}
+
+.account-copy p {
+  max-width: 620px;
+  margin: 0;
+  color: #82919d;
+}
+
+.account-card {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+}
+
+.mode-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.mode-row button,
+.submit {
+  min-height: 32px;
+  border: 1px solid rgba(138, 156, 170, 0.2);
+  border-radius: 5px;
+  color: #d9e2e8;
+  background: #11171c;
+}
+
+.mode-row button.active,
+.submit {
+  border-color: rgba(215, 168, 91, 0.5);
+  color: #f3f7fa;
+  background: rgba(215, 168, 91, 0.14);
+}
+
+label {
+  display: grid;
+  gap: 5px;
+  color: #82919d;
+  font-size: 0.76rem;
+}
+
+input {
+  width: 100%;
+  min-height: 32px;
+  border: 1px solid rgba(138, 156, 170, 0.22);
+  border-radius: 5px;
+  padding: 0 9px;
+  color: #f3f7fa;
+  background: #080b0e;
+}
+
+.error {
+  margin: 0;
+  color: #d66b61;
+}
+
+.profile-card {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  min-width: 0;
+  border-top: 1px solid rgba(138, 156, 170, 0.14);
+  padding-top: 12px;
+}
+
+.profile-card img {
+  width: 42px;
+  height: 42px;
+  border-radius: 999px;
+}
+
+.profile-card div,
+.profile-card strong,
+.profile-card span,
+.profile-card small {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-card span,
+.profile-card small {
+  color: #82919d;
+  font-size: 0.76rem;
+}
+
+@media (max-width: 760px) {
+  .account-shell {
+    grid-template-columns: 1fr;
+  }
+}
