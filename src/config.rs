@@ -1,0 +1,84 @@
+use std::{collections::BTreeMap, env, net::SocketAddr};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+
+use crate::error::BackendError;
+
+const KEY_BYTES: usize = 32;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub bind_addr: SocketAddr,
+    pub public_base_url: String,
+    pub database_url: String,
+    pub token_hash_key: [u8; KEY_BYTES],
+    pub email_lookup_key: [u8; KEY_BYTES],
+    pub data_keys: BTreeMap<String, [u8; KEY_BYTES]>,
+    pub active_data_key_id: String,
+    pub dev_return_verification_token: bool,
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self, BackendError> {
+        let bind_addr = env::var("FUN_BACKEND_ADDR")
+            .unwrap_or_else(|_| "127.0.0.1:8787".to_owned())
+            .parse()
+            .map_err(|_| BackendError::Config("FUN_BACKEND_ADDR must be host:port.".to_owned()))?;
+        let public_base_url = env::var("FUN_BACKEND_PUBLIC_BASE_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:8787".to_owned());
+        let database_url = required_env("DATABASE_URL")?;
+        let token_hash_key = decode_key("FUN_BACKEND_TOKEN_HASH_KEY_BASE64")?;
+        let email_lookup_key = decode_key("FUN_BACKEND_EMAIL_LOOKUP_KEY_BASE64")?;
+        let active_data_key_id =
+            env::var("FUN_BACKEND_ACTIVE_DATA_KEY_ID").unwrap_or_else(|_| "v1".to_owned());
+        let active_key_var = format!(
+            "FUN_BACKEND_DATA_KEY_{}_BASE64",
+            active_data_key_id.to_ascii_uppercase()
+        );
+        let mut data_keys = BTreeMap::new();
+        data_keys.insert(active_data_key_id.clone(), decode_key(&active_key_var)?);
+        let dev_return_verification_token =
+            env::var("FUN_BACKEND_DEV_RETURN_VERIFICATION_TOKEN").is_ok_and(|value| value == "1");
+
+        Ok(Self {
+            bind_addr,
+            public_base_url,
+            database_url,
+            token_hash_key,
+            email_lookup_key,
+            data_keys,
+            active_data_key_id,
+            dev_return_verification_token,
+        })
+    }
+}
+
+fn required_env(name: &str) -> Result<String, BackendError> {
+    env::var(name).map_err(|_| BackendError::Config(format!("{name} is required.")))
+}
+
+fn decode_key(name: &str) -> Result<[u8; KEY_BYTES], BackendError> {
+    let encoded = required_env(name)?;
+    let decoded = STANDARD
+        .decode(encoded.as_bytes())
+        .map_err(|_| BackendError::Config(format!("{name} must be base64.")))?;
+    decoded
+        .try_into()
+        .map_err(|_| BackendError::Config(format!("{name} must decode to 32 bytes.")))
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    #[test]
+    fn fake_dev_keys_are_32_bytes() {
+        for encoded in [
+            "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+            "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=",
+            "ZnVuLWJhY2tlbmQtZGV2LWRhdGEta2V5LTAwMDAwMDE=",
+        ] {
+            assert_eq!(STANDARD.decode(encoded).unwrap().len(), 32);
+        }
+    }
+}

@@ -1,0 +1,38 @@
+use std::{sync::Arc, time::Instant};
+
+use sqlx::PgPool;
+
+use crate::{
+    config::Config, crypto::CryptoRegistry, passwords::PasswordService, tokens::LookupHasher,
+};
+
+#[derive(Debug, Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    pub config: Arc<Config>,
+    pub crypto: CryptoRegistry,
+    pub token_hasher: LookupHasher,
+    pub email_lookup_hasher: LookupHasher,
+    pub password_service: PasswordService,
+    started_at: Instant,
+}
+
+impl AppState {
+    #[must_use]
+    pub fn new(pool: PgPool, config: Arc<Config>) -> Self {
+        Self {
+            pool,
+            crypto: CryptoRegistry::from_config(&config),
+            token_hasher: LookupHasher::new(config.token_hash_key),
+            email_lookup_hasher: LookupHasher::new(config.email_lookup_key),
+            password_service: PasswordService,
+            config,
+            started_at: Instant::now(),
+        }
+    }
+
+    #[must_use]
+    pub fn uptime_ms(&self) -> u128 {
+        self.started_at.elapsed().as_millis()
+    }
+}

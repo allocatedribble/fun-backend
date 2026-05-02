@@ -8,7 +8,8 @@ and future backend tools do not live inside the game runtime checkout.
 
 This service is account-facing, so it must follow the root
 `docs/security-privacy.md` precedent before any real customer use. The current
-in-memory account flow is a development scaffold only.
+local account flow is a development scaffold only until deployment secrets,
+rate limits, email delivery, and production authorization policy are reviewed.
 
 - Store the smallest account record possible.
 - Prefer pseudonymous subject IDs over reusable public identifiers.
@@ -20,24 +21,59 @@ in-memory account flow is a development scaffold only.
   through the Rust `aws-lc-rs` crate.
 - Tickets must stay short-lived, scoped, audience-bound, revocable, and stored
   hashed when persistence is added.
+- The default local operator role grants read, diagnostics, runtime-control, and
+  scene-patch capabilities only. Code-execution and persistence capabilities
+  remain schema-defined but require a later explicit elevated role/policy.
 - Hosted web traffic must use HTTPS with a current strong TLS configuration
   before leaving local development.
 - Every durable customer field must have a data manifest with purpose,
   retention, access, deletion, log, and AI/context-sharing policies.
 
+See [`docs/data-manifest.md`](docs/data-manifest.md) for the current stored data
+contract.
+
 ## Services
 
 - `GET /api/health`
 - `POST /api/account/register`
+- `POST /api/account/verify-email`
 - `POST /api/account/login`
 - `POST /api/auth/ticket`
+- `POST /api/auth/ticket/verify`
+- `POST /api/auth/ticket/revoke`
+- `POST /api/auth/logout`
 - `GET /api/profile/me`
 - `/*path` serves `frontend/dist` with `index.html` fallback after the Svelte
   frontend is built.
 
 ## Development
 
+Local PostgreSQL is provided by Docker Compose:
+
 ```powershell
+copy .env.example .env
+docker compose up -d postgres
+```
+
+Development defaults use `postgres:latest` through
+`FUN_POSTGRES_IMAGE`. The resolved local version/digest should be recorded in
+the umbrella `summary.md` when the image is pulled for a modifying turn. For
+reproducible CI or review, pin either the resolved digest or a concrete major
+tag after local verification.
+
+The values in `.env.example` are fake local-only development values. Production
+secrets must come from a secret manager, OS key store, deployment secret, or
+encrypted CI secret. Never commit generated secrets or a live `.env`.
+
+PostgreSQL 18+ images store data under a major-versioned subdirectory, so the
+compose volume mounts `/var/lib/postgresql` instead of the older
+`/var/lib/postgresql/data` path.
+
+```powershell
+$env:DATABASE_URL="postgres://fun_backend:fun_backend_dev_password@127.0.0.1:5432/fun_backend"
+sqlx database create
+sqlx migrate run
+cargo sqlx prepare -- --all-targets --all-features
 cargo run
 ```
 

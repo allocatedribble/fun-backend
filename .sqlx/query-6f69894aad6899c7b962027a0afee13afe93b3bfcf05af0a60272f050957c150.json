@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO accounts (\n          id,\n          subject_id,\n          status,\n          email_lookup_hash,\n          email_ciphertext,\n          email_nonce,\n          email_key_id\n        )\n        VALUES ($1, $2, 'pending_verification', $3, $4, $5, $6)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Bytea",
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6f69894aad6899c7b962027a0afee13afe93b3bfcf05af0a60272f050957c150"
+}

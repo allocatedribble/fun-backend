@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE account_credentials\n            SET password_hash = $2,\n                password_needs_rehash = false,\n                updated_at = now()\n            WHERE account_id = $1\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2e5803d0ffa0c910ab74fdaeba7896ba0fefabadba9853ed0b3dd89057e11120"
+}

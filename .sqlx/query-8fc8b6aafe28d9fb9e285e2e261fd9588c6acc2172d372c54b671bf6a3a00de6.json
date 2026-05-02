@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT capability AS \"capability: AuthCapability\"\n        FROM auth_ticket_capabilities\n        WHERE ticket_id = $1\n        ORDER BY capability::text\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "capability: AuthCapability",
+        "type_info": {
+          "Custom": {
+            "name": "auth_capability",
+            "kind": {
+              "Enum": [
+                "read_entities",
+                "read_components",
+                "read_resources",
+                "read_diagnostics",
+                "control_runtime",
+                "mutate_entities",
+                "apply_scene_patch",
+                "execute_server_code",
+                "execute_client_code",
+                "persist_iteration"
+              ]
+            }
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8fc8b6aafe28d9fb9e285e2e261fd9588c6acc2172d372c54b671bf6a3a00de6"
+}

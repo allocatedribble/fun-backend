@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO email_verifications (account_id, purpose, token_hash, expires_at)\n        VALUES ($1, $2, $3, $4)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        {
+          "Custom": {
+            "name": "verification_purpose",
+            "kind": {
+              "Enum": [
+                "email_login",
+                "email_change",
+                "account_recovery"
+              ]
+            }
+          }
+        },
+        "Bytea",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e7e9a393ce3c83514f83fe7db7113711d776c2ce30c138f1d255cf3ed6cbde0d"
+}

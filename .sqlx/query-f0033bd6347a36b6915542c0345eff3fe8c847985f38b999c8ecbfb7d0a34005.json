@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO role_capabilities (role_id, capability)\n            SELECT id, $2\n            FROM roles\n            WHERE name = $1\n            ON CONFLICT DO NOTHING\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        {
+          "Custom": {
+            "name": "auth_capability",
+            "kind": {
+              "Enum": [
+                "read_entities",
+                "read_components",
+                "read_resources",
+                "read_diagnostics",
+                "control_runtime",
+                "mutate_entities",
+                "apply_scene_patch",
+                "execute_server_code",
+                "execute_client_code",
+                "persist_iteration"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f0033bd6347a36b6915542c0345eff3fe8c847985f38b999c8ecbfb7d0a34005"
+}

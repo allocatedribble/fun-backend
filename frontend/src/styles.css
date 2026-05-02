@@ -80,12 +80,13 @@ input {
 
 .mode-row {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
 }
 
 .mode-row button,
-.submit {
+.submit,
+.session-actions button {
   min-height: 32px;
   border: 1px solid rgba(138, 156, 170, 0.2);
   border-radius: 5px;
@@ -122,6 +123,11 @@ input {
   color: #d66b61;
 }
 
+.notice {
+  margin: 0;
+  color: #7dbb8a;
+}
+
 .profile-card {
   display: flex;
   gap: 10px;
@@ -152,6 +158,69 @@ input {
 .profile-card small {
   color: #82919d;
   font-size: 0.76rem;
+}
+
+.ticket-card {
+  display: grid;
+  gap: 10px;
+  border-top: 1px solid rgba(138, 156, 170, 0.14);
+  padding-top: 12px;
+}
+
+.ticket-card div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ticket-card span,
+.ticket-card strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ticket-card span {
+  color: #d7a85b;
+  font-size: 0.76rem;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.ticket-card strong {
+  color: #f3f7fa;
+  font-size: 0.82rem;
+}
+
+.ticket-card ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ticket-card li {
+  border: 1px solid rgba(138, 156, 170, 0.18);
+  border-radius: 5px;
+  padding: 4px 7px;
+  color: #a9b7c1;
+  background: #10171b;
+  font-size: 0.72rem;
+}
+
+.session-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
 }
 
 @media (max-width: 760px) {

@@ -1,0 +1,78 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT\n          t.id AS \"ticket_id!\",\n          a.id AS \"account_id!\",\n          a.subject_id AS \"subject_id!\",\n          t.expires_at AS \"expires_at!\",\n          p.display_name AS \"display_name!\",\n          p.handle AS \"handle!\",\n          p.avatar_seed AS \"avatar_seed!\",\n          (a.email_verified_at IS NOT NULL) AS \"email_verified!\"\n        FROM auth_tickets t\n        JOIN accounts a ON a.id = t.account_id\n        JOIN account_profiles p ON p.account_id = a.id\n        WHERE t.ticket_hash = $1\n          AND t.audience = $2\n          AND t.expires_at > now()\n          AND t.revoked_at IS NULL\n          AND a.status = 'active'\n          AND a.deleted_at IS NULL\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ticket_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "account_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "subject_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "expires_at!",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 4,
+        "name": "display_name!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "handle!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "avatar_seed!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "email_verified!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        {
+          "Custom": {
+            "name": "auth_audience",
+            "kind": {
+              "Enum": [
+                "fun_backend",
+                "fun_editor",
+                "game_launcher",
+                "game_server",
+                "cdn"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "98e223193206bbef04fa34cdd0d44ced0f2f810b4b4eacfe23b74bc4db5c7fd2"
+}

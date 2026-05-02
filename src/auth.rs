@@ -1,0 +1,577 @@
+use salvo::prelude::*;
+use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
+use sqlx::{Postgres, Transaction};
+use time::{Duration, OffsetDateTime};
+use uuid::Uuid;
+
+use crate::{
+    authorization::resolve_ticket_capabilities,
+    error::{BackendError, render_result},
+    history::{SessionRevokedV1, TicketIssuedV1, TicketRevokedV1, append_account_history},
+    http::state_from_depot,
+    model::{
+        AccountEventKind, AccountStatus, AuthAudience, AuthCapability, BackendAuthTicket,
+        TicketVerificationResponse,
+    },
+    profile::{ProfileRecord, load_profile_by_account_id},
+    state::AppState,
+    tokens::generate_secret_token,
+    validation::{validate_audience, validate_capabilities},
+};
+
+#[derive(Deserialize)]
+struct TicketRequest {
+    session_token: String,
+    audience: Option<String>,
+    requested_capabilities: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct TicketVerifyRequest {
+    ticket: Option<String>,
+    expected_audience: String,
+}
+
+#[derive(Deserialize)]
+struct TicketRevokeRequest {
+    ticket: String,
+}
+
+#[derive(Deserialize)]
+struct LogoutRequest {
+    session_token: Option<String>,
+}
+
+struct ActiveSession {
+    session_id: Uuid,
+    account_id: Uuid,
+    profile: ProfileRecord,
+    status: AccountStatus,
+}
+
+struct ActiveTicket {
+    ticket_id: Uuid,
+    profile: ProfileRecord,
+    expires_at: OffsetDateTime,
+}
+
+#[handler]
+pub async fn request_ticket(depot: &Depot, req: &mut Request, res: &mut Response) {
+    let result = async {
+        let state = state_from_depot(depot)?;
+        let payload = req.parse_json::<TicketRequest>().await.map_err(|_| {
+            BackendError::bad_request("invalid_ticket_request", "Could not parse ticket request.")
+        })?;
+        request_ticket_inner(state, payload).await
+    }
+    .await;
+    render_result(res, result);
+}
+
+#[handler]
+pub async fn verify_ticket(depot: &Depot, req: &mut Request, res: &mut Response) {
+    let result = async {
+        let state = state_from_depot(depot)?;
+        let payload = req.parse_json::<TicketVerifyRequest>().await.map_err(|_| {
+            BackendError::bad_request(
+                "invalid_ticket_request",
+                "Could not parse ticket verification request.",
+            )
+        })?;
+        let ticket = match payload.ticket {
+            Some(ticket) => SecretString::from(ticket),
+            None => bearer_token(req)?,
+        };
+        let audience = payload
+            .expected_audience
+            .parse::<AuthAudience>()
+            .map_err(|_| {
+                BackendError::bad_request("invalid_audience", "Audience is not supported.")
+            })?;
+        verify_ticket_inner(state, &ticket, audience).await
+    }
+    .await;
+    render_result(res, result);
+}
+
+#[handler]
+pub async fn revoke_ticket(depot: &Depot, req: &mut Request, res: &mut Response) {
+    let result = async {
+        let state = state_from_depot(depot)?;
+        let payload = req.parse_json::<TicketRevokeRequest>().await.map_err(|_| {
+            BackendError::bad_request(
+                "invalid_ticket_request",
+                "Could not parse ticket revoke request.",
+            )
+        })?;
+        revoke_ticket_inner(state, SecretString::from(payload.ticket)).await
+    }
+    .await;
+    render_result(res, result);
+}
+
+#[handler]
+pub async fn logout(depot: &Depot, req: &mut Request, res: &mut Response) {
+    let result = async {
+        let state = state_from_depot(depot)?;
+        let payload = req.parse_json::<LogoutRequest>().await.ok();
+        let token = match payload.and_then(|payload| payload.session_token) {
+            Some(token) => SecretString::from(token),
+            None => bearer_token(req)?,
+        };
+        logout_inner(state, &token).await
+    }
+    .await;
+    render_result(res, result);
+}
+
+#[handler]
+pub async fn profile_me(depot: &Depot, req: &mut Request, res: &mut Response) {
+    let result = async {
+        let state = state_from_depot(depot)?;
+        let token = bearer_token(req)?;
+        authenticate_bearer(state, &token).await
+    }
+    .await;
+    render_result(res, result);
+}
+
+pub async fn create_session_and_ticket(
+    tx: &mut Transaction<'_, Postgres>,
+    state: &AppState,
+    profile: &ProfileRecord,
+    audience: AuthAudience,
+    requested_capabilities: &[AuthCapability],
+) -> Result<(Uuid, SecretString, BackendAuthTicket), BackendError> {
+    let session_id = Uuid::new_v4();
+    let session_token = generate_secret_token();
+    let session_hash = state.token_hasher.hash_secret(&session_token)?;
+    let session_expires = OffsetDateTime::now_utc() + Duration::hours(8);
+    sqlx::query!(
+        r#"
+        INSERT INTO sessions (id, account_id, session_token_hash, expires_at)
+        VALUES ($1, $2, $3, $4)
+        "#,
+        session_id,
+        profile.account_id,
+        session_hash.as_slice(),
+        session_expires
+    )
+    .execute(&mut **tx)
+    .await?;
+    let ticket = create_ticket_tx(
+        tx,
+        state,
+        profile,
+        Some(session_id),
+        audience,
+        requested_capabilities,
+    )
+    .await?;
+    Ok((session_id, session_token, ticket))
+}
+
+async fn request_ticket_inner(
+    state: &AppState,
+    payload: TicketRequest,
+) -> Result<BackendAuthTicket, BackendError> {
+    let session_token = SecretString::from(payload.session_token);
+    let audience = validate_audience(payload.audience)?;
+    let requested_capabilities = validate_capabilities(payload.requested_capabilities)?;
+    let session = load_active_session(state, &session_token).await?;
+    if session.status != AccountStatus::Active {
+        return Err(BackendError::forbidden(
+            "verification_required",
+            "Email verification is required before ticket issuance.",
+        ));
+    }
+    let mut tx = state.pool.begin().await?;
+    sqlx::query!(
+        r#"
+        UPDATE sessions
+        SET last_used_at = now()
+        WHERE id = $1
+        "#,
+        session.session_id
+    )
+    .execute(&mut *tx)
+    .await?;
+    let ticket = create_ticket_tx(
+        &mut tx,
+        state,
+        &session.profile,
+        Some(session.session_id),
+        audience,
+        &requested_capabilities,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(ticket)
+}
+
+async fn create_ticket_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    state: &AppState,
+    profile: &ProfileRecord,
+    session_id: Option<Uuid>,
+    audience: AuthAudience,
+    requested_capabilities: &[AuthCapability],
+) -> Result<BackendAuthTicket, BackendError> {
+    let capabilities = resolve_ticket_capabilities(
+        &state.pool,
+        profile.account_id,
+        audience,
+        requested_capabilities,
+    )
+    .await?;
+    let ticket_db_id = Uuid::new_v4();
+    let ticket_token = generate_secret_token();
+    let ticket_hash = state.token_hasher.hash_secret(&ticket_token)?;
+    let expires_at = OffsetDateTime::now_utc() + Duration::minutes(15);
+    sqlx::query!(
+        r#"
+        INSERT INTO auth_tickets (
+          id,
+          account_id,
+          session_id,
+          ticket_hash,
+          audience,
+          expires_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6)
+        "#,
+        ticket_db_id,
+        profile.account_id,
+        session_id,
+        ticket_hash.as_slice(),
+        audience as AuthAudience,
+        expires_at
+    )
+    .execute(&mut **tx)
+    .await?;
+
+    for capability in &capabilities {
+        sqlx::query!(
+            r#"
+            INSERT INTO auth_ticket_capabilities (ticket_id, capability)
+            VALUES ($1, $2)
+            ON CONFLICT DO NOTHING
+            "#,
+            ticket_db_id,
+            *capability as AuthCapability
+        )
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    append_account_history(
+        tx,
+        &state.crypto,
+        profile.account_id,
+        AccountEventKind::TicketIssued,
+        &TicketIssuedV1 {
+            schema_version: 1,
+            ticket_id: ticket_db_id,
+            audience: audience.as_str(),
+            capability_count: capabilities.len(),
+        },
+        Some(profile.subject_id),
+        None,
+    )
+    .await?;
+
+    let profile_summary = profile.summary(true, None);
+    Ok(BackendAuthTicket {
+        ticket_id: ticket_token.expose_secret().to_owned(),
+        audience: audience.as_str().to_owned(),
+        backend_base_url: state.config.public_base_url.clone(),
+        subject: profile.subject_id.to_string(),
+        profile: profile_summary,
+        capabilities,
+        expires_unix_ms: unix_ms(expires_at),
+    })
+}
+
+async fn load_active_session(
+    state: &AppState,
+    session_token: &SecretString,
+) -> Result<ActiveSession, BackendError> {
+    let session_hash = state.token_hasher.hash_secret(session_token)?;
+    let row = sqlx::query!(
+        r#"
+        SELECT
+          s.id AS "session_id!",
+          a.id AS "account_id!",
+          a.subject_id AS "subject_id!",
+          a.status AS "status: AccountStatus",
+          p.display_name AS "display_name!",
+          p.handle AS "handle!",
+          p.avatar_seed AS "avatar_seed!",
+          (a.email_verified_at IS NOT NULL) AS "email_verified!"
+        FROM sessions s
+        JOIN accounts a ON a.id = s.account_id
+        JOIN account_profiles p ON p.account_id = a.id
+        WHERE s.session_token_hash = $1
+          AND s.expires_at > now()
+          AND s.revoked_at IS NULL
+          AND a.deleted_at IS NULL
+        "#,
+        session_hash.as_slice()
+    )
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(row) = row else {
+        return Err(BackendError::unauthorized(
+            "session_required",
+            "A valid account session is required.",
+        ));
+    };
+    Ok(ActiveSession {
+        session_id: row.session_id,
+        account_id: row.account_id,
+        status: row.status,
+        profile: ProfileRecord {
+            account_id: row.account_id,
+            subject_id: row.subject_id,
+            display_name: row.display_name,
+            handle: row.handle,
+            avatar_seed: row.avatar_seed,
+            email_verified: row.email_verified,
+        },
+    })
+}
+
+async fn verify_ticket_inner(
+    state: &AppState,
+    ticket: &SecretString,
+    expected_audience: AuthAudience,
+) -> Result<TicketVerificationResponse, BackendError> {
+    let Some(active) = load_active_ticket(state, ticket, expected_audience).await? else {
+        return Ok(TicketVerificationResponse {
+            active: false,
+            subject: None,
+            capabilities: Vec::new(),
+            expires_unix_ms: None,
+        });
+    };
+    let capabilities = load_ticket_capabilities(state, active.ticket_id).await?;
+    Ok(TicketVerificationResponse {
+        active: true,
+        subject: Some(active.profile.subject_id.to_string()),
+        capabilities,
+        expires_unix_ms: Some(unix_ms(active.expires_at)),
+    })
+}
+
+async fn load_active_ticket(
+    state: &AppState,
+    ticket: &SecretString,
+    expected_audience: AuthAudience,
+) -> Result<Option<ActiveTicket>, BackendError> {
+    let ticket_hash = state.token_hasher.hash_secret(ticket)?;
+    let row = sqlx::query!(
+        r#"
+        SELECT
+          t.id AS "ticket_id!",
+          a.id AS "account_id!",
+          a.subject_id AS "subject_id!",
+          t.expires_at AS "expires_at!",
+          p.display_name AS "display_name!",
+          p.handle AS "handle!",
+          p.avatar_seed AS "avatar_seed!",
+          (a.email_verified_at IS NOT NULL) AS "email_verified!"
+        FROM auth_tickets t
+        JOIN accounts a ON a.id = t.account_id
+        JOIN account_profiles p ON p.account_id = a.id
+        WHERE t.ticket_hash = $1
+          AND t.audience = $2
+          AND t.expires_at > now()
+          AND t.revoked_at IS NULL
+          AND a.status = 'active'
+          AND a.deleted_at IS NULL
+        "#,
+        ticket_hash.as_slice(),
+        expected_audience as AuthAudience
+    )
+    .fetch_optional(&state.pool)
+    .await?;
+    Ok(row.map(|row| ActiveTicket {
+        ticket_id: row.ticket_id,
+        expires_at: row.expires_at,
+        profile: ProfileRecord {
+            account_id: row.account_id,
+            subject_id: row.subject_id,
+            display_name: row.display_name,
+            handle: row.handle,
+            avatar_seed: row.avatar_seed,
+            email_verified: row.email_verified,
+        },
+    }))
+}
+
+async fn load_ticket_capabilities(
+    state: &AppState,
+    ticket_id: Uuid,
+) -> Result<Vec<AuthCapability>, BackendError> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT capability AS "capability: AuthCapability"
+        FROM auth_ticket_capabilities
+        WHERE ticket_id = $1
+        ORDER BY capability::text
+        "#,
+        ticket_id
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(rows.into_iter().map(|row| row.capability).collect())
+}
+
+async fn revoke_ticket_inner(
+    state: &AppState,
+    ticket: SecretString,
+) -> Result<serde_json::Value, BackendError> {
+    let ticket_hash = state.token_hasher.hash_secret(&ticket)?;
+    let row = sqlx::query!(
+        r#"
+        SELECT
+          t.id AS "ticket_id!",
+          t.account_id AS "account_id!",
+          a.subject_id AS "subject_id!"
+        FROM auth_tickets t
+        JOIN accounts a ON a.id = t.account_id
+        WHERE t.ticket_hash = $1
+          AND t.revoked_at IS NULL
+          AND a.deleted_at IS NULL
+        "#,
+        ticket_hash.as_slice()
+    )
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(row) = row else {
+        return Err(BackendError::unauthorized(
+            "ticket_expired",
+            "Ticket is not active.",
+        ));
+    };
+    let mut tx = state.pool.begin().await?;
+    sqlx::query!(
+        r#"
+        UPDATE auth_tickets
+        SET revoked_at = now()
+        WHERE id = $1 AND revoked_at IS NULL
+        "#,
+        row.ticket_id
+    )
+    .execute(&mut *tx)
+    .await?;
+    append_account_history(
+        &mut tx,
+        &state.crypto,
+        row.account_id,
+        AccountEventKind::TicketRevoked,
+        &TicketRevokedV1 {
+            schema_version: 1,
+            ticket_id: row.ticket_id,
+        },
+        Some(row.subject_id),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(serde_json::json!({ "revoked": true }))
+}
+
+async fn logout_inner(
+    state: &AppState,
+    session_token: &SecretString,
+) -> Result<serde_json::Value, BackendError> {
+    let session = load_active_session(state, session_token).await?;
+    let mut tx = state.pool.begin().await?;
+    sqlx::query!(
+        r#"
+        UPDATE sessions
+        SET revoked_at = now()
+        WHERE id = $1 AND revoked_at IS NULL
+        "#,
+        session.session_id
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query!(
+        r#"
+        UPDATE auth_tickets
+        SET revoked_at = now()
+        WHERE session_id = $1 AND revoked_at IS NULL
+        "#,
+        session.session_id
+    )
+    .execute(&mut *tx)
+    .await?;
+    append_account_history(
+        &mut tx,
+        &state.crypto,
+        session.account_id,
+        AccountEventKind::SessionRevoked,
+        &SessionRevokedV1 {
+            schema_version: 1,
+            session_id: session.session_id,
+        },
+        Some(session.profile.subject_id),
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(serde_json::json!({ "revoked": true }))
+}
+
+async fn authenticate_bearer(
+    state: &AppState,
+    token: &SecretString,
+) -> Result<crate::model::AccountProfileSummary, BackendError> {
+    if let Ok(session) = load_active_session(state, token).await {
+        let profile = load_profile_by_account_id(&state.pool, session.account_id).await?;
+        return Ok(profile.summary(true, None));
+    }
+    for audience in [
+        AuthAudience::FunBackend,
+        AuthAudience::FunEditor,
+        AuthAudience::GameLauncher,
+        AuthAudience::GameServer,
+        AuthAudience::Cdn,
+    ] {
+        if let Some(ticket) = load_active_ticket(state, token, audience).await? {
+            return Ok(ticket.profile.summary(true, None));
+        }
+    }
+    Err(BackendError::unauthorized(
+        "session_required",
+        "A valid bearer session or ticket is required.",
+    ))
+}
+
+fn bearer_token(req: &Request) -> Result<SecretString, BackendError> {
+    let value = req
+        .headers()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| BackendError::unauthorized("session_required", "Missing bearer token."))?;
+    let mut parts = value.split_whitespace();
+    let scheme = parts.next();
+    let token = parts.next();
+    if scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
+        && token.is_some_and(|token| !token.is_empty())
+        && parts.next().is_none()
+    {
+        return Ok(SecretString::from(token.unwrap().to_owned()));
+    }
+    Err(BackendError::unauthorized(
+        "session_required",
+        "Authorization must use a single bearer token.",
+    ))
+}
+
+fn unix_ms(value: OffsetDateTime) -> i128 {
+    value.unix_timestamp_nanos() / 1_000_000
+}
