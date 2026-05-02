@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, env, net::SocketAddr};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use url::{Host, Url};
 
 use crate::error::BackendError;
 
@@ -78,13 +79,21 @@ fn validate_production_guards(
 }
 
 fn public_url_is_loopback(public_base_url: &str) -> bool {
-    let value = public_base_url.trim_start().to_ascii_lowercase();
-    value.starts_with("http://127.0.0.1")
-        || value.starts_with("http://localhost")
-        || value.starts_with("http://[::1]")
-        || value.starts_with("https://127.0.0.1")
-        || value.starts_with("https://localhost")
-        || value.starts_with("https://[::1]")
+    let Ok(url) = Url::parse(public_base_url.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match url.host() {
+        Some(Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(Host::Ipv6(addr)) => addr.is_loopback(),
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
 }
 
 fn required_env(name: &str) -> Result<String, BackendError> {
@@ -107,7 +116,7 @@ mod tests {
 
     use base64::{Engine, engine::general_purpose::STANDARD};
 
-    use super::validate_production_guards;
+    use super::{public_url_is_loopback, validate_production_guards};
 
     #[test]
     fn fake_dev_keys_are_32_bytes() {
@@ -128,6 +137,31 @@ mod tests {
             validate_production_guards(bind_addr, "https://backend.example.test", true).is_err()
         );
         assert!(validate_production_guards(bind_addr, "http://127.0.0.1:8787", true).is_ok());
+    }
+
+    #[test]
+    fn loopback_public_url_detection_parses_exact_hosts() {
+        for value in [
+            "http://127.0.0.1:8787",
+            "https://127.0.0.1",
+            "http://[::1]:8787",
+            "https://localhost",
+        ] {
+            assert!(public_url_is_loopback(value), "{value} should be loopback");
+        }
+
+        for value in [
+            "http://127.0.0.1.evil.test",
+            "http://localhost.evil.test",
+            "http://localhost@evil.test",
+            "file://localhost/tmp",
+            "not a url",
+        ] {
+            assert!(
+                !public_url_is_loopback(value),
+                "{value} should not be loopback"
+            );
+        }
     }
 
     #[test]
