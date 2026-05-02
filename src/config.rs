@@ -40,6 +40,8 @@ impl Config {
         let dev_return_verification_token =
             env::var("FUN_BACKEND_DEV_RETURN_VERIFICATION_TOKEN").is_ok_and(|value| value == "1");
 
+        validate_production_guards(bind_addr, &public_base_url, dev_return_verification_token)?;
+
         Ok(Self {
             bind_addr,
             public_base_url,
@@ -51,6 +53,38 @@ impl Config {
             dev_return_verification_token,
         })
     }
+}
+
+fn validate_production_guards(
+    bind_addr: SocketAddr,
+    public_base_url: &str,
+    dev_return_verification_token: bool,
+) -> Result<(), BackendError> {
+    let loopback_bind = bind_addr.ip().is_loopback();
+    let loopback_public_url = public_url_is_loopback(public_base_url);
+    if dev_return_verification_token && (!loopback_bind || !loopback_public_url) {
+        return Err(BackendError::Config(
+            "FUN_BACKEND_DEV_RETURN_VERIFICATION_TOKEN requires loopback bind and loopback public base URL."
+                .to_owned(),
+        ));
+    }
+    if !loopback_bind && !public_base_url.trim_start().starts_with("https://") {
+        return Err(BackendError::Config(
+            "FUN_BACKEND_PUBLIC_BASE_URL must be HTTPS when FUN_BACKEND_ADDR binds a non-loopback address."
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn public_url_is_loopback(public_base_url: &str) -> bool {
+    let value = public_base_url.trim_start().to_ascii_lowercase();
+    value.starts_with("http://127.0.0.1")
+        || value.starts_with("http://localhost")
+        || value.starts_with("http://[::1]")
+        || value.starts_with("https://127.0.0.1")
+        || value.starts_with("https://localhost")
+        || value.starts_with("https://[::1]")
 }
 
 fn required_env(name: &str) -> Result<String, BackendError> {
@@ -69,7 +103,11 @@ fn decode_key(name: &str) -> Result<[u8; KEY_BYTES], BackendError> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
     use base64::{Engine, engine::general_purpose::STANDARD};
+
+    use super::validate_production_guards;
 
     #[test]
     fn fake_dev_keys_are_32_bytes() {
@@ -80,5 +118,27 @@ mod tests {
         ] {
             assert_eq!(STANDARD.decode(encoded).unwrap().len(), 32);
         }
+    }
+
+    #[test]
+    fn production_guards_reject_dev_token_on_public_url() {
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
+
+        assert!(
+            validate_production_guards(bind_addr, "https://backend.example.test", true).is_err()
+        );
+        assert!(validate_production_guards(bind_addr, "http://127.0.0.1:8787", true).is_ok());
+    }
+
+    #[test]
+    fn production_guards_require_https_for_public_bind() {
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8787);
+
+        assert!(
+            validate_production_guards(bind_addr, "http://backend.example.test", false).is_err()
+        );
+        assert!(
+            validate_production_guards(bind_addr, "https://backend.example.test", false).is_ok()
+        );
     }
 }

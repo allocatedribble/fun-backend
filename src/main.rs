@@ -12,6 +12,7 @@ mod metadata;
 mod model;
 mod passwords;
 mod profile;
+mod rate_limit;
 mod state;
 mod tokens;
 mod validation;

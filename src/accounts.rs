@@ -1,3 +1,5 @@
+use std::time::Duration as StdDuration;
+
 use salvo::prelude::*;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -19,6 +21,7 @@ use crate::{
         VerificationResponse,
     },
     profile::{ProfileRecord, generate_unique_handle, load_profile_by_account_id},
+    rate_limit::{AbuseBucket, AbuseLimit},
     state::AppState,
     tokens::generate_secret_token,
     validation::{
@@ -26,6 +29,11 @@ use crate::{
         validate_email, validate_password,
     },
 };
+
+const REGISTER_EMAIL_LIMIT: AbuseLimit = AbuseLimit::new(5, StdDuration::from_secs(10 * 60));
+const LOGIN_EMAIL_LIMIT: AbuseLimit = AbuseLimit::new(10, StdDuration::from_secs(5 * 60));
+const VERIFY_EMAIL_LIMIT: AbuseLimit = AbuseLimit::new(8, StdDuration::from_secs(10 * 60));
+const ACCOUNT_COARSE_LIMIT: AbuseLimit = AbuseLimit::new(300, StdDuration::from_secs(60));
 
 #[derive(Deserialize)]
 struct AccountRequest {
@@ -98,6 +106,12 @@ async fn register_account_inner(
     let email_lookup_hash = state
         .email_lookup_hasher
         .hash_bytes(email.canonical().as_bytes())?;
+    state.rate_limiter.check_endpoint(
+        AbuseBucket::RegisterEmail,
+        &email_lookup_hash,
+        REGISTER_EMAIL_LIMIT,
+        ACCOUNT_COARSE_LIMIT,
+    )?;
     let password_hash = state.password_service.hash(&password)?;
     let account_id = Uuid::new_v4();
     let subject_id = Uuid::new_v4();
@@ -233,6 +247,12 @@ async fn login_account_inner(
     let email_lookup_hash = state
         .email_lookup_hasher
         .hash_bytes(email.canonical().as_bytes())?;
+    state.rate_limiter.check_endpoint(
+        AbuseBucket::LoginEmail,
+        &email_lookup_hash,
+        LOGIN_EMAIL_LIMIT,
+        ACCOUNT_COARSE_LIMIT,
+    )?;
 
     let row = sqlx::query!(
         r#"
@@ -339,6 +359,12 @@ async fn verify_email_inner(
 ) -> Result<VerificationResponse, BackendError> {
     let token = SecretString::from(payload.token);
     let token_hash = state.token_hasher.hash_secret(&token)?;
+    state.rate_limiter.check_endpoint(
+        AbuseBucket::VerifyEmailToken,
+        &token_hash,
+        VERIFY_EMAIL_LIMIT,
+        ACCOUNT_COARSE_LIMIT,
+    )?;
     let mut tx = state.pool.begin().await?;
     let row = sqlx::query!(
         r#"

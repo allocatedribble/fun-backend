@@ -3,7 +3,8 @@ use std::{sync::Arc, time::Instant};
 use sqlx::PgPool;
 
 use crate::{
-    config::Config, crypto::CryptoRegistry, passwords::PasswordService, tokens::LookupHasher,
+    config::Config, crypto::CryptoRegistry, passwords::PasswordService,
+    rate_limit::AbuseRateLimiter, tokens::LookupHasher,
 };
 
 #[derive(Debug, Clone)]
@@ -14,6 +15,7 @@ pub struct AppState {
     pub token_hasher: LookupHasher,
     pub email_lookup_hasher: LookupHasher,
     pub password_service: PasswordService,
+    pub rate_limiter: AbuseRateLimiter,
     started_at: Instant,
 }
 
@@ -26,6 +28,7 @@ impl AppState {
             token_hasher: LookupHasher::new(config.token_hash_key),
             email_lookup_hasher: LookupHasher::new(config.email_lookup_key),
             password_service: PasswordService,
+            rate_limiter: AbuseRateLimiter::default(),
             config,
             started_at: Instant::now(),
         }

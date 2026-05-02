@@ -1,3 +1,5 @@
+use std::time::Duration as StdDuration;
+
 use salvo::prelude::*;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
@@ -15,10 +17,16 @@ use crate::{
         TicketVerificationResponse,
     },
     profile::{ProfileRecord, load_profile_by_account_id},
+    rate_limit::{AbuseBucket, AbuseLimit},
     state::AppState,
     tokens::generate_secret_token,
     validation::{validate_audience, validate_capabilities},
 };
+
+const REQUEST_TICKET_LIMIT: AbuseLimit = AbuseLimit::new(60, StdDuration::from_secs(60));
+const VERIFY_TICKET_LIMIT: AbuseLimit = AbuseLimit::new(120, StdDuration::from_secs(60));
+const REVOKE_TICKET_LIMIT: AbuseLimit = AbuseLimit::new(20, StdDuration::from_secs(60));
+const AUTH_COARSE_LIMIT: AbuseLimit = AbuseLimit::new(600, StdDuration::from_secs(60));
 
 #[derive(Deserialize)]
 struct TicketRequest {
@@ -177,6 +185,13 @@ async fn request_ticket_inner(
     payload: TicketRequest,
 ) -> Result<BackendAuthTicket, BackendError> {
     let session_token = SecretString::from(payload.session_token);
+    let session_hash = state.token_hasher.hash_secret(&session_token)?;
+    state.rate_limiter.check_endpoint(
+        AbuseBucket::RequestTicketSession,
+        &session_hash,
+        REQUEST_TICKET_LIMIT,
+        AUTH_COARSE_LIMIT,
+    )?;
     let audience = validate_audience(payload.audience)?;
     let requested_capabilities = validate_capabilities(payload.requested_capabilities)?;
     let session = load_active_session(state, &session_token).await?;
@@ -347,6 +362,13 @@ async fn verify_ticket_inner(
     ticket: &SecretString,
     expected_audience: AuthAudience,
 ) -> Result<TicketVerificationResponse, BackendError> {
+    let ticket_hash = state.token_hasher.hash_secret(ticket)?;
+    state.rate_limiter.check_endpoint(
+        AbuseBucket::VerifyTicketToken,
+        &ticket_hash,
+        VERIFY_TICKET_LIMIT,
+        AUTH_COARSE_LIMIT,
+    )?;
     let Some(active) = load_active_ticket(state, ticket, expected_audience).await? else {
         return Ok(TicketVerificationResponse {
             active: false,
@@ -433,6 +455,12 @@ async fn revoke_ticket_inner(
     ticket: SecretString,
 ) -> Result<serde_json::Value, BackendError> {
     let ticket_hash = state.token_hasher.hash_secret(&ticket)?;
+    state.rate_limiter.check_endpoint(
+        AbuseBucket::RevokeTicketToken,
+        &ticket_hash,
+        REVOKE_TICKET_LIMIT,
+        AUTH_COARSE_LIMIT,
+    )?;
     let row = sqlx::query!(
         r#"
         SELECT
@@ -534,20 +562,12 @@ async fn authenticate_bearer(
         let profile = load_profile_by_account_id(&state.pool, session.account_id).await?;
         return Ok(profile.summary(true, None));
     }
-    for audience in [
-        AuthAudience::FunBackend,
-        AuthAudience::FunEditor,
-        AuthAudience::GameLauncher,
-        AuthAudience::GameServer,
-        AuthAudience::Cdn,
-    ] {
-        if let Some(ticket) = load_active_ticket(state, token, audience).await? {
-            return Ok(ticket.profile.summary(true, None));
-        }
+    if let Some(ticket) = load_active_ticket(state, token, AuthAudience::FunBackend).await? {
+        return Ok(ticket.profile.summary(true, None));
     }
     Err(BackendError::unauthorized(
         "session_required",
-        "A valid bearer session or ticket is required.",
+        "A valid bearer session or fun_backend ticket is required.",
     ))
 }
 

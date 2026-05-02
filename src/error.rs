@@ -59,6 +59,15 @@ impl BackendError {
     }
 
     #[must_use]
+    pub const fn too_many_requests(code: &'static str, message: &'static str) -> Self {
+        Self::Api {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code,
+            message,
+        }
+    }
+
+    #[must_use]
     pub const fn status(&self) -> StatusCode {
         match self {
             Self::Api { status, .. } => *status,

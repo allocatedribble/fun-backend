@@ -163,19 +163,6 @@ postgres_enum!(
 );
 
 impl AuthCapability {
-    pub const EDITOR_CAPABILITIES: [Self; 10] = [
-        Self::ReadEntities,
-        Self::ReadComponents,
-        Self::ReadResources,
-        Self::ReadDiagnostics,
-        Self::ControlRuntime,
-        Self::MutateEntities,
-        Self::ApplyScenePatch,
-        Self::ExecuteServerCode,
-        Self::ExecuteClientCode,
-        Self::PersistIteration,
-    ];
-
     pub const EDITOR_DEFAULT_CAPABILITIES: [Self; 7] = [
         Self::ReadEntities,
         Self::ReadComponents,
@@ -184,6 +171,12 @@ impl AuthCapability {
         Self::ControlRuntime,
         Self::MutateEntities,
         Self::ApplyScenePatch,
+    ];
+
+    pub const EDITOR_ELEVATED_CAPABILITIES: [Self; 3] = [
+        Self::ExecuteServerCode,
+        Self::ExecuteClientCode,
+        Self::PersistIteration,
     ];
 
     #[must_use]

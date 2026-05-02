@@ -9,20 +9,41 @@ use crate::{
 };
 
 const LOCAL_OPERATOR_ROLE: &str = "local_operator";
+const LOCAL_OPERATOR_ELEVATED_ROLE: &str = "local_operator_elevated";
 
 pub async fn seed_default_roles(pool: &PgPool) -> Result<(), BackendError> {
+    seed_role(
+        pool,
+        LOCAL_OPERATOR_ROLE,
+        &AuthCapability::EDITOR_DEFAULT_CAPABILITIES,
+    )
+    .await?;
+    seed_role(
+        pool,
+        LOCAL_OPERATOR_ELEVATED_ROLE,
+        &AuthCapability::EDITOR_ELEVATED_CAPABILITIES,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn seed_role(
+    pool: &PgPool,
+    role_name: &str,
+    capabilities: &[AuthCapability],
+) -> Result<(), BackendError> {
     sqlx::query!(
         r#"
         INSERT INTO roles (name)
         VALUES ($1)
         ON CONFLICT (name) DO NOTHING
         "#,
-        LOCAL_OPERATOR_ROLE
+        role_name
     )
     .execute(pool)
     .await?;
 
-    for capability in AuthCapability::EDITOR_CAPABILITIES {
+    for capability in capabilities {
         sqlx::query!(
             r#"
             INSERT INTO role_capabilities (role_id, capability)
@@ -31,8 +52,8 @@ pub async fn seed_default_roles(pool: &PgPool) -> Result<(), BackendError> {
             WHERE name = $1
             ON CONFLICT DO NOTHING
             "#,
-            LOCAL_OPERATOR_ROLE,
-            capability as AuthCapability
+            role_name,
+            *capability as AuthCapability
         )
         .execute(pool)
         .await?;
@@ -94,6 +115,14 @@ pub async fn resolve_ticket_capabilities(
     requested: &[AuthCapability],
 ) -> Result<Vec<AuthCapability>, BackendError> {
     let grants = load_account_capabilities(pool, account_id).await?;
+    resolve_ticket_capabilities_from_grants(grants, audience, requested)
+}
+
+fn resolve_ticket_capabilities_from_grants(
+    grants: Vec<AuthCapability>,
+    audience: AuthAudience,
+    requested: &[AuthCapability],
+) -> Result<Vec<AuthCapability>, BackendError> {
     let granted: HashSet<AuthCapability> = grants.into_iter().collect();
     let policy_defaults = default_capabilities_for_audience(audience);
     let candidates: Vec<AuthCapability> = if requested.is_empty() {
@@ -178,7 +207,10 @@ pub const fn capability_allowed_for_audience(
 mod tests {
     use crate::model::{AuthAudience, AuthCapability};
 
-    use super::{audience_allows_profile_only, capability_allowed_for_audience};
+    use super::{
+        audience_allows_profile_only, capability_allowed_for_audience,
+        resolve_ticket_capabilities_from_grants,
+    };
 
     #[test]
     fn audience_policy_is_explicit() {
@@ -191,5 +223,33 @@ mod tests {
             AuthCapability::MutateEntities
         ));
         assert!(audience_allows_profile_only(AuthAudience::FunBackend));
+    }
+
+    #[test]
+    fn default_operator_grants_do_not_authorize_elevated_editor_caps() {
+        let error = resolve_ticket_capabilities_from_grants(
+            AuthCapability::EDITOR_DEFAULT_CAPABILITIES.to_vec(),
+            AuthAudience::FunEditor,
+            &[
+                AuthCapability::ExecuteServerCode,
+                AuthCapability::ExecuteClientCode,
+                AuthCapability::PersistIteration,
+            ],
+        )
+        .expect_err("default local operator must not receive elevated editor tickets");
+
+        assert_eq!(error.code(), "capability_denied");
+    }
+
+    #[test]
+    fn elevated_operator_role_can_authorize_explicit_elevated_caps() {
+        let resolved = resolve_ticket_capabilities_from_grants(
+            AuthCapability::EDITOR_ELEVATED_CAPABILITIES.to_vec(),
+            AuthAudience::FunEditor,
+            &[AuthCapability::ExecuteServerCode],
+        )
+        .expect("separate elevated role should authorize explicit elevated ticket");
+
+        assert_eq!(resolved, vec![AuthCapability::ExecuteServerCode]);
     }
 }
