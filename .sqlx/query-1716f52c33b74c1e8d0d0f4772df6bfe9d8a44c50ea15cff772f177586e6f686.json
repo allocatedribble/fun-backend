@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO warden_flags (\n          account_id,\n          device_subject_id,\n          severity,\n          reason_class,\n          source,\n          summary,\n          created_by_account_id\n        )\n        SELECT\n          account_id,\n          $1,\n          'policy_blocking'::warden_flag_severity,\n          $2,\n          'warden_device_subject_block',\n          'Device subject block propagated to linked account.',\n          $3\n        FROM warden_account_device_links\n        WHERE device_subject_id = $1\n          AND status <> 'unlinked'::warden_account_device_link_status\n          AND unlinked_at IS NULL\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1716f52c33b74c1e8d0d0f4772df6bfe9d8a44c50ea15cff772f177586e6f686"
+}

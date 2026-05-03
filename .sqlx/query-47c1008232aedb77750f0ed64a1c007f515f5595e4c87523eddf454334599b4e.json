@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO warden_account_blocks (\n          account_id,\n          device_subject_id,\n          block_id,\n          reason_class,\n          created_by_account_id\n        )\n        SELECT account_id, $1, $2, $3, $4\n        FROM warden_account_device_links\n        WHERE device_subject_id = $1\n          AND status <> 'unlinked'::warden_account_device_link_status\n          AND unlinked_at IS NULL\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "47c1008232aedb77750f0ed64a1c007f515f5595e4c87523eddf454334599b4e"
+}

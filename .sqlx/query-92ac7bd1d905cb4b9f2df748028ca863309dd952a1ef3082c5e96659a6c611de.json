@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT accounts.id AS \"id!\"\n        FROM accounts\n        INNER JOIN warden_account_device_links\n          ON warden_account_device_links.account_id = accounts.id\n        WHERE warden_account_device_links.device_subject_id = $1\n          AND warden_account_device_links.status = 'block_propagated'::warden_account_device_link_status\n          AND warden_account_device_links.unlinked_at IS NULL\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "92ac7bd1d905cb4b9f2df748028ca863309dd952a1ef3082c5e96659a6c611de"
+}

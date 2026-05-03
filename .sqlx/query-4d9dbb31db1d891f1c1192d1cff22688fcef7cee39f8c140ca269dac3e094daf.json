@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO warden_code_artifacts (\n          id,\n          uploaded_by_account_id,\n          original_filename_redacted,\n          byte_len,\n          blake3_digest,\n          sha256_digest,\n          encrypted_key_id,\n          encrypted_nonce,\n          encrypted_ciphertext,\n          static_metadata,\n          analysis_summary\n        )\n        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Bytea",
+        "Bytea",
+        "Text",
+        "Bytea",
+        "Bytea",
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4d9dbb31db1d891f1c1192d1cff22688fcef7cee39f8c140ca269dac3e094daf"
+}

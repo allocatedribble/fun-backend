@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE warden_device_subjects\n        SET status = 'blocked'::warden_device_subject_status,\n            blocked_at = COALESCE(blocked_at, now()),\n            blocked_by_account_id = $2,\n            block_reason = ($3::text)::warden_device_block_reason,\n            block_reason_class = $3,\n            block_policy_version = $4,\n            updated_at = now()\n        WHERE id = $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "71f2673eb487c051a4093048d708ce73c585b545bc3663993b8fed849ef4067d"
+}
