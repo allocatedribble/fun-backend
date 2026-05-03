@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -107,6 +109,15 @@ struct WardenAttestationResponseBody {
 #[derive(Clone, Copy)]
 struct DeviceSubjectPolicyState {
     status_blocked: bool,
+    strong_signal_count: u16,
+    medium_signal_count: u16,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BlockPolicyState {
+    account_blocked: bool,
+    device_subject_blocked: bool,
+    linked_device_blocked: bool,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -195,6 +206,7 @@ pub async fn submit_attestation(depot: &Depot, req: &mut Request, res: &mut Resp
                 "Warden attestation policy mode does not match the issued challenge.",
             ));
         }
+        validate_driver_and_service_evidence(&body)?;
 
         let device = body
             .device
@@ -248,26 +260,39 @@ pub async fn submit_attestation(depot: &Depot, req: &mut Request, res: &mut Resp
             }
             None => None,
         };
-        let device_blocked = device_policy.is_some_and(|policy| policy.status_blocked);
-        let tamper_action = tamper_policy_action(
-            &body.policy_mode,
-            device_confidence_score,
-            high_confidence_tamper,
-        );
-        let (decision, reason_class) = if device_blocked {
+        let block_policy =
+            load_block_policy_state(state, actor.account_id, device_subject_id).await?;
+        let device_blocked = device_policy.is_some_and(|policy| policy.status_blocked)
+            || block_policy.device_subject_blocked;
+        let account_blocked = block_policy.account_blocked;
+        let linked_device_blocked = block_policy.linked_device_blocked;
+        let protected_evidence_reason = protected_evidence_decision_reason(&body);
+        let (decision, reason_class) = if device_blocked || linked_device_blocked {
             ("deny_admission", "blocked_device_subject")
+        } else if account_blocked {
+            ("deny_admission", "blocked_account")
         } else if device_missing {
             ("deny_matchmaking", "missing_device_attestation")
-        } else if matches!(
-            tamper_action,
-            TamperPolicyAction::Block | TamperPolicyAction::Quarantine
-        ) {
+        } else if let Some(reason) = protected_evidence_reason {
+            ("deny_admission", reason)
+        } else if high_confidence_tamper && ranked_mode_requires_device(&body.policy_mode) {
             ("deny_admission", tamper_reason_class.as_str())
         } else if high_confidence_tamper {
             ("allow", tamper_reason_class.as_str())
         } else {
             ("allow", "clean")
         };
+        let reviewable_security_evidence =
+            high_confidence_tamper || reason_class == "protected_integrity_failed";
+        let tamper_action = tamper_policy_action(
+            &body.policy_mode,
+            decision,
+            reason_class,
+            device_confidence_score,
+            reviewable_security_evidence,
+            device.as_ref(),
+            device_policy.as_ref(),
+        );
         let attestation_id = uuid::Uuid::new_v4();
         let compact_evidence = body.compact_evidence.unwrap_or_else(|| {
             json!({
@@ -342,33 +367,54 @@ pub async fn submit_attestation(depot: &Depot, req: &mut Request, res: &mut Resp
         }
 
         let mut propagation = None;
-        if device_blocked {
+        if device_blocked || linked_device_blocked || account_blocked {
             if let Some(device_subject_id) = device_subject_id {
-                refresh_blocked_device_subject_flag(
+                if device_blocked || linked_device_blocked {
+                    refresh_blocked_device_subject_flag(
+                        &mut tx,
+                        actor.account_id,
+                        device_subject_id,
+                        attestation_id,
+                    )
+                    .await?;
+                } else {
+                    flag_attestation_review_required(
+                        &mut tx,
+                        actor.account_id,
+                        Some(device_subject_id),
+                        attestation_id,
+                        reason_class,
+                    )
+                    .await?;
+                }
+            } else {
+                flag_attestation_review_required(
                     &mut tx,
                     actor.account_id,
-                    device_subject_id,
+                    None,
                     attestation_id,
+                    reason_class,
                 )
                 .await?;
-                if hard_block_policy(&body.policy_mode) {
-                    let revoked =
-                        revoke_account_protected_warden_access(&mut tx, actor.account_id).await?;
-                    propagation = Some(json!({
-                        "schema_version": 1,
-                        "kind": "blocked_device_subject",
-                        "account_status_blocked": revoked.account_status_blocked,
-                        "tickets_revoked": revoked.tickets_revoked,
-                    }));
-                }
             }
-        } else if high_confidence_tamper {
+            if hard_block_policy(&body.policy_mode) {
+                let revoked =
+                    revoke_account_protected_warden_access(&mut tx, actor.account_id).await?;
+                propagation = Some(json!({
+                    "schema_version": 1,
+                    "kind": reason_class,
+                    "account_status_blocked": revoked.account_status_blocked,
+                    "sessions_revoked": revoked.sessions_revoked,
+                    "tickets_revoked": revoked.tickets_revoked,
+                }));
+            }
+        } else if reviewable_security_evidence {
             let evidence_flag_id = record_high_confidence_tamper_flag(
                 &mut tx,
                 actor.account_id,
                 device_subject_id,
                 attestation_id,
-                tamper_reason_class.as_str(),
+                reason_class,
             )
             .await?;
             if let Some(device_subject_id) = device_subject_id {
@@ -393,7 +439,7 @@ pub async fn submit_attestation(depot: &Depot, req: &mut Request, res: &mut Resp
                             &mut tx,
                             actor.account_id,
                             device_subject_id,
-                            tamper_reason_class.as_str(),
+                            reason_class,
                             attestation_id,
                             device_confidence_score,
                         )
@@ -473,6 +519,7 @@ fn parse_device_evidence(body: &DeviceEvidenceBody) -> Result<DeviceEvidenceOwne
             })
         })
         .collect::<Result<Vec<_>, BackendError>>()?;
+    validate_device_signal_set(&signals)?;
     Ok(DeviceEvidenceOwned {
         subject_material: decode_signal_bytes(&body.subject_material_base64)?,
         device_key_public_material: body
@@ -524,20 +571,142 @@ fn hard_block_policy(value: &str) -> bool {
 
 fn tamper_policy_action(
     policy_mode: &str,
+    decision: &str,
+    reason_class: &str,
     device_confidence_score: u16,
-    high_confidence_tamper: bool,
+    reviewable_security_evidence: bool,
+    device: Option<&DeviceEvidenceOwned>,
+    device_policy: Option<&DeviceSubjectPolicyState>,
 ) -> TamperPolicyAction {
-    if !high_confidence_tamper {
+    if !reviewable_security_evidence {
         return TamperPolicyAction::FlagOnly;
     }
-    if hard_block_policy(policy_mode) && device_confidence_score >= AUTOMATIC_BLOCK_CONFIDENCE_SCORE
-    {
+    if should_auto_block_device(
+        policy_mode,
+        decision,
+        reason_class,
+        device_confidence_score,
+        device,
+        device_policy,
+    ) {
         return TamperPolicyAction::Block;
     }
     if ranked_mode_requires_device(policy_mode) {
         return TamperPolicyAction::Quarantine;
     }
     TamperPolicyAction::FlagOnly
+}
+
+fn should_auto_block_device(
+    policy_mode: &str,
+    decision: &str,
+    reason_class: &str,
+    device_confidence_score: u16,
+    device: Option<&DeviceEvidenceOwned>,
+    device_policy: Option<&DeviceSubjectPolicyState>,
+) -> bool {
+    hard_block_policy(policy_mode)
+        && decision_denies_session(decision)
+        && auto_block_reason_class(reason_class)
+        && device_confidence_score >= AUTOMATIC_BLOCK_CONFIDENCE_SCORE
+        && device_has_auto_block_anchor(device, device_policy)
+}
+
+fn decision_denies_session(value: &str) -> bool {
+    matches!(value, "deny_admission" | "deny_session")
+}
+
+fn auto_block_reason_class(value: &str) -> bool {
+    matches!(
+        value,
+        "tpm_continuity_high_confidence_tamper"
+            | "repeated_high_confidence_tamper"
+            | "composite_score_threshold"
+            | "high_confidence_tamper"
+            | "protected_integrity_failed"
+    )
+}
+
+fn device_has_auto_block_anchor(
+    device: Option<&DeviceEvidenceOwned>,
+    device_policy: Option<&DeviceSubjectPolicyState>,
+) -> bool {
+    if device_policy.is_some_and(|policy| policy.strong_signal_count > 0) {
+        return true;
+    }
+    if device.is_some_and(|device| device.signals.iter().any(is_strong_device_anchor)) {
+        return true;
+    }
+    if device_policy.is_some_and(|policy| policy.medium_signal_count >= 2) {
+        return true;
+    }
+    device.is_some_and(|device| {
+        let independent_stable = device
+            .signals
+            .iter()
+            .filter(|signal| {
+                signal.stability == WardenDeviceSignalStability::HardwareLikelyStable
+                    && matches!(
+                        signal.confidence,
+                        WardenDeviceSignalConfidence::Strong | WardenDeviceSignalConfidence::Medium
+                    )
+            })
+            .map(|signal| signal.kind)
+            .collect::<HashSet<_>>()
+            .len();
+        independent_stable >= 2
+    })
+}
+
+fn is_strong_device_anchor(signal: &DeviceSignalOwned) -> bool {
+    signal.confidence == WardenDeviceSignalConfidence::Strong
+        && matches!(
+            signal.kind,
+            WardenDeviceSignalKind::TpmDeviceKey
+                | WardenDeviceSignalKind::TpmAttestationPublic
+                | WardenDeviceSignalKind::WardenInstallSecret
+        )
+        && matches!(
+            signal.stability,
+            WardenDeviceSignalStability::HardwareAnchored
+                | WardenDeviceSignalStability::InstallStable
+        )
+}
+
+fn validate_device_signal_set(signals: &[DeviceSignalOwned]) -> Result<(), BackendError> {
+    if !signals.is_empty()
+        && signals.iter().all(|signal| {
+            matches!(
+                signal.confidence,
+                WardenDeviceSignalConfidence::Weak | WardenDeviceSignalConfidence::ContextOnly
+            )
+        })
+    {
+        return Err(BackendError::bad_request(
+            "invalid_warden_device_evidence",
+            "Warden device signal sets cannot be weak-only.",
+        ));
+    }
+    let mut seen = HashSet::new();
+    for signal in signals {
+        if signal.raw_value.iter().all(|byte| *byte == 0) {
+            return Err(BackendError::bad_request(
+                "invalid_warden_device_evidence",
+                "Warden device signal material cannot be all-zero.",
+            ));
+        }
+        if !seen.insert((
+            signal.kind,
+            signal.source_version.as_str(),
+            signal.raw_value.as_slice(),
+        )) {
+            return Err(BackendError::bad_request(
+                "invalid_warden_device_evidence",
+                "Duplicate Warden device signal evidence was provided.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn high_confidence_tamper_reported(body: &WardenAttestationBody, confidence_score: u16) -> bool {
@@ -565,6 +734,7 @@ fn tamper_reason_class(body: &WardenAttestationBody) -> String {
                     | "repeated_high_confidence_tamper"
                     | "composite_score_threshold"
                     | "high_confidence_tamper"
+                    | "protected_integrity_failed"
             )
         })
         .or_else(|| {
@@ -579,6 +749,7 @@ fn tamper_reason_class(body: &WardenAttestationBody) -> String {
                             | "repeated_high_confidence_tamper"
                             | "composite_score_threshold"
                             | "high_confidence_tamper"
+                            | "protected_integrity_failed"
                     )
                 })
         })
@@ -593,7 +764,9 @@ async fn load_device_subject_policy_state(
     let row = sqlx::query!(
         r#"
         SELECT
-          status::text AS "status!"
+          status::text AS "status!",
+          strong_signal_count AS "strong_signal_count!",
+          medium_signal_count AS "medium_signal_count!"
         FROM warden_device_subjects
         WHERE id = $1
         "#,
@@ -603,6 +776,150 @@ async fn load_device_subject_policy_state(
     .await?;
     Ok(DeviceSubjectPolicyState {
         status_blocked: row.status == "blocked",
+        strong_signal_count: u16::try_from(row.strong_signal_count).unwrap_or(u16::MAX),
+        medium_signal_count: u16::try_from(row.medium_signal_count).unwrap_or(u16::MAX),
+    })
+}
+
+async fn load_block_policy_state(
+    state: &crate::state::AppState,
+    account_id: uuid::Uuid,
+    device_subject_id: Option<uuid::Uuid>,
+) -> Result<BlockPolicyState, BackendError> {
+    let account_blocked = sqlx::query_scalar!(
+        r#"
+        SELECT EXISTS (
+          SELECT 1
+          FROM accounts
+          WHERE id = $1
+            AND status = 'warden_blocked'::account_status
+        ) OR EXISTS (
+          SELECT 1
+          FROM warden_blocks
+          WHERE account_id = $1
+            AND active = true
+            AND (expires_at IS NULL OR expires_at > now())
+        ) AS "blocked!"
+        "#,
+        account_id
+    )
+    .fetch_one(&state.pool)
+    .await?;
+
+    let linked_device_blocked = sqlx::query_scalar!(
+        r#"
+        SELECT EXISTS (
+          SELECT 1
+          FROM warden_account_blocks
+          WHERE account_id = $1
+            AND active = true
+            AND device_subject_id IS NOT NULL
+        ) AS "blocked!"
+        "#,
+        account_id
+    )
+    .fetch_one(&state.pool)
+    .await?;
+
+    let device_subject_blocked = if let Some(device_subject_id) = device_subject_id {
+        sqlx::query_scalar!(
+            r#"
+            SELECT EXISTS (
+              SELECT 1
+              FROM warden_device_subjects
+              WHERE id = $1
+                AND status = 'blocked'::warden_device_subject_status
+            ) OR EXISTS (
+              SELECT 1
+              FROM warden_blocks
+              WHERE device_subject_id = $1
+                AND active = true
+                AND (expires_at IS NULL OR expires_at > now())
+            ) AS "blocked!"
+            "#,
+            device_subject_id
+        )
+        .fetch_one(&state.pool)
+        .await?
+    } else {
+        false
+    };
+
+    Ok(BlockPolicyState {
+        account_blocked,
+        device_subject_blocked,
+        linked_device_blocked,
+    })
+}
+
+fn validate_driver_and_service_evidence(body: &WardenAttestationBody) -> Result<(), BackendError> {
+    validate_optional_policy_text(body.service_health.as_deref())?;
+    validate_optional_policy_text(body.driver_health.as_deref())?;
+    validate_optional_policy_text(body.process_protection.as_deref())?;
+    if ranked_mode_requires_device(&body.policy_mode)
+        && (body.service_health.is_none()
+            || body.driver_health.is_none()
+            || body.process_protection.is_none())
+    {
+        return Err(BackendError::bad_request(
+            "invalid_warden_protected_evidence",
+            "Ranked Warden attestation requires service, driver, and process protection evidence.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_optional_policy_text(value: Option<&str>) -> Result<(), BackendError> {
+    if let Some(value) = value
+        && (value.is_empty()
+            || value.len() > 64
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || matches!(byte, b'0'..=b'9' | b'_')))
+    {
+        return Err(BackendError::bad_request(
+            "invalid_warden_protected_evidence",
+            "Warden protected evidence fields must be bounded snake-case ASCII.",
+        ));
+    }
+    Ok(())
+}
+
+fn protected_evidence_decision_reason(body: &WardenAttestationBody) -> Option<&'static str> {
+    if !ranked_mode_requires_device(&body.policy_mode) {
+        return None;
+    }
+    if !matches!(body.service_health.as_deref(), Some("healthy" | "ready")) {
+        return Some("service_unavailable");
+    }
+    match body.driver_health.as_deref() {
+        Some("healthy") => {}
+        Some("degraded") => return Some("driver_unhealthy"),
+        Some("unavailable" | "missing") => return Some("driver_unavailable"),
+        _ => return Some("driver_unhealthy"),
+    }
+    if !matches!(
+        body.process_protection.as_deref(),
+        Some("protected" | "enabled" | "ready")
+    ) {
+        return Some("process_protection_unavailable");
+    }
+    if protected_integrity_failed_reported(body) {
+        return Some("protected_integrity_failed");
+    }
+    None
+}
+
+fn protected_integrity_failed_reported(body: &WardenAttestationBody) -> bool {
+    body.compact_evidence.as_ref().is_some_and(|evidence| {
+        evidence
+            .get("protected_integrity_failed")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+            || evidence
+                .get("protected_integrity_status")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| value == "failed")
     })
 }
 
@@ -615,8 +932,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        TamperPolicyAction, WardenAttestationBody, high_confidence_tamper_reported,
-        tamper_policy_action, tamper_reason_class,
+        DeviceSubjectPolicyState, TamperPolicyAction, WardenAttestationBody,
+        high_confidence_tamper_reported, protected_evidence_decision_reason, tamper_policy_action,
+        tamper_reason_class, validate_driver_and_service_evidence,
     };
 
     fn body(compact_evidence: Option<serde_json::Value>) -> WardenAttestationBody {
@@ -649,17 +967,89 @@ mod tests {
 
     #[test]
     fn ranked_enforce_blocks_only_at_auto_block_threshold() {
+        let strong_anchor_policy = DeviceSubjectPolicyState {
+            status_blocked: false,
+            strong_signal_count: 1,
+            medium_signal_count: 0,
+        };
+        let weak_policy = DeviceSubjectPolicyState {
+            status_blocked: false,
+            strong_signal_count: 0,
+            medium_signal_count: 0,
+        };
         assert_eq!(
-            tamper_policy_action("ranked_enforce", 949, true),
+            tamper_policy_action(
+                "ranked_enforce",
+                "deny_admission",
+                "high_confidence_tamper",
+                949,
+                true,
+                None,
+                Some(&strong_anchor_policy),
+            ),
             TamperPolicyAction::Quarantine
         );
         assert_eq!(
-            tamper_policy_action("ranked_enforce", 950, true),
+            tamper_policy_action(
+                "ranked_enforce",
+                "deny_admission",
+                "high_confidence_tamper",
+                950,
+                true,
+                None,
+                Some(&strong_anchor_policy),
+            ),
             TamperPolicyAction::Block
         );
         assert_eq!(
-            tamper_policy_action("public_observe", 1000, true),
+            tamper_policy_action(
+                "ranked_enforce",
+                "deny_admission",
+                "high_confidence_tamper",
+                950,
+                true,
+                None,
+                Some(&weak_policy),
+            ),
+            TamperPolicyAction::Quarantine
+        );
+        assert_eq!(
+            tamper_policy_action(
+                "public_observe",
+                "allow",
+                "high_confidence_tamper",
+                1000,
+                true,
+                None,
+                Some(&strong_anchor_policy),
+            ),
             TamperPolicyAction::FlagOnly
+        );
+    }
+
+    #[test]
+    fn ranked_policy_requires_protected_evidence_and_maps_failures() {
+        let missing = body(None);
+        assert!(validate_driver_and_service_evidence(&missing).is_err());
+
+        let mut healthy = body(None);
+        healthy.service_health = Some("healthy".to_owned());
+        healthy.driver_health = Some("healthy".to_owned());
+        healthy.process_protection = Some("protected".to_owned());
+        assert!(validate_driver_and_service_evidence(&healthy).is_ok());
+        assert_eq!(protected_evidence_decision_reason(&healthy), None);
+
+        healthy.driver_health = Some("unavailable".to_owned());
+        assert_eq!(
+            protected_evidence_decision_reason(&healthy),
+            Some("driver_unavailable")
+        );
+
+        healthy.driver_health = Some("healthy".to_owned());
+        healthy.compact_evidence = Some(json!({ "protected_integrity_failed": true }));
+        assert_eq!(
+            protected_evidence_decision_reason(&healthy),
+            Some("protected_integrity_failed")
         );
     }
 

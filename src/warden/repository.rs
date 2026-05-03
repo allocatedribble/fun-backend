@@ -176,6 +176,7 @@ pub struct WardenBlockPropagationResult {
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 pub struct WardenAccessRevocationResult {
     pub account_status_blocked: bool,
+    pub sessions_revoked: u64,
     pub tickets_revoked: u64,
 }
 
@@ -922,8 +923,22 @@ pub async fn revoke_account_protected_warden_access(
     .await?
     .rows_affected();
 
+    let sessions_revoked = sqlx::query!(
+        r#"
+        UPDATE sessions
+        SET revoked_at = now()
+        WHERE account_id = $1
+          AND revoked_at IS NULL
+        "#,
+        account_id
+    )
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+
     Ok(WardenAccessRevocationResult {
         account_status_blocked: status_rows > 0,
+        sessions_revoked,
         tickets_revoked,
     })
 }

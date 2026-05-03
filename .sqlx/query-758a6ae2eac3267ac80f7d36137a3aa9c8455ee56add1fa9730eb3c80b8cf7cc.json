@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT\n          status::text AS \"status!\",\n          strong_signal_count AS \"strong_signal_count!\",\n          medium_signal_count AS \"medium_signal_count!\"\n        FROM warden_device_subjects\n        WHERE id = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "strong_signal_count!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 2,
+        "name": "medium_signal_count!",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false
+    ]
+  },
+  "hash": "758a6ae2eac3267ac80f7d36137a3aa9c8455ee56add1fa9730eb3c80b8cf7cc"
+}

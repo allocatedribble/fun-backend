@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT EXISTS (\n          SELECT 1\n          FROM accounts\n          WHERE id = $1\n            AND status = 'warden_blocked'::account_status\n        ) OR EXISTS (\n          SELECT 1\n          FROM warden_blocks\n          WHERE account_id = $1\n            AND active = true\n            AND (expires_at IS NULL OR expires_at > now())\n        ) AS \"blocked!\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "blocked!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a0277cf039b84b9aa2e78cb63b66a32d170c2b2b43d3a784fe33fbb3c3ab7264"
+}
