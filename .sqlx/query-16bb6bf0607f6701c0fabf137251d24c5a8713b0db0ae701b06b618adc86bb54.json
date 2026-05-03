@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO warden_flags (\n          account_id,\n          device_subject_id,\n          attestation_id,\n          severity,\n          reason_class,\n          source,\n          summary\n        )\n        VALUES (\n          $1,\n          $2,\n          $3,\n          'policy_blocking'::warden_flag_severity,\n          'blocked_device_subject',\n          'warden_attestation',\n          'Blocked Warden device subject attempted protected admission.'\n        )\n        RETURNING id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "16bb6bf0607f6701c0fabf137251d24c5a8713b0db0ae701b06b618adc86bb54"
+}

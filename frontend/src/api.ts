@@ -1,0 +1,333 @@
+import { bearerHeaders, type AuthCapability, type BackendAuthTicket } from './auth';
+
+export type ApiFailure = {
+  error?: string;
+  message?: string;
+};
+
+export type WardenUserListItem = {
+  subject_id: string;
+  display_name: string;
+  handle: string;
+  status: string;
+  email_redacted?: string | null;
+  open_flag_count: number;
+  linked_device_count: number;
+  last_warden_decision?: string | null;
+  last_seen_at?: string | null;
+};
+
+export type WardenUsersResponse = {
+  users: WardenUserListItem[];
+  next_cursor?: string | null;
+};
+
+export type WardenFlag = {
+  id: string;
+  severity: string;
+  status: string;
+  reason_class: string;
+  summary: string;
+  created_at: string;
+  account_subject_id?: string | null;
+};
+
+export type WardenUserDevice = {
+  id: string;
+  digest_prefix: string;
+  status: string;
+  confidence_score: number;
+  last_seen_at: string;
+  last_decision?: string | null;
+};
+
+export type WardenUserAttestation = {
+  id: string;
+  device_subject_id?: string | null;
+  decision: string;
+  reason_class: string;
+  device_confidence_score: number;
+  created_at: string;
+};
+
+export type WardenAuditItem = {
+  id: string;
+  action: string;
+  request_id?: string | null;
+  created_at: string;
+  metadata: Record<string, unknown>;
+};
+
+export type WardenUserDetail = {
+  subject_id: string;
+  display_name: string;
+  handle: string;
+  status: string;
+  email_redacted?: string | null;
+  flags: WardenFlag[];
+  linked_devices: WardenUserDevice[];
+  recent_attestations: WardenUserAttestation[];
+  audit_trail: WardenAuditItem[];
+};
+
+export type DeviceSignalSummary = {
+  kind: string;
+  stability: string;
+  confidence: string;
+  digest_prefix: string;
+  source_version: string;
+  seen_count: number;
+  last_seen_at: string;
+};
+
+export type DeviceLinkedAccount = {
+  subject_id: string;
+  display_name: string;
+  handle: string;
+  account_status: string;
+  first_seen_at: string;
+  last_seen_at: string;
+  seen_count: number;
+  last_decision?: string | null;
+};
+
+export type DeviceRecentDecision = {
+  attestation_id: string;
+  account_subject_id?: string | null;
+  decision: string;
+  reason_class: string;
+  created_at: string;
+};
+
+export type WardenDeviceDetail = {
+  id: string;
+  digest_prefix: string;
+  status: string;
+  confidence_score: number;
+  strong_signal_count: number;
+  medium_signal_count: number;
+  weak_signal_count: number;
+  first_seen_at: string;
+  last_seen_at: string;
+  signals: DeviceSignalSummary[];
+  linked_accounts: DeviceLinkedAccount[];
+  recent_decisions: DeviceRecentDecision[];
+  flags: WardenFlag[];
+};
+
+export type WardenBlockPropagationResult = {
+  block_id: string;
+  linked_account_count: number;
+  sessions_revoked: number;
+  tickets_revoked: number;
+  flags_created: number;
+};
+
+export type WardenUnblockPropagationResult = {
+  device_subject_id: string;
+  blocks_lifted: number;
+  account_blocks_lifted: number;
+  linked_account_count: number;
+  account_statuses_restored: number;
+  flags_cleared: number;
+};
+
+export type WardenArtifactListItem = {
+  id: string;
+  status: string;
+  original_filename_redacted: string;
+  byte_len: number;
+  blake3_prefix: string;
+  sha256_prefix: string;
+  static_metadata: Record<string, unknown>;
+  analysis_summary: Record<string, unknown>;
+  created_at: string;
+};
+
+export type WardenArtifactListResponse = {
+  artifacts: WardenArtifactListItem[];
+  next_cursor?: string | null;
+};
+
+export type WardenArtifactDetail = WardenArtifactListItem;
+
+export type WardenArtifactUploadResponse = {
+  artifact_id: string;
+  blake3_prefix: string;
+  sha256_prefix: string;
+  byte_len: number;
+  status: string;
+};
+
+export async function apiJson<T>(
+  path: string,
+  init: RequestInit & { ticket?: BackendAuthTicket } = {}
+): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body && !headers.has('content-type')) {
+    headers.set('content-type', 'application/json');
+  }
+  if (init.ticket) {
+    Object.entries(bearerHeaders(init.ticket)).forEach(([key, value]) => headers.set(key, value));
+  }
+  const response = await fetch(path, {
+    ...init,
+    headers
+  });
+  const payload = (await response.json().catch(() => ({}))) as T & ApiFailure;
+  if (!response.ok) {
+    throw new Error(payload.message ?? payload.error ?? 'Backend request failed.');
+  }
+  return payload;
+}
+
+export async function requestBackendTicket(
+  sessionToken: string,
+  capabilities: AuthCapability[]
+): Promise<BackendAuthTicket> {
+  return apiJson<BackendAuthTicket>('/api/auth/ticket', {
+    method: 'POST',
+    body: JSON.stringify({
+      session_token: sessionToken,
+      audience: 'fun_backend',
+      requested_capabilities: capabilities
+    })
+  });
+}
+
+export async function listWardenUsers(
+  ticket: BackendAuthTicket,
+  query: Record<string, string>
+): Promise<WardenUsersResponse> {
+  const params = new URLSearchParams(query);
+  return apiJson<WardenUsersResponse>(`/api/admin/warden/users?${params.toString()}`, {
+    ticket
+  });
+}
+
+export async function getWardenUser(
+  ticket: BackendAuthTicket,
+  subjectId: string
+): Promise<WardenUserDetail> {
+  return apiJson<WardenUserDetail>(`/api/admin/warden/users/${subjectId}`, { ticket });
+}
+
+export async function getWardenDevice(
+  ticket: BackendAuthTicket,
+  deviceSubjectId: string
+): Promise<WardenDeviceDetail> {
+  return apiJson<WardenDeviceDetail>(`/api/admin/warden/devices/${deviceSubjectId}`, { ticket });
+}
+
+export async function blockWardenDevice(
+  ticket: BackendAuthTicket,
+  deviceSubjectId: string,
+  reasonClass: string
+): Promise<WardenBlockPropagationResult> {
+  return apiJson<WardenBlockPropagationResult>(
+    `/api/admin/warden/devices/${deviceSubjectId}/block`,
+    {
+      method: 'POST',
+      ticket,
+      body: JSON.stringify({
+        reason_class: reasonClass,
+        confirmation: 'block_device_subject'
+      })
+    }
+  );
+}
+
+export async function unblockWardenDevice(
+  ticket: BackendAuthTicket,
+  deviceSubjectId: string,
+  reasonClass: string,
+  clearAccountFlags: boolean
+): Promise<WardenUnblockPropagationResult> {
+  return apiJson<WardenUnblockPropagationResult>(
+    `/api/admin/warden/devices/${deviceSubjectId}/unblock`,
+    {
+      method: 'POST',
+      ticket,
+      body: JSON.stringify({
+        reason_class: reasonClass,
+        confirmation: 'unblock_device_subject',
+        clear_account_flags: clearAccountFlags
+      })
+    }
+  );
+}
+
+export async function requestWardenDeviceUnblock(
+  ticket: BackendAuthTicket,
+  deviceSubjectId: string,
+  reasonClass: string,
+  notes: string
+): Promise<{ requested: boolean; device_subject_id: string }> {
+  return apiJson<{ requested: boolean; device_subject_id: string }>(
+    `/api/admin/warden/devices/${deviceSubjectId}/unblock-request`,
+    {
+      method: 'POST',
+      ticket,
+      body: JSON.stringify({
+        reason_class: reasonClass,
+        notes
+      })
+    }
+  );
+}
+
+export async function blockWardenAccount(
+  ticket: BackendAuthTicket,
+  subjectId: string,
+  reasonClass: string
+): Promise<{ block_id: string; sessions_revoked: number; tickets_revoked: number }> {
+  return apiJson<{ block_id: string; sessions_revoked: number; tickets_revoked: number }>(
+    `/api/admin/warden/accounts/${subjectId}/block`,
+    {
+      method: 'POST',
+      ticket,
+      body: JSON.stringify({
+        reason_class: reasonClass,
+        confirmation: 'block_account'
+      })
+    }
+  );
+}
+
+export async function resolveWardenFlag(
+  ticket: BackendAuthTicket,
+  flagId: string,
+  status: 'confirmed' | 'cleared' | 'expired',
+  summary?: string
+): Promise<{ resolved: boolean; flag_id: string; status: string }> {
+  return apiJson<{ resolved: boolean; flag_id: string; status: string }>(
+    `/api/admin/warden/flags/${flagId}/resolve`,
+    {
+      method: 'POST',
+      ticket,
+      body: JSON.stringify({ status, summary })
+    }
+  );
+}
+
+export async function listWardenArtifacts(
+  ticket: BackendAuthTicket
+): Promise<WardenArtifactListResponse> {
+  return apiJson<WardenArtifactListResponse>('/api/admin/warden/artifacts', { ticket });
+}
+
+export async function uploadWardenArtifact(
+  ticket: BackendAuthTicket,
+  payload: {
+    artifact_type: string;
+    bytes_base64: string;
+    original_filename_redacted?: string;
+    notes?: string;
+  }
+): Promise<WardenArtifactUploadResponse> {
+  return apiJson<WardenArtifactUploadResponse>('/api/admin/warden/artifacts', {
+    method: 'POST',
+    ticket,
+    body: JSON.stringify(payload)
+  });
+}

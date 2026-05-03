@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE warden_flags\n            SET status = 'cleared'::warden_flag_status,\n                cleared_by_account_id = $2,\n                cleared_at = now()\n            WHERE device_subject_id = $1\n              AND status = 'open'::warden_flag_status\n              AND severity = 'policy_blocking'::warden_flag_severity\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "940fa5838c6ffc1f1d2c79ee788520d8cf02715e6257d35f44cf2734f2cfd0bc"
+}

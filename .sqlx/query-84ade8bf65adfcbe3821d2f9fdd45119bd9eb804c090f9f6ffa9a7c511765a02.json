@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE accounts a\n            SET status = 'active'::account_status,\n                updated_at = now()\n            WHERE a.id = ANY($1)\n              AND a.status = 'warden_blocked'::account_status\n              AND a.deleted_at IS NULL\n              AND NOT EXISTS (\n                SELECT 1\n                FROM warden_account_blocks wab\n                WHERE wab.account_id = a.id\n                  AND wab.active = true\n              )\n              AND NOT EXISTS (\n                SELECT 1\n                FROM warden_blocks wb\n                WHERE wb.account_id = a.id\n                  AND wb.active = true\n              )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "84ade8bf65adfcbe3821d2f9fdd45119bd9eb804c090f9f6ffa9a7c511765a02"
+}

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE warden_flags\n        SET attestation_id = $3,\n            severity = 'policy_blocking'::warden_flag_severity,\n            status = 'open'::warden_flag_status,\n            source = 'warden_attestation',\n            summary = 'Blocked Warden device subject attempted protected admission.'\n        WHERE id = (\n          SELECT id\n          FROM warden_flags\n          WHERE account_id = $1\n            AND device_subject_id = $2\n            AND reason_class = 'blocked_device_subject'\n            AND status = 'open'::warden_flag_status\n          ORDER BY created_at DESC\n          LIMIT 1\n        )\n        RETURNING id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "dbc374caf254b0dfa56cdef0bfa7e81b1c22dd539ed93f765d4b99f3c378b8cf"
+}

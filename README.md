@@ -52,6 +52,19 @@ contract.
 - `POST /api/auth/ticket/revoke`
 - `POST /api/auth/logout`
 - `GET /api/profile/me`
+- `POST /api/warden/challenge`
+- `POST /api/warden/attest`
+- `GET /api/admin/warden/users`
+- `GET /api/admin/warden/users/{subject_id}`
+- `GET /api/admin/warden/devices/{device_subject_id}`
+- `POST /api/admin/warden/devices/{device_subject_id}/block`
+- `POST /api/admin/warden/devices/{device_subject_id}/unblock`
+- `POST /api/admin/warden/devices/{device_subject_id}/unblock-request`
+- `POST /api/admin/warden/accounts/{subject_id}/block`
+- `POST /api/admin/warden/flags/{flag_id}/resolve`
+- `GET /api/admin/warden/artifacts`
+- `POST /api/admin/warden/artifacts`
+- `GET /api/admin/warden/artifacts/{artifact_id}`
 - `/*path` serves `frontend/dist` with `index.html` fallback after the Svelte
   frontend is built.
 

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE warden_device_subjects\n        SET status = 'watch'::warden_device_subject_status,\n            blocked_at = NULL,\n            blocked_by_account_id = NULL,\n            block_reason = NULL,\n            block_reason_class = NULL,\n            block_policy_version = NULL,\n            updated_at = now()\n        WHERE id = $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b122acdd0b797e61c38b9cb9a493d83a7c70bac9411ab8c24dbbc7df4099d894"
+}

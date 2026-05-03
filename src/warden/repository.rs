@@ -173,6 +173,28 @@ pub struct WardenBlockPropagationResult {
     pub flags_created: u64,
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+pub struct WardenAccessRevocationResult {
+    pub account_status_blocked: bool,
+    pub tickets_revoked: u64,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+pub struct WardenQuarantineResult {
+    pub device_subject_id: Uuid,
+    pub linked_account_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+pub struct WardenUnblockPropagationResult {
+    pub device_subject_id: Uuid,
+    pub blocks_lifted: u64,
+    pub account_blocks_lifted: u64,
+    pub linked_account_count: u64,
+    pub account_statuses_restored: u64,
+    pub flags_cleared: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct WardenCodeArtifactInput {
     pub uploaded_by_account_id: Uuid,
@@ -608,10 +630,6 @@ pub async fn block_device_subject_and_linked_accounts(
     })
 }
 
-#[allow(
-    dead_code,
-    reason = "Warden block propagation is called by policy routes once admin/service endpoints land"
-)]
 pub async fn block_warden_device_subject(
     state: &AppState,
     device_subject_id: Uuid,
@@ -723,6 +741,454 @@ pub async fn block_warden_device_subject(
 
     tx.commit().await?;
     Ok(result)
+}
+
+pub async fn refresh_blocked_device_subject_flag(
+    tx: &mut Transaction<'_, Postgres>,
+    account_id: Uuid,
+    device_subject_id: Uuid,
+    attestation_id: Uuid,
+) -> Result<Uuid, BackendError> {
+    let updated = sqlx::query_scalar!(
+        r#"
+        UPDATE warden_flags
+        SET attestation_id = $3,
+            severity = 'policy_blocking'::warden_flag_severity,
+            status = 'open'::warden_flag_status,
+            source = 'warden_attestation',
+            summary = 'Blocked Warden device subject attempted protected admission.'
+        WHERE id = (
+          SELECT id
+          FROM warden_flags
+          WHERE account_id = $1
+            AND device_subject_id = $2
+            AND reason_class = 'blocked_device_subject'
+            AND status = 'open'::warden_flag_status
+          ORDER BY created_at DESC
+          LIMIT 1
+        )
+        RETURNING id
+        "#,
+        account_id,
+        device_subject_id,
+        attestation_id
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    if let Some(flag_id) = updated {
+        return Ok(flag_id);
+    }
+
+    sqlx::query_scalar!(
+        r#"
+        INSERT INTO warden_flags (
+          account_id,
+          device_subject_id,
+          attestation_id,
+          severity,
+          reason_class,
+          source,
+          summary
+        )
+        VALUES (
+          $1,
+          $2,
+          $3,
+          'policy_blocking'::warden_flag_severity,
+          'blocked_device_subject',
+          'warden_attestation',
+          'Blocked Warden device subject attempted protected admission.'
+        )
+        RETURNING id
+        "#,
+        account_id,
+        device_subject_id,
+        attestation_id
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(BackendError::from)
+}
+
+pub async fn record_high_confidence_tamper_flag(
+    tx: &mut Transaction<'_, Postgres>,
+    account_id: Uuid,
+    device_subject_id: Option<Uuid>,
+    attestation_id: Uuid,
+    reason_class: &str,
+) -> Result<Uuid, BackendError> {
+    sqlx::query_scalar!(
+        r#"
+        INSERT INTO warden_flags (
+          account_id,
+          device_subject_id,
+          attestation_id,
+          severity,
+          reason_class,
+          source,
+          summary
+        )
+        VALUES (
+          $1,
+          $2,
+          $3,
+          'high_confidence'::warden_flag_severity,
+          $4,
+          'warden_attestation',
+          'High-confidence Warden tamper evidence was reported.'
+        )
+        RETURNING id
+        "#,
+        account_id,
+        device_subject_id,
+        attestation_id,
+        reason_class
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(BackendError::from)
+}
+
+pub async fn flag_attestation_review_required(
+    tx: &mut Transaction<'_, Postgres>,
+    account_id: Uuid,
+    device_subject_id: Option<Uuid>,
+    attestation_id: Uuid,
+    reason_class: &str,
+) -> Result<Uuid, BackendError> {
+    sqlx::query_scalar!(
+        r#"
+        INSERT INTO warden_flags (
+          account_id,
+          device_subject_id,
+          attestation_id,
+          severity,
+          reason_class,
+          source,
+          summary
+        )
+        VALUES (
+          $1,
+          $2,
+          $3,
+          'suspicious'::warden_flag_severity,
+          $4,
+          'warden_attestation',
+          'Warden attestation requires policy review.'
+        )
+        RETURNING id
+        "#,
+        account_id,
+        device_subject_id,
+        attestation_id,
+        reason_class
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(BackendError::from)
+}
+
+pub async fn revoke_account_protected_warden_access(
+    tx: &mut Transaction<'_, Postgres>,
+    account_id: Uuid,
+) -> Result<WardenAccessRevocationResult, BackendError> {
+    let status_rows = sqlx::query!(
+        r#"
+        UPDATE accounts
+        SET status = 'warden_blocked'::account_status,
+            updated_at = now()
+        WHERE id = $1
+          AND status <> 'deleted'::account_status
+          AND deleted_at IS NULL
+          AND status <> 'warden_blocked'::account_status
+        "#,
+        account_id
+    )
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+
+    let tickets_revoked = sqlx::query!(
+        r#"
+        UPDATE auth_tickets
+        SET revoked_at = now()
+        WHERE account_id = $1
+          AND revoked_at IS NULL
+        "#,
+        account_id
+    )
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+
+    Ok(WardenAccessRevocationResult {
+        account_status_blocked: status_rows > 0,
+        tickets_revoked,
+    })
+}
+
+pub async fn quarantine_device_subject_for_policy(
+    tx: &mut Transaction<'_, Postgres>,
+    actor_account_id: Uuid,
+    device_subject_id: Uuid,
+    reason_class: &str,
+    attestation_id: Uuid,
+    confidence_score: u16,
+) -> Result<WardenQuarantineResult, BackendError> {
+    sqlx::query!(
+        r#"
+        UPDATE warden_device_subjects
+        SET status = 'quarantined'::warden_device_subject_status,
+            block_reason_class = $2,
+            updated_at = now()
+        WHERE id = $1
+          AND status <> 'blocked'::warden_device_subject_status
+        "#,
+        device_subject_id,
+        reason_class
+    )
+    .execute(&mut **tx)
+    .await?;
+
+    let linked_account_count = sqlx::query_scalar!(
+        r#"
+        SELECT count(*)::bigint AS "count!"
+        FROM warden_account_device_links
+        WHERE device_subject_id = $1
+          AND status <> 'unlinked'::warden_account_device_link_status
+          AND unlinked_at IS NULL
+        "#,
+        device_subject_id
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+
+    sqlx::query!(
+        r#"
+        INSERT INTO warden_admin_audit_events (
+          actor_account_id,
+          action,
+          target_device_subject_id,
+          request_id,
+          metadata
+        )
+        VALUES ($1, 'quarantine_device_subject_policy', $2, $3, $4)
+        "#,
+        actor_account_id,
+        device_subject_id,
+        attestation_id,
+        json!({
+            "schema_version": 1,
+            "reason_class": reason_class,
+            "confidence_score": confidence_score,
+            "linked_account_count": linked_account_count,
+        })
+    )
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(WardenQuarantineResult {
+        device_subject_id,
+        linked_account_count: u64::try_from(linked_account_count).unwrap_or(u64::MAX),
+    })
+}
+
+pub async fn unblock_warden_device_subject(
+    state: &AppState,
+    actor_account_id: Uuid,
+    device_subject_id: Uuid,
+    reason_class: &str,
+    clear_account_flags: bool,
+) -> Result<WardenUnblockPropagationResult, BackendError> {
+    let mut tx = state.pool.begin().await?;
+    let locked_subject = sqlx::query!(
+        r#"
+        SELECT id AS "id!"
+        FROM warden_device_subjects
+        WHERE id = $1
+        FOR UPDATE
+        "#,
+        device_subject_id
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if locked_subject.is_none() {
+        return Err(BackendError::bad_request(
+            "unknown_warden_device_subject",
+            "The Warden device subject was not found.",
+        ));
+    }
+
+    let blocks_lifted = sqlx::query!(
+        r#"
+        UPDATE warden_blocks
+        SET active = false,
+            lifted_at = now(),
+            lifted_by_account_id = $2
+        WHERE device_subject_id = $1
+          AND active = true
+        "#,
+        device_subject_id,
+        actor_account_id
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    let account_blocks_lifted = sqlx::query!(
+        r#"
+        UPDATE warden_account_blocks
+        SET active = false,
+            lifted_at = now(),
+            lifted_by_account_id = $2
+        WHERE device_subject_id = $1
+          AND active = true
+        "#,
+        device_subject_id,
+        actor_account_id
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    sqlx::query!(
+        r#"
+        UPDATE warden_device_subjects
+        SET status = 'watch'::warden_device_subject_status,
+            blocked_at = NULL,
+            blocked_by_account_id = NULL,
+            block_reason = NULL,
+            block_reason_class = NULL,
+            block_policy_version = NULL,
+            updated_at = now()
+        WHERE id = $1
+        "#,
+        device_subject_id
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    let linked_account_rows = sqlx::query!(
+        r#"
+        SELECT account_id AS "account_id!"
+        FROM warden_account_device_links
+        WHERE device_subject_id = $1
+          AND status <> 'unlinked'::warden_account_device_link_status
+          AND unlinked_at IS NULL
+        "#,
+        device_subject_id
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let linked_account_ids: Vec<Uuid> = linked_account_rows
+        .iter()
+        .map(|row| row.account_id)
+        .collect();
+    let linked_account_count = u64::try_from(linked_account_ids.len()).unwrap_or(u64::MAX);
+
+    let account_statuses_restored = if linked_account_ids.is_empty() {
+        0
+    } else {
+        sqlx::query!(
+            r#"
+            UPDATE accounts a
+            SET status = 'active'::account_status,
+                updated_at = now()
+            WHERE a.id = ANY($1)
+              AND a.status = 'warden_blocked'::account_status
+              AND a.deleted_at IS NULL
+              AND NOT EXISTS (
+                SELECT 1
+                FROM warden_account_blocks wab
+                WHERE wab.account_id = a.id
+                  AND wab.active = true
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM warden_blocks wb
+                WHERE wb.account_id = a.id
+                  AND wb.active = true
+              )
+            "#,
+            &linked_account_ids
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+    };
+
+    let flags_cleared = if clear_account_flags {
+        sqlx::query!(
+            r#"
+            UPDATE warden_flags
+            SET status = 'cleared'::warden_flag_status,
+                cleared_by_account_id = $2,
+                cleared_at = now()
+            WHERE device_subject_id = $1
+              AND status = 'open'::warden_flag_status
+              AND severity = 'policy_blocking'::warden_flag_severity
+            "#,
+            device_subject_id,
+            actor_account_id
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+    } else {
+        0
+    };
+
+    sqlx::query!(
+        r#"
+        UPDATE warden_account_device_links
+        SET status = 'active'::warden_account_device_link_status,
+            last_decision = 'device_subject_unblocked',
+            last_seen_at = now()
+        WHERE device_subject_id = $1
+          AND status = 'block_propagated'::warden_account_device_link_status
+          AND unlinked_at IS NULL
+        "#,
+        device_subject_id
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query!(
+        r#"
+        INSERT INTO warden_admin_audit_events (
+          actor_account_id,
+          action,
+          target_device_subject_id,
+          metadata
+        )
+        VALUES ($1, 'unblock_device_subject', $2, $3)
+        "#,
+        actor_account_id,
+        device_subject_id,
+        json!({
+            "schema_version": 1,
+            "reason_class": reason_class,
+            "linked_account_count": linked_account_count,
+            "blocks_lifted": blocks_lifted,
+            "account_blocks_lifted": account_blocks_lifted,
+            "account_statuses_restored": account_statuses_restored,
+            "flags_cleared": flags_cleared,
+        })
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(WardenUnblockPropagationResult {
+        device_subject_id,
+        blocks_lifted,
+        account_blocks_lifted,
+        linked_account_count,
+        account_statuses_restored,
+        flags_cleared,
+    })
 }
 
 #[allow(

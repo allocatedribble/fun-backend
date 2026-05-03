@@ -17,14 +17,17 @@ body {
 }
 
 button,
-input {
+input,
+select,
+textarea {
   font: inherit;
 }
 
 .account-page {
   display: grid;
   min-height: 100vh;
-  place-items: center;
+  gap: 18px;
+  place-items: start center;
   padding: 24px;
   background:
     radial-gradient(circle at 30% -10%, rgba(95, 168, 211, 0.14), transparent 34%),
@@ -116,6 +119,26 @@ input {
   padding: 0 9px;
   color: #f3f7fa;
   background: #080b0e;
+}
+
+select,
+textarea {
+  width: 100%;
+  border: 1px solid rgba(138, 156, 170, 0.22);
+  border-radius: 5px;
+  color: #f3f7fa;
+  background: #080b0e;
+}
+
+select {
+  min-height: 32px;
+  padding: 0 9px;
+}
+
+textarea {
+  min-height: 76px;
+  resize: vertical;
+  padding: 8px 9px;
 }
 
 .error {
@@ -214,7 +237,7 @@ input {
 
 .session-actions {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
 }
 
@@ -223,8 +246,316 @@ button:disabled {
   opacity: 0.45;
 }
 
+.admin-warden {
+  display: grid;
+  gap: 14px;
+  width: min(1400px, 100%);
+}
+
+.admin-heading,
+.warden-panel {
+  border: 1px solid rgba(138, 156, 170, 0.18);
+  border-radius: 8px;
+  background: #0d1115;
+}
+
+.admin-heading {
+  display: flex;
+  gap: 16px;
+  align-items: end;
+  justify-content: space-between;
+  padding: 16px;
+}
+
+.admin-heading span,
+.panel-heading span,
+.identity-grid span,
+.upload-meta span {
+  color: #d7a85b;
+  font-size: 0.72rem;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.admin-heading h1,
+.panel-heading h2,
+.subsection h3 {
+  margin: 0;
+  color: #f3f7fa;
+}
+
+.admin-heading h1 {
+  font-size: 1.3rem;
+}
+
+.admin-tabs,
+.row-actions,
+.action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.admin-tabs button,
+.row-actions button,
+.action-bar button,
+.panel-heading button,
+.upload-zone button,
+.dialog-panel button {
+  min-height: 32px;
+  border: 1px solid rgba(138, 156, 170, 0.2);
+  border-radius: 5px;
+  color: #d9e2e8;
+  background: #11171c;
+}
+
+.admin-tabs button.active {
+  border-color: rgba(215, 168, 91, 0.5);
+  color: #f3f7fa;
+  background: rgba(215, 168, 91, 0.14);
+}
+
+.warden-grid {
+  display: grid;
+  grid-template-columns: minmax(280px, 0.78fr) minmax(360px, 1fr) minmax(360px, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.warden-panel {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px;
+}
+
+.detail-panel {
+  align-content: start;
+}
+
+.panel-heading {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.filter-grid,
+.identity-grid,
+.upload-zone {
+  display: grid;
+  gap: 10px;
+}
+
+.filter-grid {
+  grid-template-columns: minmax(0, 1fr) minmax(120px, 0.4fr) minmax(120px, 0.4fr);
+}
+
+.identity-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.identity-grid div {
+  min-width: 0;
+  border: 1px solid rgba(138, 156, 170, 0.14);
+  border-radius: 6px;
+  padding: 9px;
+  background: #0a0f12;
+}
+
+.identity-grid strong,
+.device-row strong,
+.search-row strong,
+.decision-row strong {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  color: #f3f7fa;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.user-list,
+.device-list,
+.decision-list {
+  display: grid;
+  gap: 7px;
+}
+
+.search-row,
+.device-row,
+.decision-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(90px, auto) minmax(74px, auto) minmax(88px, auto);
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  border: 1px solid rgba(138, 156, 170, 0.14);
+  border-radius: 6px;
+  padding: 9px;
+  color: #a9b7c1;
+  background: #0a0f12;
+  text-align: left;
+}
+
+.decision-row {
+  grid-template-columns: minmax(90px, 0.4fr) minmax(0, 1fr) minmax(140px, auto);
+}
+
+.search-row small,
+.device-row small,
+.decision-row small,
+.muted,
+.empty {
+  color: #82919d;
+  font-size: 0.76rem;
+}
+
+.subsection {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.subsection h3 {
+  font-size: 0.88rem;
+}
+
+.signal-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.signal-counts span,
+.badge {
+  border: 1px solid rgba(138, 156, 170, 0.16);
+  border-radius: 5px;
+  padding: 4px 7px;
+  color: #a9b7c1;
+  background: #10171b;
+  font-size: 0.75rem;
+}
+
+.badge.severity-high_confidence,
+.badge.severity-policy_blocking {
+  border-color: rgba(214, 107, 97, 0.45);
+  color: #f0b0a9;
+}
+
+.table-wrap {
+  max-width: 100%;
+  overflow: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  min-width: 560px;
+}
+
+th,
+td {
+  border-bottom: 1px solid rgba(138, 156, 170, 0.12);
+  padding: 8px;
+  color: #a9b7c1;
+  text-align: left;
+  vertical-align: top;
+}
+
+th {
+  color: #d9e2e8;
+  font-size: 0.74rem;
+  text-transform: uppercase;
+}
+
+td strong,
+td small {
+  display: block;
+}
+
+.upload-zone {
+  border: 1px dashed rgba(138, 156, 170, 0.25);
+  border-radius: 8px;
+  padding: 12px;
+  background: #0a0f12;
+}
+
+.upload-meta {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+progress {
+  width: 100%;
+}
+
+.danger {
+  border-color: rgba(214, 107, 97, 0.45) !important;
+  color: #f0b0a9 !important;
+  background: rgba(214, 107, 97, 0.12) !important;
+}
+
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(3, 6, 8, 0.72);
+}
+
+.dialog-panel {
+  display: grid;
+  gap: 12px;
+  width: min(460px, 100%);
+  border: 1px solid rgba(138, 156, 170, 0.24);
+  border-radius: 8px;
+  padding: 14px;
+  background: #0d1115;
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.38);
+}
+
+.dialog-panel header,
+.dialog-panel footer {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.dialog-panel h2 {
+  margin: 0;
+  color: #f3f7fa;
+  font-size: 1rem;
+}
+
+.check-row {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+}
+
+.check-row input {
+  width: auto;
+  min-height: auto;
+}
+
 @media (max-width: 760px) {
   .account-shell {
     grid-template-columns: 1fr;
+  }
+
+  .session-actions,
+  .filter-grid,
+  .identity-grid,
+  .warden-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .admin-heading {
+    align-items: start;
+    flex-direction: column;
   }
 }

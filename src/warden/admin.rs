@@ -12,7 +12,9 @@ use crate::{
         audit::{AdminAuditEventInput, insert_admin_audit_event},
         clamp_limit, parse_uuid, path_uuid,
         policy::require_backend_capability,
-        repository::{WardenBlockReasonClass, block_warden_device_subject},
+        repository::{
+            WardenBlockReasonClass, block_warden_device_subject, unblock_warden_device_subject,
+        },
     },
 };
 
@@ -597,6 +599,19 @@ pub struct BlockDeviceBody {
     pub confirmation: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UnblockDeviceBody {
+    pub reason_class: String,
+    pub confirmation: String,
+    pub clear_account_flags: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UnblockRequestBody {
+    pub reason_class: String,
+    pub notes: Option<String>,
+}
+
 #[handler]
 pub async fn block_device(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
@@ -631,4 +646,106 @@ pub async fn block_device(depot: &Depot, req: &mut Request, res: &mut Response) 
     }
     .await;
     render_result(res, result);
+}
+
+#[handler]
+pub async fn unblock_device(depot: &Depot, req: &mut Request, res: &mut Response) {
+    let result = async {
+        let state = state_from_depot(depot)?;
+        let actor = require_backend_capability(state, req, AuthCapability::AdminUsersWrite).await?;
+        let device_subject_id = path_uuid(req, "device_subject_id", "invalid_device_subject_id")?;
+        let body = req.parse_json::<UnblockDeviceBody>().await.map_err(|_| {
+            BackendError::bad_request(
+                "invalid_unblock_request",
+                "Could not parse unblock request.",
+            )
+        })?;
+        if body.confirmation != "unblock_device_subject" {
+            return Err(BackendError::bad_request(
+                "confirmation_required",
+                "Device-subject unblock requires confirmation.",
+            ));
+        }
+        validate_admin_reason(&body.reason_class)?;
+        let result = unblock_warden_device_subject(
+            state,
+            actor.account_id,
+            device_subject_id,
+            &body.reason_class,
+            body.clear_account_flags.unwrap_or(false),
+        )
+        .await?;
+        Ok(result)
+    }
+    .await;
+    render_result(res, result);
+}
+
+#[handler]
+pub async fn request_device_unblock(depot: &Depot, req: &mut Request, res: &mut Response) {
+    let result = async {
+        let state = state_from_depot(depot)?;
+        let actor =
+            require_backend_capability(state, req, AuthCapability::WardenInvestigate).await?;
+        let device_subject_id = path_uuid(req, "device_subject_id", "invalid_device_subject_id")?;
+        let body = req.parse_json::<UnblockRequestBody>().await.map_err(|_| {
+            BackendError::bad_request(
+                "invalid_unblock_request",
+                "Could not parse unblock request.",
+            )
+        })?;
+        validate_admin_reason(&body.reason_class)?;
+        if let Some(notes) = body.notes.as_deref() {
+            validate_optional_notes(notes)?;
+        }
+        insert_admin_audit_event(
+            state,
+            AdminAuditEventInput {
+                actor_account_id: actor.account_id,
+                action: "request_device_subject_unblock",
+                target_account_id: None,
+                target_device_subject_id: Some(device_subject_id),
+                target_artifact_id: None,
+                request_id: None,
+                metadata: json!({
+                    "schema_version": 1,
+                    "reason_class": body.reason_class,
+                    "notes_present": body.notes.as_ref().is_some_and(|notes| !notes.trim().is_empty()),
+                    "executed": false,
+                }),
+            },
+        )
+        .await?;
+        Ok(json!({
+            "requested": true,
+            "device_subject_id": device_subject_id,
+        }))
+    }
+    .await;
+    render_result(res, result);
+}
+
+fn validate_admin_reason(value: &str) -> Result<(), BackendError> {
+    if !value.trim().is_empty()
+        && value.len() <= 96
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return Ok(());
+    }
+    Err(BackendError::bad_request(
+        "invalid_reason_class",
+        "Reason class must be bounded ASCII.",
+    ))
+}
+
+fn validate_optional_notes(value: &str) -> Result<(), BackendError> {
+    if value.len() <= 512 && !value.chars().any(char::is_control) {
+        return Ok(());
+    }
+    Err(BackendError::bad_request(
+        "invalid_unblock_request",
+        "Notes must be bounded display text.",
+    ))
 }

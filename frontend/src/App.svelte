@@ -1,59 +1,19 @@
 <script lang="ts">
-  type AuthCapability =
-    | 'read_entities'
-    | 'read_components'
-    | 'read_resources'
-    | 'read_diagnostics'
-    | 'control_runtime'
-    | 'mutate_entities'
-    | 'apply_scene_patch'
-    | 'execute_server_code'
-    | 'execute_client_code'
-    | 'persist_iteration';
-
-  type AccountProfileSummary = {
-    subject: string;
-    display_name: string;
-    handle: string;
-    avatar_url: string;
-    authorized: boolean;
-    email_redacted?: string;
-    email_verified?: boolean;
-  };
-
-  type BackendAuthTicket = {
-    ticket_id: string;
-    audience: string;
-    backend_base_url: string;
-    subject: string;
-    profile: AccountProfileSummary;
-    capabilities: AuthCapability[];
-    expires_unix_ms: number;
-  };
-
-  type AuthResponse = {
-    profile: AccountProfileSummary;
-    session_token?: string;
-    ticket?: BackendAuthTicket;
-    expires_unix_ms?: number;
-    verification_required: boolean;
-    dev_only_verification_token?: string;
-  };
-
-  type VerificationResponse = {
-    verified: boolean;
-    profile: AccountProfileSummary;
-  };
-
-  const editorCapabilities: AuthCapability[] = [
-    'read_entities',
-    'read_components',
-    'read_resources',
-    'read_diagnostics',
-    'control_runtime',
-    'mutate_entities',
-    'apply_scene_patch'
-  ];
+  import { requestBackendTicket } from './api';
+  import {
+    editorCapabilities,
+    hasWardenAdminAccess,
+    wardenArtifactCapabilities,
+    wardenBackendCapabilities,
+    wardenBlockCapabilities,
+    wardenDeveloperCapabilities,
+    wardenInvestigateCapabilities,
+    type AccountProfileSummary,
+    type AuthResponse,
+    type BackendAuthTicket,
+    type VerificationResponse
+  } from './auth';
+  import AdminWarden from './routes/AdminWarden.svelte';
 
   let email = 'operator@fun.local';
   let password = '';
@@ -66,8 +26,14 @@
   let sessionToken: string | null = null;
   let profile: AccountProfileSummary | null = null;
   let ticket: BackendAuthTicket | null = null;
+  let backendTicket: BackendAuthTicket | null = null;
+  let backendTicketNotice = '';
 
   $: ticketExpiry = ticket ? new Date(ticket.expires_unix_ms).toLocaleTimeString() : '';
+  $: backendTicketExpiry = backendTicket
+    ? new Date(backendTicket.expires_unix_ms).toLocaleTimeString()
+    : '';
+  $: showAdminWarden = hasWardenAdminAccess(backendTicket);
 
   async function submit(): Promise<void> {
     if (mode === 'verify') {
@@ -96,6 +62,7 @@
       profile = payload.profile;
       sessionToken = payload.session_token ?? null;
       ticket = payload.ticket ?? null;
+      backendTicket = null;
       if (payload.dev_only_verification_token) {
         verificationToken = payload.dev_only_verification_token;
       }
@@ -104,6 +71,8 @@
         : 'Backend account session is active.';
       if (payload.verification_required) {
         mode = 'verify';
+      } else if (sessionToken) {
+        await refreshBackendTicket(false);
       }
     } catch (caught) {
       error = caught instanceof Error ? caught.message : String(caught);
@@ -179,9 +148,50 @@
     } finally {
       sessionToken = null;
       ticket = null;
+      backendTicket = null;
       notice = 'Session cleared from memory.';
       busy = false;
     }
+  }
+
+  async function refreshBackendTicket(showErrors = true): Promise<void> {
+    if (!sessionToken) return;
+    busy = true;
+    if (showErrors) {
+      error = '';
+    }
+    backendTicketNotice = '';
+    try {
+      backendTicket = await requestFirstBackendTicket(sessionToken);
+      backendTicketNotice = 'Backend Warden ticket active.';
+    } catch (caught) {
+      backendTicket = null;
+      backendTicketNotice = '';
+      if (showErrors) {
+        error = caught instanceof Error ? caught.message : String(caught);
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function requestFirstBackendTicket(token: string): Promise<BackendAuthTicket> {
+    const candidates = [
+      wardenBackendCapabilities,
+      wardenDeveloperCapabilities,
+      wardenBlockCapabilities,
+      wardenInvestigateCapabilities,
+      wardenArtifactCapabilities
+    ];
+    let lastError: unknown;
+    for (const capabilities of candidates) {
+      try {
+        return await requestBackendTicket(token, capabilities);
+      } catch (caught) {
+        lastError = caught;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('Backend Warden ticket unavailable.');
   }
 </script>
 
@@ -267,8 +277,31 @@
 
       <div class="session-actions">
         <button type="button" on:click={refreshTicket} disabled={!sessionToken || busy}>Refresh ticket</button>
+        <button type="button" on:click={() => refreshBackendTicket(true)} disabled={!sessionToken || busy}>Backend ticket</button>
         <button type="button" on:click={logout} disabled={!sessionToken || busy}>Logout</button>
       </div>
+
+      {#if backendTicket}
+        <section class="ticket-card">
+          <div>
+            <span>{backendTicket.audience}</span>
+            <strong>Expires {backendTicketExpiry}</strong>
+          </div>
+          <ul>
+            {#each backendTicket.capabilities as capability}
+              <li>{capability}</li>
+            {/each}
+          </ul>
+        </section>
+      {/if}
+
+      {#if backendTicketNotice}
+        <p class="notice">{backendTicketNotice}</p>
+      {/if}
     </form>
   </section>
+
+  {#if showAdminWarden}
+    <AdminWarden ticket={backendTicket} />
+  {/if}
 </main>

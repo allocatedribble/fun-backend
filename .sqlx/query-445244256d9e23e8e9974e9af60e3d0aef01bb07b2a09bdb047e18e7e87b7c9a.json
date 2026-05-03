@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT count(*)::bigint AS \"count!\"\n        FROM warden_account_device_links\n        WHERE device_subject_id = $1\n          AND status <> 'unlinked'::warden_account_device_link_status\n          AND unlinked_at IS NULL\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "445244256d9e23e8e9974e9af60e3d0aef01bb07b2a09bdb047e18e7e87b7c9a"
+}

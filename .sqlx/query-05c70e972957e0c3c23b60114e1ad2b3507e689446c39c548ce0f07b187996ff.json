@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE warden_blocks\n        SET active = false,\n            lifted_at = now(),\n            lifted_by_account_id = $2\n        WHERE device_subject_id = $1\n          AND active = true\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "05c70e972957e0c3c23b60114e1ad2b3507e689446c39c548ce0f07b187996ff"
+}

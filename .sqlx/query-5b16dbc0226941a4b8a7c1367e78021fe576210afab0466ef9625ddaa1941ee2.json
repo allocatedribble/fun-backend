@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE accounts\n        SET status = 'warden_blocked'::account_status,\n            updated_at = now()\n        WHERE id = $1\n          AND status <> 'deleted'::account_status\n          AND deleted_at IS NULL\n          AND status <> 'warden_blocked'::account_status\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5b16dbc0226941a4b8a7c1367e78021fe576210afab0466ef9625ddaa1941ee2"
+}

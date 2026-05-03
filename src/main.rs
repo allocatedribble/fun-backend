@@ -85,6 +85,14 @@ fn router(state: Arc<AppState>) -> Router {
                         .post(warden::admin::block_device),
                 )
                 .push(
+                    Router::with_path("devices/<device_subject_id>/unblock")
+                        .post(warden::admin::unblock_device),
+                )
+                .push(
+                    Router::with_path("devices/<device_subject_id>/unblock-request")
+                        .post(warden::admin::request_device_unblock),
+                )
+                .push(
                     Router::with_path("flags/<flag_id>/resolve").post(warden::admin::resolve_flag),
                 )
                 .push(
