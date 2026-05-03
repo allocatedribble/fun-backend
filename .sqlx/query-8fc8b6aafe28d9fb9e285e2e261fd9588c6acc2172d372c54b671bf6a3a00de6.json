@@ -20,7 +20,13 @@
                 "apply_scene_patch",
                 "execute_server_code",
                 "execute_client_code",
-                "persist_iteration"
+                "persist_iteration",
+                "warden_read",
+                "warden_investigate",
+                "warden_block",
+                "warden_artifact_upload",
+                "admin_users_read",
+                "admin_users_write"
               ]
             }
           }

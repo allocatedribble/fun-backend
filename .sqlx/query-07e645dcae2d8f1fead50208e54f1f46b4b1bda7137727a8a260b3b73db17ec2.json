@@ -1,0 +1,70 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n              id AS \"id!\",\n              left(encode(subject_digest, 'hex'), 12) AS \"digest_prefix!\",\n              status::text AS \"status!\",\n              confidence_score AS \"confidence_score!\",\n              strong_signal_count AS \"strong_signal_count!\",\n              medium_signal_count AS \"medium_signal_count!\",\n              weak_signal_count AS \"weak_signal_count!\",\n              first_seen_at AS \"first_seen_at!\",\n              last_seen_at AS \"last_seen_at!\"\n            FROM warden_device_subjects\n            WHERE id = $1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "digest_prefix!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "status!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "confidence_score!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 4,
+        "name": "strong_signal_count!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 5,
+        "name": "medium_signal_count!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 6,
+        "name": "weak_signal_count!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 7,
+        "name": "first_seen_at!",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 8,
+        "name": "last_seen_at!",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "07e645dcae2d8f1fead50208e54f1f46b4b1bda7137727a8a260b3b73db17ec2"
+}

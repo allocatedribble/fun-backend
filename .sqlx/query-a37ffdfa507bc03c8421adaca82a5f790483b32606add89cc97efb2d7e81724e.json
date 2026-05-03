@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n              a.subject_id AS \"subject_id!\",\n              p.display_name AS \"display_name!\",\n              p.handle AS \"handle!\",\n              a.status::text AS \"account_status!\",\n              wadl.first_seen_at AS \"first_seen_at!\",\n              wadl.last_seen_at AS \"last_seen_at!\",\n              wadl.seen_count AS \"seen_count!\",\n              wadl.last_decision\n            FROM warden_account_device_links wadl\n            JOIN accounts a ON a.id = wadl.account_id\n            JOIN account_profiles p ON p.account_id = a.id\n            WHERE wadl.device_subject_id = $1\n              AND wadl.unlinked_at IS NULL\n              AND a.deleted_at IS NULL\n            ORDER BY wadl.last_seen_at DESC\n            LIMIT 50\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "subject_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "display_name!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "handle!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "account_status!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "first_seen_at!",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 5,
+        "name": "last_seen_at!",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 6,
+        "name": "seen_count!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 7,
+        "name": "last_decision",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "a37ffdfa507bc03c8421adaca82a5f790483b32606add89cc97efb2d7e81724e"
+}

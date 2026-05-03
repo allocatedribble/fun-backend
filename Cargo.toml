@@ -26,6 +26,7 @@ implicit_clone = "warn"
 [dependencies]
 argon2 = "0.5"
 base64 = "0.22"
+blake3 = "1"
 chacha20poly1305 = "0.10"
 dotenvy = "0.15"
 email_address = "0.2"

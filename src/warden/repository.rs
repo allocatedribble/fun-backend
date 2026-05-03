@@ -38,6 +38,16 @@ macro_rules! wire_enum {
                     $(Self::$variant => $wire),+
                 }
             }
+
+            pub fn parse_wire(value: &str) -> Result<Self, BackendError> {
+                match value {
+                    $($wire => Ok(Self::$variant),)+
+                    _ => Err(BackendError::bad_request(
+                        "invalid_warden_value",
+                        "Unknown Warden enum value.",
+                    )),
+                }
+            }
         }
     };
 }
@@ -154,7 +164,7 @@ struct WardenDeviceBlockedV1 {
     policy_version: &'static str,
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 pub struct WardenBlockPropagationResult {
     pub block_id: Uuid,
     pub linked_account_count: u64,

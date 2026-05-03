@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE warden_flags\n            SET status = ($2::text)::warden_flag_status,\n                cleared_by_account_id = CASE\n                  WHEN $2 = 'cleared' THEN $3\n                  ELSE cleared_by_account_id\n                END,\n                cleared_at = CASE\n                  WHEN $2 = 'cleared' THEN now()\n                  ELSE cleared_at\n                END,\n                summary = COALESCE($4, summary)\n            WHERE id = $1\n            RETURNING account_id, device_subject_id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "account_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "device_subject_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "bb26564c840bb9eb62dc194fde46bab20856849dfc3c4b8b4d040f2a4e618d35"
+}

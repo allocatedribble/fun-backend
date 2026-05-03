@@ -61,7 +61,42 @@ fn router(state: Arc<AppState>) -> Router {
         .push(Router::with_path("auth/ticket/verify").post(auth::verify_ticket))
         .push(Router::with_path("auth/ticket/revoke").post(auth::revoke_ticket))
         .push(Router::with_path("auth/logout").post(auth::logout))
-        .push(Router::with_path("profile/me").get(auth::profile_me));
+        .push(Router::with_path("profile/me").get(auth::profile_me))
+        .push(Router::with_path("warden/challenge").post(warden::challenge::issue_challenge))
+        .push(Router::with_path("warden/attest").post(warden::attest::submit_attestation))
+        .push(
+            Router::with_path("admin/warden")
+                .push(Router::with_path("users").get(warden::admin::list_users))
+                .push(Router::with_path("users/<subject_id>").get(warden::admin::get_user))
+                .push(
+                    Router::with_path("users/<subject_id>/block")
+                        .post(warden::admin::block_account),
+                )
+                .push(
+                    Router::with_path("accounts/<subject_id>/block")
+                        .post(warden::admin::block_account),
+                )
+                .push(
+                    Router::with_path("devices/<device_subject_id>")
+                        .get(warden::device_subjects::get_device),
+                )
+                .push(
+                    Router::with_path("devices/<device_subject_id>/block")
+                        .post(warden::admin::block_device),
+                )
+                .push(
+                    Router::with_path("flags/<flag_id>/resolve").post(warden::admin::resolve_flag),
+                )
+                .push(
+                    Router::with_path("artifacts")
+                        .post(warden::artifacts::upload_artifact)
+                        .get(warden::artifacts::list_artifacts),
+                )
+                .push(
+                    Router::with_path("artifacts/<artifact_id>")
+                        .get(warden::artifacts::get_artifact),
+                ),
+        );
 
     Router::new()
         .hoop(affix_state::inject(state))

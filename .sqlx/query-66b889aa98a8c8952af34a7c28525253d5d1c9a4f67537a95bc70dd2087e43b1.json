@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n              id AS \"id!\",\n              package_digest AS \"package_digest!\",\n              executable_digest AS \"executable_digest!\",\n              requested_policy_mode AS \"requested_policy_mode!\",\n              expires_at AS \"expires_at!\",\n              consumed_at\n            FROM warden_challenges\n            WHERE challenge_id_hash = $1\n              AND challenge_nonce_hash = $2\n              AND account_id = $3\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "package_digest!",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 2,
+        "name": "executable_digest!",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 3,
+        "name": "requested_policy_mode!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "expires_at!",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 5,
+        "name": "consumed_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "66b889aa98a8c8952af34a7c28525253d5d1c9a4f67537a95bc70dd2087e43b1"
+}

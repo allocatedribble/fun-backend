@@ -1,15 +1,39 @@
 use std::collections::HashSet;
 
+use salvo::Request;
+use secrecy::SecretString;
+use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{
     error::BackendError,
-    model::{AuthAudience, AuthCapability},
+    model::{AccountStatus, AuthAudience, AuthCapability},
+    state::AppState,
 };
 
 const LOCAL_OPERATOR_ROLE: &str = "local_operator";
 const LOCAL_OPERATOR_ELEVATED_ROLE: &str = "local_operator_elevated";
+const MODERATOR_ROLE: &str = "moderator";
+const DEVELOPER_ROLE: &str = "developer";
+const ADMIN_ROLE: &str = "admin";
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendAuthKind {
+    Session,
+    FunBackendTicket,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthorizedBackendActor {
+    pub account_id: Uuid,
+    pub subject_id: Uuid,
+    pub display_name: String,
+    pub handle: String,
+    pub capabilities: Vec<AuthCapability>,
+    pub auth_kind: BackendAuthKind,
+}
 
 pub async fn seed_default_roles(pool: &PgPool) -> Result<(), BackendError> {
     seed_role(
@@ -24,6 +48,19 @@ pub async fn seed_default_roles(pool: &PgPool) -> Result<(), BackendError> {
         &AuthCapability::EDITOR_ELEVATED_CAPABILITIES,
     )
     .await?;
+    seed_role(
+        pool,
+        MODERATOR_ROLE,
+        &AuthCapability::MODERATOR_CAPABILITIES,
+    )
+    .await?;
+    seed_role(
+        pool,
+        DEVELOPER_ROLE,
+        &AuthCapability::WARDEN_DEVELOPER_CAPABILITIES,
+    )
+    .await?;
+    seed_role(pool, ADMIN_ROLE, &AuthCapability::WARDEN_ADMIN_CAPABILITIES).await?;
     Ok(())
 }
 
@@ -131,6 +168,7 @@ fn resolve_ticket_capabilities_from_grants(
         requested.to_vec()
     };
     let mut denied_elevated = false;
+    let mut denied_explicit = false;
     let mut resolved = Vec::new();
     for capability in candidates {
         if !capability_allowed_for_audience(audience, capability) {
@@ -143,12 +181,14 @@ fn resolve_ticket_capabilities_from_grants(
             resolved.push(capability);
         } else if capability.is_elevated() {
             denied_elevated = true;
+        } else if !requested.is_empty() {
+            denied_explicit = true;
         }
     }
     resolved.sort_by_key(|capability| capability.as_str());
     resolved.dedup();
 
-    if denied_elevated {
+    if denied_elevated || denied_explicit {
         return Err(BackendError::forbidden(
             "capability_denied",
             "Requested capability is not authorized.",
@@ -198,9 +238,219 @@ pub const fn capability_allowed_for_audience(
                 | AuthCapability::ExecuteClientCode
                 | AuthCapability::PersistIteration
         ),
-        AuthAudience::FunBackend => false,
+        AuthAudience::FunBackend => matches!(
+            capability,
+            AuthCapability::WardenRead
+                | AuthCapability::WardenInvestigate
+                | AuthCapability::WardenBlock
+                | AuthCapability::WardenArtifactUpload
+                | AuthCapability::AdminUsersRead
+                | AuthCapability::AdminUsersWrite
+        ),
         AuthAudience::GameLauncher | AuthAudience::GameServer | AuthAudience::Cdn => false,
     }
+}
+
+pub async fn require_backend_actor(
+    state: &AppState,
+    req: &Request,
+) -> Result<AuthorizedBackendActor, BackendError> {
+    let token = bearer_token(req)?;
+    if let Some(actor) = load_backend_actor_from_session(state, &token).await? {
+        return Ok(actor);
+    }
+    if let Some(actor) = load_backend_actor_from_ticket(state, &token).await? {
+        return Ok(actor);
+    }
+    Err(BackendError::unauthorized(
+        "session_required",
+        "A valid bearer session or fun_backend ticket is required.",
+    ))
+}
+
+pub async fn require_backend_capability(
+    state: &AppState,
+    req: &Request,
+    capability: AuthCapability,
+) -> Result<AuthorizedBackendActor, BackendError> {
+    if !capability_allowed_for_audience(AuthAudience::FunBackend, capability) {
+        return Err(BackendError::forbidden(
+            "capability_denied",
+            "Capability is not valid for backend administration.",
+        ));
+    }
+    let actor = require_backend_actor(state, req).await?;
+    if actor.capabilities.contains(&capability) {
+        return Ok(actor);
+    }
+    audit_denied_backend_capability(state, &actor, capability).await?;
+    Err(BackendError::forbidden(
+        "capability_denied",
+        "Requested capability is not authorized.",
+    ))
+}
+
+async fn load_backend_actor_from_session(
+    state: &AppState,
+    token: &SecretString,
+) -> Result<Option<AuthorizedBackendActor>, BackendError> {
+    let token_hash = state.token_hasher.hash_secret(token)?;
+    let Some(row) = sqlx::query!(
+        r#"
+        SELECT
+          s.account_id AS "account_id!",
+          a.subject_id AS "subject_id!",
+          a.status AS "status: AccountStatus",
+          p.display_name AS "display_name!",
+          p.handle AS "handle!"
+        FROM sessions s
+        JOIN accounts a ON a.id = s.account_id
+        JOIN account_profiles p ON p.account_id = a.id
+        WHERE s.session_token_hash = $1
+          AND s.expires_at > now()
+          AND s.revoked_at IS NULL
+          AND a.deleted_at IS NULL
+        "#,
+        token_hash.as_slice()
+    )
+    .fetch_optional(&state.pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    if row.status != AccountStatus::Active {
+        return Err(BackendError::forbidden(
+            "account_inactive",
+            "Account is not active.",
+        ));
+    }
+    let capabilities = load_account_capabilities(&state.pool, row.account_id).await?;
+    Ok(Some(AuthorizedBackendActor {
+        account_id: row.account_id,
+        subject_id: row.subject_id,
+        display_name: row.display_name,
+        handle: row.handle,
+        capabilities: backend_allowed_capabilities(capabilities),
+        auth_kind: BackendAuthKind::Session,
+    }))
+}
+
+async fn load_backend_actor_from_ticket(
+    state: &AppState,
+    token: &SecretString,
+) -> Result<Option<AuthorizedBackendActor>, BackendError> {
+    let token_hash = state.token_hasher.hash_secret(token)?;
+    let Some(row) = sqlx::query!(
+        r#"
+        SELECT
+          t.id AS "ticket_id!",
+          t.account_id AS "account_id!",
+          a.subject_id AS "subject_id!",
+          p.display_name AS "display_name!",
+          p.handle AS "handle!"
+        FROM auth_tickets t
+        JOIN accounts a ON a.id = t.account_id
+        JOIN account_profiles p ON p.account_id = a.id
+        WHERE t.ticket_hash = $1
+          AND t.audience = 'fun_backend'::auth_audience
+          AND t.expires_at > now()
+          AND t.revoked_at IS NULL
+          AND a.status = 'active'::account_status
+          AND a.deleted_at IS NULL
+        "#,
+        token_hash.as_slice()
+    )
+    .fetch_optional(&state.pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let capabilities = load_ticket_capabilities(&state.pool, row.ticket_id).await?;
+    Ok(Some(AuthorizedBackendActor {
+        account_id: row.account_id,
+        subject_id: row.subject_id,
+        display_name: row.display_name,
+        handle: row.handle,
+        capabilities: backend_allowed_capabilities(capabilities),
+        auth_kind: BackendAuthKind::FunBackendTicket,
+    }))
+}
+
+async fn load_ticket_capabilities(
+    pool: &PgPool,
+    ticket_id: Uuid,
+) -> Result<Vec<AuthCapability>, BackendError> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT capability AS "capability: AuthCapability"
+        FROM auth_ticket_capabilities
+        WHERE ticket_id = $1
+        ORDER BY capability::text
+        "#,
+        ticket_id
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|row| row.capability).collect())
+}
+
+fn backend_allowed_capabilities(capabilities: Vec<AuthCapability>) -> Vec<AuthCapability> {
+    let mut filtered: Vec<AuthCapability> = capabilities
+        .into_iter()
+        .filter(|capability| capability_allowed_for_audience(AuthAudience::FunBackend, *capability))
+        .collect();
+    filtered.sort_by_key(|capability| capability.as_str());
+    filtered.dedup();
+    filtered
+}
+
+async fn audit_denied_backend_capability(
+    state: &AppState,
+    actor: &AuthorizedBackendActor,
+    capability: AuthCapability,
+) -> Result<(), BackendError> {
+    let metadata = serde_json::json!({
+        "schema_version": 1,
+        "capability": capability.as_str(),
+        "auth_kind": actor.auth_kind,
+    });
+    sqlx::query!(
+        r#"
+        INSERT INTO warden_admin_audit_events (
+          actor_account_id,
+          action,
+          target_account_id,
+          metadata
+        )
+        VALUES ($1, 'denied_backend_capability', $1, $2)
+        "#,
+        actor.account_id,
+        metadata
+    )
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
+
+fn bearer_token(req: &Request) -> Result<SecretString, BackendError> {
+    let value = req
+        .headers()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| BackendError::unauthorized("session_required", "Missing bearer token."))?;
+    let mut parts = value.split_whitespace();
+    let scheme = parts.next();
+    let token = parts.next();
+    if scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
+        && token.is_some_and(|token| !token.is_empty())
+        && parts.next().is_none()
+    {
+        return Ok(SecretString::from(token.unwrap().to_owned()));
+    }
+    Err(BackendError::unauthorized(
+        "session_required",
+        "Authorization must use a single bearer token.",
+    ))
 }
 
 #[cfg(test)]
@@ -217,6 +467,14 @@ mod tests {
         assert!(capability_allowed_for_audience(
             AuthAudience::FunEditor,
             AuthCapability::ReadEntities
+        ));
+        assert!(capability_allowed_for_audience(
+            AuthAudience::FunBackend,
+            AuthCapability::WardenRead
+        ));
+        assert!(!capability_allowed_for_audience(
+            AuthAudience::GameServer,
+            AuthCapability::WardenBlock
         ));
         assert!(!capability_allowed_for_audience(
             AuthAudience::Cdn,
@@ -251,5 +509,47 @@ mod tests {
         .expect("separate elevated role should authorize explicit elevated ticket");
 
         assert_eq!(resolved, vec![AuthCapability::ExecuteServerCode]);
+    }
+
+    #[test]
+    fn developer_caps_authorize_backend_warden_but_not_blocking() {
+        let resolved = resolve_ticket_capabilities_from_grants(
+            AuthCapability::WARDEN_DEVELOPER_CAPABILITIES.to_vec(),
+            AuthAudience::FunBackend,
+            &[
+                AuthCapability::WardenRead,
+                AuthCapability::WardenArtifactUpload,
+            ],
+        )
+        .expect("developer warden capabilities should resolve");
+
+        assert_eq!(
+            resolved,
+            vec![
+                AuthCapability::WardenArtifactUpload,
+                AuthCapability::WardenRead
+            ]
+        );
+
+        let error = resolve_ticket_capabilities_from_grants(
+            AuthCapability::WARDEN_DEVELOPER_CAPABILITIES.to_vec(),
+            AuthAudience::FunBackend,
+            &[AuthCapability::WardenBlock],
+        )
+        .expect_err("developer role does not grant blocking");
+
+        assert_eq!(error.code(), "capability_denied");
+    }
+
+    #[test]
+    fn moderator_caps_do_not_authorize_warden_admin_tickets() {
+        let error = resolve_ticket_capabilities_from_grants(
+            AuthCapability::MODERATOR_CAPABILITIES.to_vec(),
+            AuthAudience::FunBackend,
+            &[AuthCapability::WardenRead],
+        )
+        .expect_err("moderator must not receive Warden backend caps");
+
+        assert_eq!(error.code(), "capability_denied");
     }
 }

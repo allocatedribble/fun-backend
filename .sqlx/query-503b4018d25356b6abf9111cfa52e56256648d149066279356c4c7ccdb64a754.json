@@ -1,0 +1,58 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n              signal_kind::text AS \"kind!\",\n              stability::text AS \"stability!\",\n              confidence::text AS \"confidence!\",\n              left(encode(digest, 'hex'), 12) AS \"digest_prefix!\",\n              source_version AS \"source_version!\",\n              seen_count AS \"seen_count!\",\n              last_seen_at AS \"last_seen_at!\"\n            FROM warden_device_signal_digests\n            WHERE device_subject_id = $1\n            ORDER BY signal_kind::text, last_seen_at DESC\n            LIMIT 64\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "stability!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "confidence!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "digest_prefix!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "source_version!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "seen_count!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "last_seen_at!",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "503b4018d25356b6abf9111cfa52e56256648d149066279356c4c7ccdb64a754"
+}

@@ -1,0 +1,82 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n              id AS \"id!\",\n              uploaded_by_account_id AS \"uploaded_by_account_id!\",\n              status::text AS \"status!\",\n              original_filename_redacted AS \"original_filename_redacted!\",\n              byte_len AS \"byte_len!\",\n              blake3_digest AS \"blake3_digest!\",\n              sha256_digest AS \"sha256_digest!\",\n              static_metadata AS \"static_metadata!\",\n              analysis_summary AS \"analysis_summary!\",\n              created_at AS \"created_at!\",\n              deleted_at\n            FROM warden_code_artifacts\n            ORDER BY created_at DESC\n            LIMIT $1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "uploaded_by_account_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "status!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "original_filename_redacted!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "byte_len!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "blake3_digest!",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 6,
+        "name": "sha256_digest!",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 7,
+        "name": "static_metadata!",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 8,
+        "name": "analysis_summary!",
+        "type_info": "Jsonb"
+      },
+      {
+        "ordinal": 9,
+        "name": "created_at!",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 10,
+        "name": "deleted_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "0d0ba59052927ce1e51ac6414a3046b5af785199d3c233661a880ff24d4a89fe"
+}

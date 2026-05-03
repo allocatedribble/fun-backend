@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE warden_challenges\n            SET consumed_at = now(),\n                consumed_by_attestation_id = $2\n            WHERE id = $1\n              AND consumed_at IS NULL\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f7b8deee88bf006916fbbf2ead20c0b8bb7c13b9027bb1596fd29393184c34b2"
+}

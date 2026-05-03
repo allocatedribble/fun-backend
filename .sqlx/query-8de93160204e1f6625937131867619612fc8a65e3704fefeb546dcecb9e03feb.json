@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n              wds.id AS \"id!\",\n              left(encode(wds.subject_digest, 'hex'), 12) AS \"digest_prefix!\",\n              wds.status::text AS \"status!\",\n              wds.confidence_score AS \"confidence_score!\",\n              wadl.last_seen_at AS \"last_seen_at!\",\n              wadl.last_decision\n            FROM warden_account_device_links wadl\n            JOIN warden_device_subjects wds ON wds.id = wadl.device_subject_id\n            WHERE wadl.account_id = $1\n              AND wadl.unlinked_at IS NULL\n            ORDER BY wadl.last_seen_at DESC\n            LIMIT 25\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "digest_prefix!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "status!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "confidence_score!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 4,
+        "name": "last_seen_at!",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 5,
+        "name": "last_decision",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "8de93160204e1f6625937131867619612fc8a65e3704fefeb546dcecb9e03feb"
+}

@@ -1,0 +1,70 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT\n              a.subject_id AS \"subject_id!\",\n              a.status::text AS \"status!\",\n              p.display_name AS \"display_name!\",\n              p.handle AS \"handle!\",\n              (\n                SELECT count(*)::bigint\n                FROM warden_flags wf\n                WHERE wf.account_id = a.id\n                  AND wf.status = 'open'::warden_flag_status\n              ) AS \"open_flag_count!\",\n              (\n                SELECT count(*)::bigint\n                FROM warden_account_device_links wadl\n                WHERE wadl.account_id = a.id\n                  AND wadl.unlinked_at IS NULL\n              ) AS \"linked_device_count!\",\n              (\n                SELECT wadl.last_decision\n                FROM warden_account_device_links wadl\n                WHERE wadl.account_id = a.id\n                  AND wadl.unlinked_at IS NULL\n                ORDER BY wadl.last_seen_at DESC\n                LIMIT 1\n              ) AS last_warden_decision,\n              (\n                SELECT max(wadl.last_seen_at)\n                FROM warden_account_device_links wadl\n                WHERE wadl.account_id = a.id\n                  AND wadl.unlinked_at IS NULL\n              ) AS last_seen_at\n            FROM accounts a\n            JOIN account_profiles p ON p.account_id = a.id\n            WHERE a.deleted_at IS NULL\n              AND ($1::text IS NULL OR p.display_name ILIKE $1 OR p.handle ILIKE $1 OR a.subject_id::text = $2)\n              AND ($3::text IS NULL OR a.status::text = $3)\n              AND ($4::text IS NULL OR EXISTS (\n                SELECT 1 FROM warden_flags wf\n                WHERE wf.account_id = a.id\n                  AND wf.status = 'open'::warden_flag_status\n                  AND wf.reason_class = $4\n              ))\n              AND ($5::text IS NULL OR EXISTS (\n                SELECT 1\n                FROM warden_account_device_links wadl\n                JOIN warden_device_subjects wds ON wds.id = wadl.device_subject_id\n                WHERE wadl.account_id = a.id\n                  AND wadl.unlinked_at IS NULL\n                  AND wds.status::text = $5\n              ))\n              AND ($6::uuid IS NULL OR a.subject_id > $6)\n            ORDER BY a.subject_id\n            LIMIT $7\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "subject_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "status!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "display_name!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "handle!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "open_flag_count!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "linked_device_count!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "last_warden_decision",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "last_seen_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      false,
+      false,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "1c9eebdb0f7a773bdd7aee88d43c9f8474869af8706d7df2ba108db07f9cae42"
+}

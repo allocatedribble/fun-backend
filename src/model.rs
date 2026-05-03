@@ -44,6 +44,11 @@ id_newtype!(SubjectId);
 id_newtype!(SessionId);
 id_newtype!(TicketId);
 id_newtype!(VerificationId);
+id_newtype!(WardenDeviceSubjectId);
+id_newtype!(WardenAttestationId);
+id_newtype!(WardenFlagId);
+id_newtype!(WardenBlockId);
+id_newtype!(WardenArtifactId);
 
 macro_rules! postgres_enum {
     (
@@ -160,6 +165,12 @@ postgres_enum!(
         ExecuteServerCode => "execute_server_code",
         ExecuteClientCode => "execute_client_code",
         PersistIteration => "persist_iteration",
+        WardenRead => "warden_read",
+        WardenInvestigate => "warden_investigate",
+        WardenBlock => "warden_block",
+        WardenArtifactUpload => "warden_artifact_upload",
+        AdminUsersRead => "admin_users_read",
+        AdminUsersWrite => "admin_users_write",
     ]
 );
 
@@ -180,11 +191,35 @@ impl AuthCapability {
         Self::PersistIteration,
     ];
 
+    pub const MODERATOR_CAPABILITIES: [Self; 1] = [Self::ReadDiagnostics];
+
+    pub const WARDEN_DEVELOPER_CAPABILITIES: [Self; 3] = [
+        Self::WardenRead,
+        Self::WardenInvestigate,
+        Self::WardenArtifactUpload,
+    ];
+
+    pub const WARDEN_ADMIN_CAPABILITIES: [Self; 6] = [
+        Self::WardenRead,
+        Self::WardenInvestigate,
+        Self::WardenBlock,
+        Self::WardenArtifactUpload,
+        Self::AdminUsersRead,
+        Self::AdminUsersWrite,
+    ];
+
     #[must_use]
     pub const fn is_elevated(self) -> bool {
         matches!(
             self,
-            Self::ExecuteServerCode | Self::ExecuteClientCode | Self::PersistIteration
+            Self::ExecuteServerCode
+                | Self::ExecuteClientCode
+                | Self::PersistIteration
+                | Self::WardenInvestigate
+                | Self::WardenBlock
+                | Self::WardenArtifactUpload
+                | Self::AdminUsersRead
+                | Self::AdminUsersWrite
         )
     }
 }
