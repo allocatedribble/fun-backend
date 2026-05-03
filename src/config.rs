@@ -14,6 +14,7 @@ pub struct Config {
     pub database_url: String,
     pub token_hash_key: [u8; KEY_BYTES],
     pub email_lookup_key: [u8; KEY_BYTES],
+    pub warden_lookup_key: [u8; KEY_BYTES],
     pub data_keys: BTreeMap<String, [u8; KEY_BYTES]>,
     pub active_data_key_id: String,
     pub dev_return_verification_token: bool,
@@ -30,6 +31,7 @@ impl Config {
         let database_url = required_env("DATABASE_URL")?;
         let token_hash_key = decode_key("FUN_BACKEND_TOKEN_HASH_KEY_BASE64")?;
         let email_lookup_key = decode_key("FUN_BACKEND_EMAIL_LOOKUP_KEY_BASE64")?;
+        let warden_lookup_key = decode_key("FUN_BACKEND_WARDEN_LOOKUP_KEY_BASE64")?;
         let active_data_key_id =
             env::var("FUN_BACKEND_ACTIVE_DATA_KEY_ID").unwrap_or_else(|_| "v1".to_owned());
         let active_key_var = format!(
@@ -49,6 +51,7 @@ impl Config {
             database_url,
             token_hash_key,
             email_lookup_key,
+            warden_lookup_key,
             data_keys,
             active_data_key_id,
             dev_return_verification_token,
@@ -123,6 +126,7 @@ mod tests {
         for encoded in [
             "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
             "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=",
+            "ZnVuLXdhcmRlbi1kZXYtbG9va3VwLWtleS0wMDAwMDE=",
             "ZnVuLWJhY2tlbmQtZGV2LWRhdGEta2V5LTAwMDAwMDE=",
         ] {
             assert_eq!(STANDARD.decode(encoded).unwrap().len(), 32);

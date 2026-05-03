@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO warden_device_signal_digests (\n              device_subject_id,\n              signal_kind,\n              signal_digest,\n              quality_weight\n            )\n            VALUES ($1, ($2::text)::warden_device_signal_kind, $3, $4)\n            ON CONFLICT (device_subject_id, signal_kind, signal_digest) DO UPDATE\n            SET quality_weight = GREATEST(\n                  warden_device_signal_digests.quality_weight,\n                  EXCLUDED.quality_weight\n                ),\n                last_seen_at = now()\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Bytea",
+        "Int2"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5f7a438bcf2b3912b5a8cf56452113aba00605091b2bfe9e4fe9d34f3e2e566d"
+}

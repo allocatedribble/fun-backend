@@ -286,10 +286,7 @@ async fn login_account_inner(
     }
 
     if row.status != AccountStatus::Active {
-        return Err(BackendError::forbidden(
-            "verification_required",
-            "Email verification is required before login.",
-        ));
+        return Err(login_status_error(row.status));
     }
 
     let profile = ProfileRecord {
@@ -410,7 +407,10 @@ async fn verify_email_inner(
     sqlx::query!(
         r#"
         UPDATE accounts
-        SET status = 'active',
+        SET status = CASE
+              WHEN status = 'warden_blocked' THEN status
+              ELSE 'active'::account_status
+            END,
             email_verified_at = COALESCE(email_verified_at, now()),
             updated_at = now()
         WHERE id = $1 AND deleted_at IS NULL
@@ -461,4 +461,17 @@ async fn append_login_failed_if_possible(
 
 fn login_failed() -> BackendError {
     BackendError::unauthorized("login_failed", "No account matched these credentials.")
+}
+
+fn login_status_error(status: AccountStatus) -> BackendError {
+    match status {
+        AccountStatus::WardenBlocked => BackendError::forbidden(
+            "warden_device_blocked",
+            "This account cannot sign in to protected Fun services.",
+        ),
+        _ => BackendError::forbidden(
+            "verification_required",
+            "Email verification is required before login.",
+        ),
+    }
 }

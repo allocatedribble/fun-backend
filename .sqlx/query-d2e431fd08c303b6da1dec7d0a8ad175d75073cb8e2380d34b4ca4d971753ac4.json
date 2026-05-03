@@ -29,7 +29,8 @@
                 "pending_verification",
                 "active",
                 "disabled",
-                "deleted"
+                "deleted",
+                "warden_blocked"
               ]
             }
           }

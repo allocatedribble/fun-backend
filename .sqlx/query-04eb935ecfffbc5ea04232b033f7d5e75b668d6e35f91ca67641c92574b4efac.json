@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO warden_device_blocks (\n          device_subject_id,\n          reason,\n          actor_account_id,\n          policy_version,\n          evidence_summary\n        )\n        VALUES ($1, ($2::text)::warden_device_block_reason, $3, $4, $5)\n        RETURNING id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "04eb935ecfffbc5ea04232b033f7d5e75b668d6e35f91ca67641c92574b4efac"
+}

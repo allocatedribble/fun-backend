@@ -196,10 +196,7 @@ async fn request_ticket_inner(
     let requested_capabilities = validate_capabilities(payload.requested_capabilities)?;
     let session = load_active_session(state, &session_token).await?;
     if session.status != AccountStatus::Active {
-        return Err(BackendError::forbidden(
-            "verification_required",
-            "Email verification is required before ticket issuance.",
-        ));
+        return Err(inactive_account_error(session.status));
     }
     let mut tx = state.pool.begin().await?;
     sqlx::query!(
@@ -559,6 +556,9 @@ async fn authenticate_bearer(
     token: &SecretString,
 ) -> Result<crate::model::AccountProfileSummary, BackendError> {
     if let Ok(session) = load_active_session(state, token).await {
+        if session.status != AccountStatus::Active {
+            return Err(inactive_account_error(session.status));
+        }
         let profile = load_profile_by_account_id(&state.pool, session.account_id).await?;
         return Ok(profile.summary(true, None));
     }
@@ -594,4 +594,17 @@ fn bearer_token(req: &Request) -> Result<SecretString, BackendError> {
 
 fn unix_ms(value: OffsetDateTime) -> i128 {
     value.unix_timestamp_nanos() / 1_000_000
+}
+
+fn inactive_account_error(status: AccountStatus) -> BackendError {
+    match status {
+        AccountStatus::WardenBlocked => BackendError::forbidden(
+            "warden_device_blocked",
+            "This account cannot receive protected Fun tickets.",
+        ),
+        _ => BackendError::forbidden(
+            "verification_required",
+            "Email verification is required before ticket issuance.",
+        ),
+    }
 }

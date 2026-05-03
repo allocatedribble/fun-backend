@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE auth_tickets\n            SET revoked_at = now()\n            WHERE account_id = ANY($1)\n              AND revoked_at IS NULL\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7275b8661547d21c1cde0be5d70aaa8c0d2b4c1da893d01c02d5a03b9a856d68"
+}

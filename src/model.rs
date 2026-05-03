@@ -109,6 +109,7 @@ postgres_enum!(
         PendingVerification => "pending_verification",
         Active => "active",
         Disabled => "disabled",
+        WardenBlocked => "warden_blocked",
         Deleted => "deleted",
     ]
 );
@@ -202,6 +203,8 @@ postgres_enum!(
         TicketIssued => "ticket_issued",
         TicketRevoked => "ticket_revoked",
         SessionRevoked => "session_revoked",
+        WardenDeviceLinked => "warden_device_linked",
+        WardenDeviceBlocked => "warden_device_blocked",
         AccountDeleted => "account_deleted",
     ]
 );

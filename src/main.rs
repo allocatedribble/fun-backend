@@ -16,6 +16,7 @@ mod rate_limit;
 mod state;
 mod tokens;
 mod validation;
+mod warden;
 
 use std::sync::Arc;
 

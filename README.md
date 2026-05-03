@@ -21,6 +21,15 @@ rate limits, email delivery, and production authorization policy are reviewed.
   through the Rust `aws-lc-rs` crate.
 - Tickets must stay short-lived, scoped, audience-bound, revocable, and stored
   hashed when persistence is added.
+- Warden device subjects are pseudonymous backend subjects. Store only
+  server-keyed digests, broad signal categories, confidence scores, account
+  links, compact block audit rows, and explicitly authorized encrypted
+  restricted evidence. Do not store raw stable hardware IDs, reusable device
+  fingerprints, IP addresses, usernames, raw account identifiers in public
+  Warden evidence, raw device keys, or raw local install secrets.
+- Warden device-subject blocks revoke active sessions and auth tickets, mark
+  linked accounts blocked, and deny future protected tickets through backend
+  account status checks.
 - The default local operator role grants read, diagnostics, runtime-control, and
   scene-patch capabilities only. Code-execution and persistence capabilities
   remain schema-defined but require a later explicit elevated role/policy.

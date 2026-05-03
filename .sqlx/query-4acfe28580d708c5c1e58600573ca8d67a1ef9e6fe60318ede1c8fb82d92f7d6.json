@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO warden_device_subjects (\n          subject_digest,\n          device_key_public_digest,\n          install_secret_digest,\n          device_key_attestation_kind,\n          device_key_attestation_status,\n          confidence_score\n        )\n        VALUES (\n          $1,\n          $2,\n          $3,\n          ($4::text)::warden_device_attestation_kind,\n          ($5::text)::warden_device_attestation_status,\n          $6\n        )\n        ON CONFLICT (subject_digest) DO UPDATE\n        SET device_key_public_digest = COALESCE(EXCLUDED.device_key_public_digest, warden_device_subjects.device_key_public_digest),\n            install_secret_digest = COALESCE(EXCLUDED.install_secret_digest, warden_device_subjects.install_secret_digest),\n            device_key_attestation_kind = EXCLUDED.device_key_attestation_kind,\n            device_key_attestation_status = EXCLUDED.device_key_attestation_status,\n            confidence_score = GREATEST(warden_device_subjects.confidence_score, EXCLUDED.confidence_score),\n            last_seen_at = now()\n        RETURNING id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea",
+        "Bytea",
+        "Text",
+        "Text",
+        "Int2"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4acfe28580d708c5c1e58600573ca8d67a1ef9e6fe60318ede1c8fb82d92f7d6"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO warden_account_device_links (\n          account_id,\n          device_subject_id,\n          confidence_score\n        )\n        VALUES ($1, $2, $3)\n        ON CONFLICT (account_id, device_subject_id) DO UPDATE\n        SET status = 'active'::warden_account_device_link_status,\n            confidence_score = GREATEST(\n              warden_account_device_links.confidence_score,\n              EXCLUDED.confidence_score\n            ),\n            last_seen_at = now(),\n            unlinked_at = NULL\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int2"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bd7c826291cdfbb1a6d469a534bff66f2723e4aaa45da5f717452a7369af9f9b"
+}

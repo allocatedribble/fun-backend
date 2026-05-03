@@ -21,7 +21,9 @@
                 "ticket_issued",
                 "ticket_revoked",
                 "session_revoked",
-                "account_deleted"
+                "account_deleted",
+                "warden_device_linked",
+                "warden_device_blocked"
               ]
             }
           }

@@ -156,6 +156,7 @@ mod tests {
             database_url: "postgres://unused".to_owned(),
             token_hash_key: *b"0123456789abcdef0123456789abcdef",
             email_lookup_key: *b"fedcba9876543210fedcba9876543210",
+            warden_lookup_key: *b"fun-warden-dev-lookup-key-000001",
             data_keys,
             active_data_key_id: "v1".to_owned(),
             dev_return_verification_token: false,

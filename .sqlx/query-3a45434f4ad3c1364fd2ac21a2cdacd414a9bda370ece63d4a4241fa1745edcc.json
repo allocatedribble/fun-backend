@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE warden_account_device_links\n        SET status = 'block_propagated'::warden_account_device_link_status,\n            last_seen_at = now()\n        WHERE device_subject_id = $1\n          AND status <> 'unlinked'\n          AND unlinked_at IS NULL\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3a45434f4ad3c1364fd2ac21a2cdacd414a9bda370ece63d4a4241fa1745edcc"
+}

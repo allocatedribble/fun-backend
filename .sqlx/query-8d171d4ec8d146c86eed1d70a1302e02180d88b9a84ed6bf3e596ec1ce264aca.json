@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE accounts\n        SET status = 'warden_blocked'::account_status,\n            updated_at = now()\n        WHERE id IN (\n          SELECT account_id\n          FROM warden_account_device_links\n          WHERE device_subject_id = $1\n            AND status <> 'unlinked'\n            AND unlinked_at IS NULL\n        )\n          AND status <> 'deleted'\n          AND deleted_at IS NULL\n        RETURNING id AS \"id!\", subject_id AS \"subject_id!\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "subject_id!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "8d171d4ec8d146c86eed1d70a1302e02180d88b9a84ed6bf3e596ec1ce264aca"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE accounts\n        SET status = CASE\n              WHEN status = 'warden_blocked' THEN status\n              ELSE 'active'::account_status\n            END,\n            email_verified_at = COALESCE(email_verified_at, now()),\n            updated_at = now()\n        WHERE id = $1 AND deleted_at IS NULL\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6da348ca1729c5213673279b631565cd21b9d76acc1d8c8e3d1fcf1b2094efea"
+}
