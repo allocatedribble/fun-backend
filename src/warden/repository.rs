@@ -1365,7 +1365,7 @@ fn validate_code_artifact_input(input: &WardenCodeArtifactInput) -> Result<(), B
     Ok(())
 }
 
-fn warden_code_artifact_aad(artifact_id: Uuid) -> Vec<u8> {
+pub(crate) fn warden_code_artifact_aad(artifact_id: Uuid) -> Vec<u8> {
     format!("fun-backend:warden_code_artifacts:v1:{artifact_id}").into_bytes()
 }
 

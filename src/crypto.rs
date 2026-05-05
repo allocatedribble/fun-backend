@@ -65,6 +65,21 @@ impl CryptoRegistry {
         })
     }
 
+    #[must_use]
+    pub fn active_key_id(&self) -> &str {
+        self.active_key_id.as_ref()
+    }
+
+    #[must_use]
+    pub fn can_decrypt_key_id(&self, key_id: &str) -> bool {
+        self.keys.contains_key(key_id)
+    }
+
+    #[must_use]
+    pub fn known_key_ids(&self) -> Vec<String> {
+        self.keys.keys().cloned().collect()
+    }
+
     #[allow(
         dead_code,
         reason = "decrypt path is required for metadata/history reads as those APIs come online"
@@ -134,6 +149,10 @@ pub fn account_metadata_aad(
     format!("fun-backend:account_private_metadata:v1:{account_id}:{namespace}").into_bytes()
 }
 
+pub fn warden_restricted_evidence_aad(evidence_id: uuid::Uuid) -> Vec<u8> {
+    format!("fun-backend:warden_device_restricted_evidence:v1:{evidence_id}").into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -152,9 +171,11 @@ mod tests {
         value: String,
     }
 
-    fn registry() -> CryptoRegistry {
+    fn registry(active_key_id: &str, keys: &[(&str, [u8; 32])]) -> CryptoRegistry {
         let mut data_keys = BTreeMap::new();
-        data_keys.insert("v1".to_owned(), *b"0123456789abcdef0123456789abcdef");
+        for (key_id, key) in keys {
+            data_keys.insert((*key_id).to_owned(), *key);
+        }
         CryptoRegistry::from_config(&Config {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             public_base_url: "http://127.0.0.1:0".to_owned(),
@@ -163,7 +184,7 @@ mod tests {
             email_lookup_key: *b"fedcba9876543210fedcba9876543210",
             warden_lookup_key: *b"fun-warden-dev-lookup-key-000001",
             data_keys,
-            active_data_key_id: "v1".to_owned(),
+            active_data_key_id: active_key_id.to_owned(),
             dev_return_verification_token: false,
             registration_default_role: RegistrationDefaultRole::None,
             password_work: PasswordWorkConfig::test_fast(),
@@ -173,7 +194,7 @@ mod tests {
 
     #[test]
     fn encrypted_json_round_trips_and_binds_aad() {
-        let registry = registry();
+        let registry = registry("v1", &[("v1", *b"0123456789abcdef0123456789abcdef")]);
         let aad = b"aad:v1";
         let encrypted = registry
             .encrypt_json(
@@ -204,6 +225,49 @@ mod tests {
                     &encrypted.nonce,
                     &encrypted.ciphertext,
                     b"wrong"
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn old_key_data_decrypts_after_active_key_rotates() {
+        let v1 = registry("v1", &[("v1", *b"0123456789abcdef0123456789abcdef")]);
+        let encrypted = v1.encrypt_bytes(b"legacy plaintext", b"aad:v1").unwrap();
+        let rotated = registry(
+            "v2",
+            &[
+                ("v1", *b"0123456789abcdef0123456789abcdef"),
+                ("v2", *b"fun-backend-dev-data-key-0000001"),
+            ],
+        );
+        let new_blob = rotated.encrypt_bytes(b"new plaintext", b"aad:v1").unwrap();
+
+        assert_eq!(rotated.active_key_id(), "v2");
+        assert!(rotated.can_decrypt_key_id("v1"));
+        assert_eq!(
+            rotated.known_key_ids(),
+            vec!["v1".to_owned(), "v2".to_owned()]
+        );
+        assert_eq!(new_blob.key_id, "v2");
+        assert_eq!(
+            rotated
+                .decrypt_bytes(
+                    &encrypted.key_id,
+                    &encrypted.nonce,
+                    &encrypted.ciphertext,
+                    b"aad:v1"
+                )
+                .unwrap(),
+            b"legacy plaintext"
+        );
+        assert!(
+            registry("v2", &[("v2", *b"fun-backend-dev-data-key-0000001")])
+                .decrypt_bytes(
+                    &encrypted.key_id,
+                    &encrypted.nonce,
+                    &encrypted.ciphertext,
+                    b"aad:v1"
                 )
                 .is_err()
         );

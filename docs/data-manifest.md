@@ -36,6 +36,17 @@ scope: account_identity, authentication, authorization, encrypted_account_state,
 | `warden_code_artifact.encrypted_ciphertext` | restricted_security_evidence | Store developer/admin uploaded suspicious machine-code artifact for static investigation. | Developer/admin upload endpoint after size and filename redaction checks. | Encrypted PostgreSQL `warden_code_artifacts.encrypted_ciphertext` or encrypted object store. | Short investigation window. | Developer/Admin only. | Delete artifact row/object or cryptoshred by key retirement. | never_log | never_send |
 | `warden_device_restricted_evidence.ciphertext` | secret_data | Store explicitly authorized, short-retention restricted Warden evidence after redaction. | Explicit security incident or developer/admin authorization only. | PostgreSQL `warden_device_restricted_evidence.ciphertext`, encrypted with AEAD. | Until `expires_at` or incident close, whichever is earlier by policy. | Security owner and automated verifier only. | Expiry cleanup or subject deletion; cryptoshred by key retirement. | never_log | never_send |
 | `abuse_rate_counters.discriminator` | pseudonymous/derived operational data | Distributed rate limiting by endpoint, subject lookup hash, client subnet hash, account/session/ticket/challenge/deployment label, byte budget, or global pressure. | Public account/auth and Warden boundaries after input shape validation and keyed discriminator derivation. | PostgreSQL `abuse_rate_counters.discriminator` with endpoint and dimension labels. | Short operational window plus cleanup policy; counters are not account history. | Backend abuse-control service only. | Expiry cleanup by `updated_at` and incident retention policy. | hashed | never_send |
+| `data_key_rotation_audit` | operational_security_data | Record completed maintenance rotations by job, operator label, table, old key ID, new key ID, and row counts without key material or plaintext. | `rotate-data-keys` maintenance command after successful transactional batch updates. | PostgreSQL `data_key_rotation_audit`. | Security audit retention window. | Backend security operations only. | Audit retention cleanup. | metadata_only | metadata_only |
+
+## Encrypted Fields Covered By Data-Key Rotation
+
+| table | key_id_column | nonce_column | ciphertext_column |
+| --- | --- | --- | --- |
+| `accounts` | `email_key_id` | `email_nonce` | `email_ciphertext` |
+| `account_private_metadata` | `key_id` | `nonce` | `ciphertext` |
+| `account_history` | `key_id` | `nonce` | `ciphertext` |
+| `warden_device_restricted_evidence` | `key_id` | `nonce` | `ciphertext` |
+| `warden_code_artifacts` | `encrypted_key_id` | `encrypted_nonce` | `encrypted_ciphertext` |
 
 ## Explicit Non-Storage Rules
 

@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT email_key_id AS \"key_id!\", email_nonce AS \"nonce!\", email_ciphertext AS \"ciphertext!\"\n            FROM accounts\n            WHERE id = $1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key_id!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "nonce!",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 2,
+        "name": "ciphertext!",
+        "type_info": "Bytea"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "9f51891ff2c144b76d8f7bb8ee51476bf2eab90537ced2b804baac759c3ea898"
+}

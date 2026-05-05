@@ -120,6 +120,25 @@ accepts comma-separated trusted proxy IPs or CIDRs; only requests from those
 proxies may use `FUN_BACKEND_CLIENT_IP_HEADER` such as `x-forwarded-for`.
 Limiter keys never use raw emails, raw tokens, or raw IP strings.
 
+Durable encrypted blobs load every configured data key whose environment name
+matches `FUN_BACKEND_DATA_KEY_<KEY_ID>_BASE64`. Key IDs are normalized to
+lowercase strict ASCII labels and `FUN_BACKEND_ACTIVE_DATA_KEY_ID` must match a
+loaded key. New writes use the active key while old key IDs remain decryptable
+as long as their key material is loaded.
+
+Run a dry-run before changing or retiring data keys:
+
+```powershell
+cargo run --bin rotate-data-keys -- --from v1 --to v2 --dry-run
+cargo run --bin rotate-data-keys -- --all-old --to active --batch-size 500
+```
+
+The rotation tool scans encrypted account email, account metadata/history,
+restricted Warden evidence, and uploaded Warden code artifacts. Dry-runs report
+row counts, malformed envelopes, missing keys, and decrypt failures without
+mutating rows. Non-dry-run rotations re-encrypt matching rows with the active
+key and write compact rows to `data_key_rotation_audit`.
+
 PostgreSQL 18+ images store data under a major-versioned subdirectory, so the
 compose volume mounts `/var/lib/postgresql` instead of the older
 `/var/lib/postgresql/data` path.

@@ -24,6 +24,9 @@ const RATE_LIMITER_BACKEND_ENV: &str = "FUN_BACKEND_RATE_LIMITER_BACKEND";
 const ALLOW_IN_MEMORY_RATE_LIMITER_ENV: &str = "FUN_BACKEND_ALLOW_IN_MEMORY_RATE_LIMITER";
 const TRUSTED_PROXIES_ENV: &str = "FUN_BACKEND_TRUSTED_PROXIES";
 const CLIENT_IP_HEADER_ENV: &str = "FUN_BACKEND_CLIENT_IP_HEADER";
+const ACTIVE_DATA_KEY_ID_ENV: &str = "FUN_BACKEND_ACTIVE_DATA_KEY_ID";
+const DATA_KEY_ENV_PREFIX: &str = "FUN_BACKEND_DATA_KEY_";
+const DATA_KEY_ENV_SUFFIX: &str = "_BASE64";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationDefaultRole {
@@ -60,14 +63,11 @@ impl Config {
         let token_hash_key = decode_key("FUN_BACKEND_TOKEN_HASH_KEY_BASE64")?;
         let email_lookup_key = decode_key("FUN_BACKEND_EMAIL_LOOKUP_KEY_BASE64")?;
         let warden_lookup_key = decode_key("FUN_BACKEND_WARDEN_LOOKUP_KEY_BASE64")?;
-        let active_data_key_id =
-            env::var("FUN_BACKEND_ACTIVE_DATA_KEY_ID").unwrap_or_else(|_| "v1".to_owned());
-        let active_key_var = format!(
-            "FUN_BACKEND_DATA_KEY_{}_BASE64",
-            active_data_key_id.to_ascii_uppercase()
-        );
-        let mut data_keys = BTreeMap::new();
-        data_keys.insert(active_data_key_id.clone(), decode_key(&active_key_var)?);
+        let active_data_key_id = normalize_data_key_id(
+            &env::var(ACTIVE_DATA_KEY_ID_ENV).unwrap_or_else(|_| "v1".to_owned()),
+        )?;
+        let data_keys = load_data_keys_from_env_iter(env::vars())?;
+        validate_data_keys(&active_data_key_id, &data_keys)?;
         let dev_return_verification_token = env_bool("FUN_BACKEND_DEV_RETURN_VERIFICATION_TOKEN")?;
         let dev_mode = env_bool(DEV_MODE_ENV)?;
         let auto_grant_local_operator = env_bool(AUTO_GRANT_LOCAL_OPERATOR_ENV)?;
@@ -308,8 +308,79 @@ fn duration_millis(duration: Duration) -> u64 {
     duration.as_millis().min(u128::from(u64::MAX)) as u64
 }
 
+fn load_data_keys_from_env_iter<I>(
+    vars: I,
+) -> Result<BTreeMap<String, [u8; KEY_BYTES]>, BackendError>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut data_keys = BTreeMap::new();
+    for (name, value) in vars {
+        let Some(raw_suffix) = name.strip_prefix(DATA_KEY_ENV_PREFIX) else {
+            continue;
+        };
+        let Some(raw_id) = raw_suffix.strip_suffix(DATA_KEY_ENV_SUFFIX) else {
+            return Err(BackendError::Config(format!(
+                "{name} must use {DATA_KEY_ENV_PREFIX}<KEY_ID>{DATA_KEY_ENV_SUFFIX}."
+            )));
+        };
+        let key_id = normalize_data_key_id(raw_id)?;
+        if data_keys
+            .insert(key_id.clone(), decode_key_value(&name, &value)?)
+            .is_some()
+        {
+            return Err(BackendError::Config(format!(
+                "duplicate normalized data key id {key_id}."
+            )));
+        }
+    }
+    Ok(data_keys)
+}
+
+fn validate_data_keys(
+    active_data_key_id: &str,
+    data_keys: &BTreeMap<String, [u8; KEY_BYTES]>,
+) -> Result<(), BackendError> {
+    if data_keys.is_empty() {
+        return Err(BackendError::Config(
+            "at least one FUN_BACKEND_DATA_KEY_<KEY_ID>_BASE64 value is required.".to_owned(),
+        ));
+    }
+    if !data_keys.contains_key(active_data_key_id) {
+        return Err(BackendError::Config(format!(
+            "{ACTIVE_DATA_KEY_ID_ENV}={active_data_key_id} does not match any loaded data key."
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_data_key_id(value: &str) -> Result<String, BackendError> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.len() > 32
+        || !normalized
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| match byte {
+                b'a'..=b'z' => true,
+                b'0'..=b'9' | b'_' => index > 0,
+                _ => false,
+            })
+    {
+        return Err(BackendError::Config(
+            "data key IDs must be 1-32 bytes of lowercase ASCII, start with a letter, and contain only letters, digits, or underscore."
+                .to_owned(),
+        ));
+    }
+    Ok(normalized)
+}
+
 fn decode_key(name: &str) -> Result<[u8; KEY_BYTES], BackendError> {
     let encoded = required_env(name)?;
+    decode_key_value(name, &encoded)
+}
+
+fn decode_key_value(name: &str, encoded: &str) -> Result<[u8; KEY_BYTES], BackendError> {
     let decoded = STANDARD
         .decode(encoded.as_bytes())
         .map_err(|_| BackendError::Config(format!("{name} must be base64.")))?;
@@ -328,7 +399,8 @@ mod tests {
 
     use super::{
         AbuseRateLimiterConfig, ClientIdentityConfig, RateLimiterBackend, RegistrationDefaultRole,
-        duration_millis, public_url_is_loopback, registration_default_role_from_env,
+        duration_millis, load_data_keys_from_env_iter, normalize_data_key_id,
+        public_url_is_loopback, registration_default_role_from_env, validate_data_keys,
         validate_production_guards,
     };
 
@@ -339,6 +411,7 @@ mod tests {
             "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=",
             "ZnVuLXdhcmRlbi1kZXYtbG9va3VwLWtleS0wMDAwMDE=",
             "ZnVuLWJhY2tlbmQtZGV2LWRhdGEta2V5LTAwMDAwMDE=",
+            "ZnVuLWJhY2tlbmQtZGV2LWRhdGEta2V5LTAwMDAwMDI=",
         ] {
             assert_eq!(STANDARD.decode(encoded).unwrap().len(), 32);
         }
@@ -534,6 +607,68 @@ mod tests {
             )
             .validate()
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn data_key_ids_normalize_and_validate_strictly() {
+        assert_eq!(normalize_data_key_id("V2").unwrap(), "v2");
+        assert_eq!(normalize_data_key_id("active_2026").unwrap(), "active_2026");
+        assert!(normalize_data_key_id("2bad").is_err());
+        assert!(normalize_data_key_id("bad-key").is_err());
+        assert!(normalize_data_key_id("").is_err());
+    }
+
+    #[test]
+    fn data_key_loader_accepts_multiple_keys_and_rejects_duplicates() {
+        let keys = load_data_keys_from_env_iter([
+            (
+                "FUN_BACKEND_DATA_KEY_V1_BASE64".to_owned(),
+                "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".to_owned(),
+            ),
+            (
+                "FUN_BACKEND_DATA_KEY_V2_BASE64".to_owned(),
+                "ZnVuLWJhY2tlbmQtZGV2LWRhdGEta2V5LTAwMDAwMDI=".to_owned(),
+            ),
+        ])
+        .unwrap();
+
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains_key("v1"));
+        assert!(keys.contains_key("v2"));
+        assert!(validate_data_keys("v2", &keys).is_ok());
+        assert!(validate_data_keys("v3", &keys).is_err());
+
+        assert!(
+            load_data_keys_from_env_iter([
+                (
+                    "FUN_BACKEND_DATA_KEY_V1_BASE64".to_owned(),
+                    "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".to_owned(),
+                ),
+                (
+                    "FUN_BACKEND_DATA_KEY_v1_BASE64".to_owned(),
+                    "ZnVuLWJhY2tlbmQtZGV2LWRhdGEta2V5LTAwMDAwMDE=".to_owned(),
+                ),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn malformed_data_key_env_names_fail_startup() {
+        assert!(
+            load_data_keys_from_env_iter([(
+                "FUN_BACKEND_DATA_KEY_V1".to_owned(),
+                "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".to_owned(),
+            )])
+            .is_err()
+        );
+        assert!(
+            load_data_keys_from_env_iter([(
+                "FUN_BACKEND_DATA_KEY__BASE64".to_owned(),
+                "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".to_owned(),
+            )])
+            .is_err()
         );
     }
 }
