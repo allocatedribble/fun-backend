@@ -11,6 +11,7 @@
     type AccountProfileSummary,
     type AuthResponse,
     type BackendAuthTicket,
+    type RegistrationResponse,
     type VerificationResponse
   } from './auth';
   import AdminWarden from './routes/AdminWarden.svelte';
@@ -55,21 +56,40 @@
           requested_capabilities: editorCapabilities
         })
       });
-      const payload = (await response.json()) as AuthResponse & { message?: string };
+      const payload = (await response.json()) as (AuthResponse | RegistrationResponse) & {
+        message?: string;
+      };
       if (!response.ok) {
         throw new Error(payload.message ?? 'Account request failed.');
       }
-      profile = payload.profile;
-      sessionToken = payload.session_token ?? null;
-      ticket = payload.ticket ?? null;
-      backendTicket = null;
-      if (payload.dev_only_verification_token) {
-        verificationToken = payload.dev_only_verification_token;
+      if (mode === 'register') {
+        const registration = payload as RegistrationResponse;
+        profile = null;
+        sessionToken = null;
+        ticket = null;
+        backendTicket = null;
+        if (registration.dev_only_verification_token) {
+          verificationToken = registration.dev_only_verification_token;
+        }
+        notice = registration.message;
+        if (registration.verification_required) {
+          mode = 'verify';
+        }
+        return;
       }
-      notice = payload.verification_required
+
+      const auth = payload as AuthResponse;
+      profile = auth.profile;
+      sessionToken = auth.session_token ?? null;
+      ticket = auth.ticket ?? null;
+      backendTicket = null;
+      if (auth.dev_only_verification_token) {
+        verificationToken = auth.dev_only_verification_token;
+      }
+      notice = auth.verification_required
         ? 'Email verification is required before login.'
         : 'Backend account session is active.';
-      if (payload.verification_required) {
+      if (auth.verification_required) {
         mode = 'verify';
       } else if (sessionToken) {
         await refreshBackendTicket(false);

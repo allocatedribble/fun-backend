@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                UPDATE accounts\n                SET status = $2,\n                    email_verified_at = CASE\n                      WHEN $2 = 'active'::account_status THEN now()\n                      ELSE email_verified_at\n                    END,\n                    deleted_at = CASE\n                      WHEN $2 = 'deleted'::account_status THEN now()\n                      ELSE NULL\n                    END,\n                    updated_at = now()\n                WHERE id = $1\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        {
+          "Custom": {
+            "name": "account_status",
+            "kind": {
+              "Enum": [
+                "pending_verification",
+                "active",
+                "disabled",
+                "deleted",
+                "warden_blocked"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fb465d10495460c041eabd563ad2d6196b316c36be4b32fd1c689133c9d1b5cb"
+}

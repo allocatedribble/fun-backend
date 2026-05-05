@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE email_verifications\n            SET created_at = now() - interval '10 minutes',\n                expires_at = now() + interval '20 minutes'\n            WHERE account_id = $1\n              AND consumed_at IS NULL\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a0818d83918082064bc97bad5c9d51c1e3583c14192ee5420563e82949fbd401"
+}

@@ -1,8 +1,12 @@
-use std::time::Duration as StdDuration;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration as StdDuration,
+};
 
 use salvo::prelude::*;
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sqlx::{Postgres, Transaction};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -32,9 +36,16 @@ use crate::{
 };
 
 const REGISTER_EMAIL_LIMIT: AbuseLimit = AbuseLimit::new(5, StdDuration::from_secs(10 * 60));
+const REGISTER_RESEND_EMAIL_LIMIT: AbuseLimit = AbuseLimit::new(2, StdDuration::from_secs(10 * 60));
 const LOGIN_EMAIL_LIMIT: AbuseLimit = AbuseLimit::new(10, StdDuration::from_secs(5 * 60));
 const VERIFY_EMAIL_LIMIT: AbuseLimit = AbuseLimit::new(8, StdDuration::from_secs(10 * 60));
 const ACCOUNT_COARSE_LIMIT: AbuseLimit = AbuseLimit::new(300, StdDuration::from_secs(60));
+const REGISTRATION_STATUS: &str = "registration_pending";
+const REGISTRATION_MESSAGE: &str =
+    "If the address is eligible, verification instructions will be sent.";
+const VERIFICATION_TOKEN_TTL_MINUTES: i64 = 30;
+const VERIFICATION_RESEND_WINDOW_MINUTES: i64 = 5;
+static AUTH_REGISTRATION_DUPLICATE_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Deserialize)]
 struct AccountRequest {
@@ -48,6 +59,15 @@ struct AccountRequest {
 #[derive(Deserialize)]
 struct VerifyEmailRequest {
     token: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RegistrationResponse {
+    status: &'static str,
+    message: &'static str,
+    verification_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dev_only_verification_token: Option<String>,
 }
 
 #[handler]
@@ -100,7 +120,7 @@ async fn parse_account_request(req: &mut Request) -> Result<AccountRequest, Back
 async fn register_account_inner(
     state: &AppState,
     payload: AccountRequest,
-) -> Result<AuthResponse, BackendError> {
+) -> Result<RegistrationResponse, BackendError> {
     let email = validate_email(&payload.email)?;
     let password = validate_password(payload.password)?;
     let display_name = validate_display_name(payload.display_name, &fallback_display_name(&email))?;
@@ -113,6 +133,36 @@ async fn register_account_inner(
         REGISTER_EMAIL_LIMIT,
         ACCOUNT_COARSE_LIMIT,
     )?;
+    let mut tx = state.pool.begin().await?;
+
+    let existing_account = sqlx::query!(
+        r#"
+        SELECT
+          id AS "account_id!",
+          status AS "status: AccountStatus"
+        FROM accounts
+        WHERE email_lookup_hash = $1
+        FOR UPDATE
+        "#,
+        email_lookup_hash.as_slice()
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if let Some(row) = existing_account {
+        let resend_token = maybe_resend_verification_token(
+            &mut tx,
+            state,
+            row.account_id,
+            row.status,
+            &email_lookup_hash,
+        )
+        .await?;
+        tx.commit().await?;
+        record_duplicate_registration(&email_lookup_hash, row.status, resend_token.is_some());
+        return Ok(registration_pending_response(state, resend_token));
+    }
+
     let password_hash = state.password_service.hash(&password)?;
     let account_id = Uuid::new_v4();
     let subject_id = Uuid::new_v4();
@@ -121,28 +171,9 @@ async fn register_account_inner(
         .encrypt_bytes(email.canonical().as_bytes(), &account_email_aad(account_id))?;
     let verification_token = generate_secret_token();
     let verification_hash = state.token_hasher.hash_secret(&verification_token)?;
-    let verification_expires = OffsetDateTime::now_utc() + Duration::minutes(30);
+    let verification_expires =
+        OffsetDateTime::now_utc() + Duration::minutes(VERIFICATION_TOKEN_TTL_MINUTES);
     let avatar_seed = crate::tokens::generate_public_seed();
-    let mut tx = state.pool.begin().await?;
-
-    let email_exists = sqlx::query_scalar!(
-        r#"
-        SELECT EXISTS(
-          SELECT 1
-          FROM accounts
-          WHERE email_lookup_hash = $1 AND deleted_at IS NULL
-        ) AS "exists!"
-        "#,
-        email_lookup_hash.as_slice()
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    if email_exists {
-        return Err(BackendError::conflict(
-            "account_exists",
-            "An account already exists for this email.",
-        ));
-    }
 
     sqlx::query!(
         r#"
@@ -231,18 +262,118 @@ async fn register_account_inner(
 
     tx.commit().await?;
 
-    let profile = load_profile_by_account_id(&state.pool, account_id).await?;
-    Ok(AuthResponse {
-        profile: profile.summary(false, Some(email.redacted())),
-        session_token: None,
-        ticket: None,
-        expires_unix_ms: None,
+    Ok(registration_pending_response(
+        state,
+        Some(verification_token),
+    ))
+}
+
+async fn maybe_resend_verification_token(
+    tx: &mut Transaction<'_, Postgres>,
+    state: &AppState,
+    account_id: Uuid,
+    status: AccountStatus,
+    email_lookup_hash: &[u8; 32],
+) -> Result<Option<SecretString>, BackendError> {
+    if status != AccountStatus::PendingVerification {
+        return Ok(None);
+    }
+
+    if let Err(error) = state.rate_limiter.check_endpoint(
+        AbuseBucket::RegisterResendEmail,
+        email_lookup_hash,
+        REGISTER_RESEND_EMAIL_LIMIT,
+        ACCOUNT_COARSE_LIMIT,
+    ) {
+        if error.code() == "rate_limited" {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+
+    let now = OffsetDateTime::now_utc();
+    let resend_before = now - Duration::minutes(VERIFICATION_RESEND_WINDOW_MINUTES);
+    let latest_token = sqlx::query!(
+        r#"
+        SELECT
+          created_at AS "created_at!",
+          expires_at AS "expires_at!"
+        FROM email_verifications
+        WHERE account_id = $1
+          AND purpose = $2
+          AND consumed_at IS NULL
+        ORDER BY created_at DESC
+        LIMIT 1
+        FOR UPDATE
+        "#,
+        account_id,
+        VerificationPurpose::EmailLogin as VerificationPurpose
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let should_issue_token = match latest_token {
+        Some(row) => row.expires_at <= now || row.created_at <= resend_before,
+        None => true,
+    };
+    if !should_issue_token {
+        return Ok(None);
+    }
+
+    let verification_token = generate_secret_token();
+    let verification_hash = state.token_hasher.hash_secret(&verification_token)?;
+    let verification_expires = now + Duration::minutes(VERIFICATION_TOKEN_TTL_MINUTES);
+    sqlx::query!(
+        r#"
+        INSERT INTO email_verifications (account_id, purpose, token_hash, expires_at)
+        VALUES ($1, $2, $3, $4)
+        "#,
+        account_id,
+        VerificationPurpose::EmailLogin as VerificationPurpose,
+        verification_hash.as_slice(),
+        verification_expires
+    )
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(Some(verification_token))
+}
+
+fn registration_pending_response(
+    state: &AppState,
+    verification_token: Option<SecretString>,
+) -> RegistrationResponse {
+    RegistrationResponse {
+        status: REGISTRATION_STATUS,
+        message: REGISTRATION_MESSAGE,
         verification_required: true,
-        dev_only_verification_token: state
-            .config
-            .dev_return_verification_token
-            .then(|| verification_token.expose_secret().to_owned()),
-    })
+        dev_only_verification_token: verification_token.and_then(|token| {
+            state
+                .config
+                .dev_return_verification_token
+                .then(|| token.expose_secret().to_owned())
+        }),
+    }
+}
+
+fn record_duplicate_registration(
+    email_lookup_hash: &[u8; 32],
+    status: AccountStatus,
+    resend_issued: bool,
+) {
+    let duplicate_total = AUTH_REGISTRATION_DUPLICATE_TOTAL
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    tracing::info!(
+        target: "fun_backend::auth",
+        event = "registration.duplicate_email_hash",
+        metric = "auth.registration.duplicate_total",
+        metric_value = duplicate_total,
+        email_lookup_hash_prefix = %crate::warden::digest_prefix(email_lookup_hash),
+        account_status = status.as_str(),
+        resend_issued,
+        "duplicate registration suppressed"
+    );
 }
 
 async fn login_account_inner(
@@ -490,7 +621,14 @@ mod tests {
     use sqlx::PgPool;
     use uuid::Uuid;
 
-    use crate::{config::RegistrationDefaultRole, model::AuthCapability, test_support};
+    use crate::{
+        config::RegistrationDefaultRole,
+        error::BackendError,
+        model::{AccountStatus, AuthCapability},
+        state::AppState,
+        test_support,
+        validation::validate_email,
+    };
 
     use super::{
         AccountRequest, VerifyEmailRequest, login_account_inner, register_account_inner,
@@ -502,12 +640,9 @@ mod tests {
         pool: PgPool,
     ) -> Result<(), crate::error::BackendError> {
         let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
-        let response = register_account_inner(
-            &state,
-            account_request("no-role-register@fun.local", "fun_backend", Vec::new()),
-        )
-        .await?;
-        let subject_id = Uuid::parse_str(&response.profile.subject).unwrap();
+        let email = "no-role-register@fun.local";
+        register_account_inner(&state, account_request(email, "fun_backend", Vec::new())).await?;
+        let subject_id = subject_id_by_email(&state, email).await?;
 
         let row = sqlx::query!(
             r#"
@@ -553,6 +688,148 @@ mod tests {
         assert_eq!(row.verification_count, 1);
         assert_eq!(row.local_operator_count, 0);
         assert_eq!(row.role_count, 0);
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn duplicate_registration_is_generic_and_skips_password_hash(
+        pool: PgPool,
+    ) -> Result<(), crate::error::BackendError> {
+        let state =
+            test_support::app_state(pool, RegistrationDefaultRole::LocalOperatorDevOnly, false)
+                .await?;
+        let email = "duplicate-register@fun.local";
+        let fresh =
+            register_account_inner(&state, account_request(email, "fun_backend", Vec::new()))
+                .await?;
+        let after_fresh_hashes = state.password_service.hash_invocation_count();
+        let duplicate =
+            register_account_inner(&state, account_request(email, "fun_backend", Vec::new()))
+                .await?;
+
+        assert_eq!(after_fresh_hashes, 1);
+        assert_eq!(
+            state.password_service.hash_invocation_count(),
+            after_fresh_hashes
+        );
+        assert_eq!(
+            serde_json::to_value(&fresh).unwrap(),
+            serde_json::to_value(&duplicate).unwrap()
+        );
+        assert_generic_registration_body(&duplicate, email);
+
+        let email_lookup_hash = email_lookup_hash(&state, email)?;
+        let row = sqlx::query!(
+            r#"
+            SELECT
+              (
+                SELECT count(*)::bigint
+                FROM accounts
+                WHERE email_lookup_hash = $1
+              ) AS "account_count!",
+              (
+                SELECT count(*)::bigint
+                FROM account_roles ar
+                JOIN accounts a ON a.id = ar.account_id
+                JOIN roles r ON r.id = ar.role_id
+                WHERE a.email_lookup_hash = $1
+                  AND r.name = 'local_operator'
+              ) AS "local_operator_count!"
+            "#,
+            email_lookup_hash.as_slice()
+        )
+        .fetch_one(&state.pool)
+        .await?;
+
+        assert_eq!(row.account_count, 1);
+        assert_eq!(row.local_operator_count, 1);
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn duplicate_registration_shape_is_stable_for_retained_account_states(
+        pool: PgPool,
+    ) -> Result<(), crate::error::BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let email = "state-duplicate@fun.local";
+        let fresh =
+            register_account_inner(&state, account_request(email, "fun_backend", Vec::new()))
+                .await?;
+        let account_id = account_id_by_email(&state, email).await?;
+        let fresh_json = serde_json::to_value(&fresh).unwrap();
+
+        for status in [
+            AccountStatus::Active,
+            AccountStatus::Disabled,
+            AccountStatus::Deleted,
+        ] {
+            sqlx::query!(
+                r#"
+                UPDATE accounts
+                SET status = $2,
+                    email_verified_at = CASE
+                      WHEN $2 = 'active'::account_status THEN now()
+                      ELSE email_verified_at
+                    END,
+                    deleted_at = CASE
+                      WHEN $2 = 'deleted'::account_status THEN now()
+                      ELSE NULL
+                    END,
+                    updated_at = now()
+                WHERE id = $1
+                "#,
+                account_id,
+                status as AccountStatus
+            )
+            .execute(&state.pool)
+            .await?;
+            let duplicate =
+                register_account_inner(&state, account_request(email, "fun_backend", Vec::new()))
+                    .await?;
+
+            assert_eq!(fresh_json, serde_json::to_value(&duplicate).unwrap());
+            assert_generic_registration_body(&duplicate, email);
+        }
+
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn pending_verification_resend_is_silent_and_rate_limited(
+        pool: PgPool,
+    ) -> Result<(), crate::error::BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let email = "resend-register@fun.local";
+        let fresh =
+            register_account_inner(&state, account_request(email, "fun_backend", Vec::new()))
+                .await?;
+        let account_id = account_id_by_email(&state, email).await?;
+        assert_eq!(verification_count(&state, account_id).await?, 1);
+
+        age_unconsumed_verifications(&state, account_id).await?;
+        let first_resend =
+            register_account_inner(&state, account_request(email, "fun_backend", Vec::new()))
+                .await?;
+        assert_eq!(
+            serde_json::to_value(&fresh).unwrap(),
+            serde_json::to_value(&first_resend).unwrap()
+        );
+        assert_eq!(verification_count(&state, account_id).await?, 2);
+
+        age_unconsumed_verifications(&state, account_id).await?;
+        register_account_inner(&state, account_request(email, "fun_backend", Vec::new())).await?;
+        assert_eq!(verification_count(&state, account_id).await?, 3);
+
+        age_unconsumed_verifications(&state, account_id).await?;
+        let rate_limited_resend =
+            register_account_inner(&state, account_request(email, "fun_backend", Vec::new()))
+                .await?;
+        assert_eq!(
+            serde_json::to_value(&fresh).unwrap(),
+            serde_json::to_value(&rate_limited_resend).unwrap()
+        );
+        assert_generic_registration_body(&rate_limited_resend, email);
+        assert_eq!(verification_count(&state, account_id).await?, 3);
         Ok(())
     }
 
@@ -612,7 +889,7 @@ mod tests {
         let registration =
             register_account_inner(&state, account_request(email, "fun_backend", Vec::new()))
                 .await?;
-        let subject_id = Uuid::parse_str(&registration.profile.subject).unwrap();
+        let subject_id = subject_id_by_email(&state, email).await?;
         verify_email_inner(
             &state,
             VerifyEmailRequest {
@@ -663,6 +940,93 @@ mod tests {
             display_name: Some("Test Operator".to_owned()),
             audience: Some(audience.to_owned()),
             requested_capabilities: Some(requested_capabilities),
+        }
+    }
+
+    fn email_lookup_hash(state: &AppState, email: &str) -> Result<[u8; 32], BackendError> {
+        let email = validate_email(email)?;
+        state
+            .email_lookup_hasher
+            .hash_bytes(email.canonical().as_bytes())
+    }
+
+    async fn account_id_by_email(state: &AppState, email: &str) -> Result<Uuid, BackendError> {
+        let email_lookup_hash = email_lookup_hash(state, email)?;
+        sqlx::query_scalar!(
+            r#"
+            SELECT id AS "account_id!"
+            FROM accounts
+            WHERE email_lookup_hash = $1
+            "#,
+            email_lookup_hash.as_slice()
+        )
+        .fetch_one(&state.pool)
+        .await
+        .map_err(BackendError::from)
+    }
+
+    async fn subject_id_by_email(state: &AppState, email: &str) -> Result<Uuid, BackendError> {
+        let email_lookup_hash = email_lookup_hash(state, email)?;
+        sqlx::query_scalar!(
+            r#"
+            SELECT subject_id AS "subject_id!"
+            FROM accounts
+            WHERE email_lookup_hash = $1
+            "#,
+            email_lookup_hash.as_slice()
+        )
+        .fetch_one(&state.pool)
+        .await
+        .map_err(BackendError::from)
+    }
+
+    async fn verification_count(state: &AppState, account_id: Uuid) -> Result<i64, BackendError> {
+        sqlx::query_scalar!(
+            r#"
+            SELECT count(*)::bigint AS "count!"
+            FROM email_verifications
+            WHERE account_id = $1
+            "#,
+            account_id
+        )
+        .fetch_one(&state.pool)
+        .await
+        .map_err(BackendError::from)
+    }
+
+    async fn age_unconsumed_verifications(
+        state: &AppState,
+        account_id: Uuid,
+    ) -> Result<(), BackendError> {
+        sqlx::query!(
+            r#"
+            UPDATE email_verifications
+            SET created_at = now() - interval '10 minutes',
+                expires_at = now() + interval '20 minutes'
+            WHERE account_id = $1
+              AND consumed_at IS NULL
+            "#,
+            account_id
+        )
+        .execute(&state.pool)
+        .await?;
+        Ok(())
+    }
+
+    fn assert_generic_registration_body(response: &super::RegistrationResponse, email: &str) {
+        assert_eq!(response.status, "registration_pending");
+        assert_eq!(
+            response.message,
+            "If the address is eligible, verification instructions will be sent."
+        );
+        assert!(response.verification_required);
+
+        let body = serde_json::to_string(response).unwrap();
+        for forbidden in ["exists", "conflict", "already", email] {
+            assert!(
+                !body.contains(forbidden),
+                "registration body leaked forbidden text: {forbidden}"
+            );
         }
     }
 

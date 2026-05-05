@@ -13,6 +13,7 @@ const COARSE_DERIVED_KEY_BYTES: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AbuseBucket {
     RegisterEmail,
+    RegisterResendEmail,
     LoginEmail,
     VerifyEmailToken,
     RequestTicketSession,

@@ -29,7 +29,7 @@ impl AppState {
             token_hasher: LookupHasher::new(config.token_hash_key),
             email_lookup_hasher: LookupHasher::new(config.email_lookup_key),
             warden_lookup_hasher: LookupHasher::new(config.warden_lookup_key),
-            password_service: PasswordService,
+            password_service: PasswordService::default(),
             rate_limiter: AbuseRateLimiter::default(),
             config,
             started_at: Instant::now(),

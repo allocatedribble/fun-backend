@@ -45,6 +45,13 @@ export type AuthResponse = {
   dev_only_verification_token?: string;
 };
 
+export type RegistrationResponse = {
+  status: 'registration_pending';
+  message: string;
+  verification_required: boolean;
+  dev_only_verification_token?: string;
+};
+
 export type VerificationResponse = {
   verified: boolean;
   profile: AccountProfileSummary;

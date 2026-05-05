@@ -70,6 +70,11 @@ contract.
 - `/*path` serves `frontend/dist` with `index.html` fallback after the Svelte
   frontend is built.
 
+`POST /api/account/register` intentionally returns the same
+`registration_pending` response for new accounts and retained existing emails.
+It does not return a profile, session, ticket, or account-existence conflict;
+verification and login are the next authoritative steps.
+
 ## Development
 
 Local PostgreSQL is provided by Docker Compose:

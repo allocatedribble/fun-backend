@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT subject_id AS \"subject_id!\"\n            FROM accounts\n            WHERE email_lookup_hash = $1\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "subject_id!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "293d7dac523dba1bcbbcedc1223385c6d87b2c5004a4622cf1bdff4f47f72d3a"
+}
