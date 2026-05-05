@@ -95,6 +95,17 @@ the Warden ticket. Bundle and evidence APIs reject public fields shaped like raw
 bytecode, raw hardware proof, raw key material, selected variant seeds, raw
 memory, usernames, IP addresses, or hardware identifiers.
 
+Variant catalog issuance is the server-side code menu. Clients may provide
+bounded request context, but the backend selects the code variant, signs the
+catalog and ticket, binds the selection receipt to the selected sealed program,
+and returns only a sealed bundle reference plus a redacted unlock policy
+summary. Variant entries bind package/runtime/VM ABI, function contract,
+sealed-program, handler-island, inflation, opcode-numbering, register-remap,
+block-layout, and superinstruction strategy digests. Runtime-policy JIT
+variants are selectable only when the signed backend policy and platform gates
+permit them; otherwise the service demotes to interpreter, quickened,
+superinstruction, AOT, cathedral-inflated, or observation-only families.
+
 ## Development
 
 Local PostgreSQL is provided by Docker Compose:

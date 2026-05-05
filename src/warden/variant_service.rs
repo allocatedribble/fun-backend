@@ -8,8 +8,8 @@ use std::{
 use ed25519_dalek::SigningKey;
 use fun_warden_core::{
     AccountPolicyScopeDigest, ChallengeIdDigest, ChallengeNonceDigest,
-    DeviceVariantAotArtifactDigests, DeviceVariantExecutionModes, DeviceVariantFallbackPolicy,
-    DeviceVariantPolicyMode, DeviceVariantStrategyBinding,
+    DeviceSubjectConfidenceClass, DeviceVariantAotArtifactDigests, DeviceVariantExecutionModes,
+    DeviceVariantFallbackPolicy, DeviceVariantPolicyMode, DeviceVariantStrategyBinding,
     DeviceVariantSuperinstructionStrategyDigest, ExecutionMode, PackageValidationStatus,
     PolicyDecision, ProtectedFunctionId, ProtectedPackageId, SignedVariantSelectionReceipt,
     ValidatedDeviceSubject, WardenRuntimeBinaryDigest, WardenVmProgramUnlockCachePolicy,
@@ -46,6 +46,8 @@ use crate::{
 };
 
 const WARDEN_HARDWARE_PROOF_MAX_AGE_MS: u64 = 30_000;
+const MAX_WARDEN_CODE_VARIANT_CATALOG_ENTRIES: usize = 128;
+const MAX_WARDEN_CODE_VARIANT_LABEL_BYTES: usize = 64;
 const WARDEN_VARIANT_CATALOG_SIGNING_KEY_ID: u64 = 0x7761_7264_656e_0101;
 const WARDEN_VARIANT_TICKET_SIGNING_KEY_ID: u64 = 0x7761_7264_656e_0102;
 const FORBIDDEN_PUBLIC_DIAGNOSTIC_FIELDS: &[&str] = &[
@@ -105,6 +107,10 @@ struct StoredVariantCatalog {
     catalog_digest: [u8; 32],
     ticket_signature_domain_digest: Option<[u8; 32]>,
     handler_island_plan_digest_prefix: String,
+    selected_code_variant: StoredCodeVariantEntry,
+    selected_selection_digest_prefix: String,
+    selected_backend_policy_epoch: u64,
+    entries: BTreeMap<CodeVariantKey, StoredCodeVariantEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +118,138 @@ struct StoredVmProgramBundle {
     signed_package_metadata: Value,
     sealed_vm_program_bundle: Value,
     diagnostics: WardenBundleDiagnostics,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+struct CodeVariantKey {
+    function_id: u128,
+    variant_id: u16,
+}
+
+#[derive(Debug, Clone)]
+struct StoredCodeVariantEntry {
+    variant_id: u16,
+    family: WardenServerSelectedVariantFamily,
+    function_id: ProtectedFunctionId,
+    function_contract_digest: [u8; 32],
+    sealed_program_digest: [u8; 32],
+    handler_island_digest: [u8; 32],
+    inflation_digest: [u8; 32],
+    opcode_numbering_digest: [u8; 32],
+    register_remap_digest: [u8; 32],
+    block_layout_digest: [u8; 32],
+    superinstruction_strategy_digest: [u8; 32],
+    unlock_class: WardenVmProgramUnlockClass,
+    profile: WardenCodeVariantProfile,
+    revocation_epoch: u64,
+    strategy_digest: [u8; 32],
+    sealed_bundle_ref: Option<String>,
+    revoked: bool,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WardenCodeVariantProfile {
+    Hidden,
+    Protected,
+    Ranked,
+    Playtest,
+    Canary,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WardenServerSelectedVariantFamily {
+    InterpreterPortable,
+    QuickenedInterpreter,
+    SuperinstructionHeavy,
+    SignedAotStub,
+    CathedralInflated,
+    RuntimePolicyJit,
+    ObservationHidden,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WardenSessionClass {
+    Public,
+    Trusted,
+    Ranked,
+    InternalPlaytest,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WardenPlatformCapabilityClass {
+    Portable,
+    HardenedRuntime,
+    SignedAotCapable,
+    PolicyRuntimeJitCapable,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WardenCodeVariantCatalogEntry {
+    pub variant_id: u16,
+    pub family: WardenServerSelectedVariantFamily,
+    pub package_digest: ProtectedPackageId,
+    pub runtime_binary_digest: WardenRuntimeBinaryDigest,
+    pub vm_abi_version: u32,
+    pub function_id: ProtectedFunctionId,
+    pub function_contract_digest: String,
+    pub sealed_program_digest: String,
+    pub handler_island_digest: String,
+    pub inflation_digest: String,
+    pub opcode_numbering_digest: String,
+    pub register_remap_digest: String,
+    pub block_layout_digest: String,
+    pub superinstruction_strategy_digest: DeviceVariantSuperinstructionStrategyDigest,
+    pub unlock_class: WardenVmProgramUnlockClass,
+    pub profile: WardenCodeVariantProfile,
+    pub revocation_epoch: u64,
+    pub strategy_digest: fun_warden_core::DeviceVariantStrategyDigest,
+    pub sealed_bundle_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WardenCodeVariantSelectionInput {
+    pub account_policy: PolicyDecision,
+    pub session_class: WardenSessionClass,
+    pub device_subject_confidence: DeviceSubjectConfidenceClass,
+    pub platform_capability: WardenPlatformCapabilityClass,
+    pub region: String,
+    pub cohort: String,
+    pub challenge_nonce_digest: ChallengeNonceDigest,
+    pub package_version_epoch: u64,
+    pub risk_score: u16,
+    pub backend_policy_epoch: u64,
+    pub requested_families: Option<Vec<WardenServerSelectedVariantFamily>>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WardenServerSelectedCodeVariant {
+    pub schema_version: u32,
+    pub variant_id: u16,
+    pub family: WardenServerSelectedVariantFamily,
+    pub profile: WardenCodeVariantProfile,
+    pub function_id: ProtectedFunctionId,
+    pub sealed_bundle_ref: Option<String>,
+    pub unlock_class: WardenVmProgramUnlockClass,
+    pub sealed_program_digest_prefix: String,
+    pub selection_digest_prefix: String,
+    pub strategy_digest_prefix: String,
+    pub revocation_epoch: u64,
+    pub selected_by_backend_policy_epoch: u64,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Serialize)]
+pub struct WardenVariantUnlockPolicySummary {
+    pub schema_version: u32,
+    pub unlock_class: WardenVmProgramUnlockClass,
+    pub cache_policy: WardenVmProgramUnlockCachePolicy,
+    pub max_ttl_ms: u64,
+    pub sealed_bundle_ref: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,6 +333,8 @@ impl WardenVariantAuthorityIssueRequestOwned {
 #[serde(deny_unknown_fields)]
 struct WardenVariantCatalogRequest {
     authority: WardenVariantAuthorityIssueRequestOwned,
+    code_variant_entries: Vec<WardenCodeVariantCatalogEntry>,
+    selection_input: WardenCodeVariantSelectionInput,
     signed_package_metadata: Option<Value>,
     sealed_vm_program_bundle: Option<Value>,
 }
@@ -205,6 +345,9 @@ struct WardenVariantCatalogResponse {
     signed_variant_catalog: SignedWardenVariantCatalog,
     strategy_digest_prefix: String,
     handler_island_plan_digest_prefix: String,
+    selected_code_variant: WardenServerSelectedCodeVariant,
+    sealed_bundle_ref: Option<String>,
+    unlock_policy: WardenVariantUnlockPolicySummary,
     redacted_diagnostics: WardenVariantServiceDiagnostic,
 }
 
@@ -213,6 +356,7 @@ struct WardenVariantCatalogResponse {
 struct WardenVariantTicketRequest {
     authority: WardenVariantAuthorityIssueRequestOwned,
     signed_catalog: SignedWardenVariantCatalog,
+    selected_code_variant: WardenServerSelectedCodeVariant,
 }
 
 #[derive(Debug, Serialize)]
@@ -230,6 +374,7 @@ struct WardenVariantTicketResponse {
 struct WardenVmProgramUnlockRequest {
     run_gate: WardenVmRunGateOwned,
     hardware_run_proof: WardenHardwareRunProof,
+    selected_code_variant: WardenServerSelectedCodeVariant,
     sealed_vm_program_digest: String,
     program_key_commitment_digest: String,
     function_id: ProtectedFunctionId,
@@ -423,6 +568,512 @@ struct WardenVariantServiceDiagnostic {
     strategy_digest_prefix: Option<String>,
 }
 
+impl StoredCodeVariantEntry {
+    fn key(&self) -> CodeVariantKey {
+        CodeVariantKey {
+            function_id: self.function_id.get(),
+            variant_id: self.variant_id,
+        }
+    }
+
+    fn to_selected_variant(
+        &self,
+        selection: &WardenCodeVariantSelectionInput,
+        strategy_digest: [u8; 32],
+    ) -> WardenServerSelectedCodeVariant {
+        WardenServerSelectedCodeVariant {
+            schema_version: 1,
+            variant_id: self.variant_id,
+            family: self.family,
+            profile: self.profile,
+            function_id: self.function_id,
+            sealed_bundle_ref: self.sealed_bundle_ref.clone(),
+            unlock_class: self.unlock_class,
+            sealed_program_digest_prefix: digest_prefix(&self.sealed_program_digest),
+            selection_digest_prefix: digest_prefix(&self.selection_digest(selection)),
+            strategy_digest_prefix: digest_prefix(&strategy_digest),
+            revocation_epoch: self.revocation_epoch,
+            selected_by_backend_policy_epoch: selection.backend_policy_epoch,
+        }
+    }
+
+    fn unlock_policy_summary(&self) -> WardenVariantUnlockPolicySummary {
+        let cache_policy = match self.unlock_class {
+            WardenVmProgramUnlockClass::PerSession => {
+                WardenVmProgramUnlockCachePolicy::CacheUntilTicketExpiry
+            }
+            WardenVmProgramUnlockClass::PerMatch => {
+                WardenVmProgramUnlockCachePolicy::CacheUntilMatchEnd
+            }
+            WardenVmProgramUnlockClass::HardwareProofBound => {
+                WardenVmProgramUnlockCachePolicy::CacheForTtlMs(
+                    WARDEN_HARDWARE_PROOF_MAX_AGE_MS.min(u64::from(u32::MAX)) as u32,
+                )
+            }
+            WardenVmProgramUnlockClass::PerBuild
+            | WardenVmProgramUnlockClass::PerCall
+            | WardenVmProgramUnlockClass::ServerChallengeBound => {
+                WardenVmProgramUnlockCachePolicy::NoCache
+            }
+        };
+        WardenVariantUnlockPolicySummary {
+            schema_version: 1,
+            unlock_class: self.unlock_class,
+            cache_policy,
+            max_ttl_ms: DEFAULT_VM_PROGRAM_UNLOCK_MATERIAL_TTL_MS,
+            sealed_bundle_ref: self.sealed_bundle_ref.clone(),
+        }
+    }
+
+    fn selection_digest(&self, selection: &WardenCodeVariantSelectionInput) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"fun.backend.warden.server_selected_code_variant.v1");
+        hasher.update(&self.strategy_digest);
+        hasher.update(&self.variant_id.to_le_bytes());
+        hasher.update(&self.function_id.get().to_le_bytes());
+        hasher.update(&self.sealed_program_digest);
+        hasher.update(&self.function_contract_digest);
+        hasher.update(&self.handler_island_digest);
+        hasher.update(&self.inflation_digest);
+        hasher.update(&self.opcode_numbering_digest);
+        hasher.update(&self.register_remap_digest);
+        hasher.update(&self.block_layout_digest);
+        hasher.update(&self.superinstruction_strategy_digest);
+        hasher.update(&self.revocation_epoch.to_le_bytes());
+        hasher.update(&selection.backend_policy_epoch.to_le_bytes());
+        hasher.update(&selection.package_version_epoch.to_le_bytes());
+        hasher.update(&selection.challenge_nonce_digest.as_bytes());
+        hasher.update(&selection.risk_score.to_le_bytes());
+        hasher.update(selection.region.as_bytes());
+        hasher.update(selection.cohort.as_bytes());
+        *hasher.finalize().as_bytes()
+    }
+
+    fn matches_selected_receipt(&self, selected: &WardenServerSelectedCodeVariant) -> bool {
+        selected.schema_version == 1
+            && selected.variant_id == self.variant_id
+            && selected.family == self.family
+            && selected.profile == self.profile
+            && selected.function_id == self.function_id
+            && selected.unlock_class == self.unlock_class
+            && selected.sealed_program_digest_prefix == digest_prefix(&self.sealed_program_digest)
+            && selected.strategy_digest_prefix == digest_prefix(&self.strategy_digest)
+            && selected.revocation_epoch == self.revocation_epoch
+            && selected.sealed_bundle_ref == self.sealed_bundle_ref
+    }
+}
+
+fn validate_code_variant_catalog_entries(
+    entries: &[WardenCodeVariantCatalogEntry],
+    authority: &WardenVariantAuthorityIssueRequestOwned,
+    strategy_digest: [u8; 32],
+) -> Result<BTreeMap<CodeVariantKey, StoredCodeVariantEntry>, BackendError> {
+    if entries.is_empty() || entries.len() > MAX_WARDEN_CODE_VARIANT_CATALOG_ENTRIES {
+        return Err(BackendError::bad_request(
+            "warden_code_variant_catalog_invalid",
+            "Warden code variant catalog must contain a bounded non-empty menu.",
+        ));
+    }
+
+    let mut stored = BTreeMap::new();
+    for entry in entries {
+        let stored_entry = validate_code_variant_entry(entry, authority, strategy_digest)?;
+        if stored.insert(stored_entry.key(), stored_entry).is_some() {
+            return Err(BackendError::bad_request(
+                "warden_code_variant_duplicate",
+                "Warden code variant catalog contains a duplicate variant entry.",
+            ));
+        }
+    }
+    Ok(stored)
+}
+
+fn validate_code_variant_entry(
+    entry: &WardenCodeVariantCatalogEntry,
+    authority: &WardenVariantAuthorityIssueRequestOwned,
+    strategy_digest: [u8; 32],
+) -> Result<StoredCodeVariantEntry, BackendError> {
+    if entry.variant_id == 0 {
+        return Err(BackendError::bad_request(
+            "warden_code_variant_invalid",
+            "Warden code variant ID must be non-zero.",
+        ));
+    }
+    if entry.package_digest != authority.package_digest
+        || entry.runtime_binary_digest != authority.runtime_binary_digest
+        || entry.vm_abi_version != authority.vm_abi_version
+        || entry.strategy_digest.as_bytes() != strategy_digest
+    {
+        return Err(BackendError::forbidden(
+            "warden_code_variant_binding_mismatch",
+            "Warden code variant does not match the signed package strategy.",
+        ));
+    }
+    if entry.revocation_epoch < authority.epochs.minimum_allowed_device_revocation_epoch {
+        return Err(BackendError::forbidden(
+            "warden_code_variant_revoked",
+            "Warden code variant is below the active revocation epoch.",
+        ));
+    }
+    if !variant_family_allowed_by_authority(
+        entry.family,
+        authority.allowed_execution_modes,
+        authority.jit_policy_epoch,
+        &authority.signed_aot_artifact_digests,
+        authority.handler_island_plan.runtime_jit_policy_epoch,
+    ) {
+        return Err(BackendError::forbidden(
+            "warden_code_variant_family_denied",
+            "Warden code variant family is not authorized by backend policy.",
+        ));
+    }
+    validate_variant_profile_for_authority(entry.profile, authority.policy_mode)?;
+    validate_variant_unlock_class(entry.family, entry.profile, entry.unlock_class)?;
+    if let Some(bundle_ref) = entry.sealed_bundle_ref.as_deref() {
+        validate_public_reference(bundle_ref)?;
+    }
+
+    let function_contract_digest =
+        decode_nonzero_digest_field(&entry.function_contract_digest, "function_contract_digest")?;
+    let sealed_program_digest =
+        decode_nonzero_digest_field(&entry.sealed_program_digest, "sealed_program_digest")?;
+    let handler_island_digest =
+        decode_nonzero_digest_field(&entry.handler_island_digest, "handler_island_digest")?;
+    let inflation_digest =
+        decode_nonzero_digest_field(&entry.inflation_digest, "inflation_digest")?;
+    let opcode_numbering_digest =
+        decode_nonzero_digest_field(&entry.opcode_numbering_digest, "opcode_numbering_digest")?;
+    let register_remap_digest =
+        decode_nonzero_digest_field(&entry.register_remap_digest, "register_remap_digest")?;
+    let block_layout_digest =
+        decode_nonzero_digest_field(&entry.block_layout_digest, "block_layout_digest")?;
+    let superinstruction_strategy_digest = entry.superinstruction_strategy_digest.as_bytes();
+
+    if handler_island_digest
+        != authority
+            .handler_island_plan
+            .handler_island_digest
+            .as_bytes()
+        || opcode_numbering_digest
+            != authority
+                .handler_island_plan
+                .opcode_numbering_digest
+                .as_bytes()
+        || register_remap_digest
+            != authority
+                .handler_island_plan
+                .register_remap_digest
+                .as_bytes()
+        || block_layout_digest != authority.handler_island_plan.block_layout_digest.as_bytes()
+        || superinstruction_strategy_digest
+            != authority
+                .handler_island_plan
+                .superinstruction_strategy_digest
+                .as_bytes()
+    {
+        return Err(BackendError::forbidden(
+            "warden_code_variant_strategy_mismatch",
+            "Warden code variant digest fields do not match the signed strategy.",
+        ));
+    }
+
+    Ok(StoredCodeVariantEntry {
+        variant_id: entry.variant_id,
+        family: entry.family,
+        function_id: entry.function_id,
+        function_contract_digest,
+        sealed_program_digest,
+        handler_island_digest,
+        inflation_digest,
+        opcode_numbering_digest,
+        register_remap_digest,
+        block_layout_digest,
+        superinstruction_strategy_digest,
+        unlock_class: entry.unlock_class,
+        profile: entry.profile,
+        revocation_epoch: entry.revocation_epoch,
+        strategy_digest,
+        sealed_bundle_ref: entry.sealed_bundle_ref.clone(),
+        revoked: false,
+    })
+}
+
+fn select_server_code_variant<'a>(
+    entries: impl IntoIterator<Item = &'a StoredCodeVariantEntry>,
+    selection: &WardenCodeVariantSelectionInput,
+    authority: &WardenVariantAuthorityIssueRequestOwned,
+    strategy_digest: [u8; 32],
+) -> Result<&'a StoredCodeVariantEntry, BackendError> {
+    validate_selection_input(selection, authority)?;
+    let requested = selection.requested_families.as_deref();
+    let mut selected: Option<(&StoredCodeVariantEntry, u32, [u8; 32])> = None;
+    for entry in entries {
+        if entry.revoked
+            || entry.revocation_epoch < authority.epochs.minimum_allowed_device_revocation_epoch
+            || !requested.is_none_or(|families| families.contains(&entry.family))
+            || !variant_family_allowed_by_authority(
+                entry.family,
+                authority.allowed_execution_modes,
+                authority.jit_policy_epoch,
+                &authority.signed_aot_artifact_digests,
+                authority.handler_island_plan.runtime_jit_policy_epoch,
+            )
+            || !variant_family_allowed_by_platform(entry.family, selection.platform_capability)
+            || !variant_profile_allowed_for_session(entry.profile, selection.session_class)
+        {
+            continue;
+        }
+        let score = variant_selection_score(entry, selection);
+        let digest = selection_tie_break_digest(entry, selection, strategy_digest);
+        selected = match selected {
+            None => Some((entry, score, digest)),
+            Some((_current, current_score, current_digest))
+                if score > current_score || (score == current_score && digest < current_digest) =>
+            {
+                Some((entry, score, digest))
+            }
+            Some(current) => Some(current),
+        };
+    }
+    selected.map(|(entry, _, _)| entry).ok_or_else(|| {
+        BackendError::forbidden(
+            "warden_code_variant_selection_denied",
+            "Backend policy could not select an authorized Warden code variant.",
+        )
+    })
+}
+
+fn validate_selection_input(
+    selection: &WardenCodeVariantSelectionInput,
+    authority: &WardenVariantAuthorityIssueRequestOwned,
+) -> Result<(), BackendError> {
+    if selection.account_policy != authority.account_policy_decision
+        || !selection.account_policy.permits_protected_execution()
+    {
+        return Err(BackendError::forbidden(
+            "warden_code_variant_policy_denied",
+            "Backend policy does not allow Warden code variant selection.",
+        ));
+    }
+    if selection.challenge_nonce_digest != authority.challenge_nonce_digest
+        || selection.device_subject_confidence != authority.subject.confidence_class
+        || selection.package_version_epoch != authority.epochs.package_version_epoch
+        || selection.backend_policy_epoch == 0
+        || selection.risk_score > 1000
+    {
+        return Err(BackendError::bad_request(
+            "warden_code_variant_selection_invalid",
+            "Warden code variant selection input is invalid.",
+        ));
+    }
+    validate_public_label(&selection.region)?;
+    validate_public_label(&selection.cohort)?;
+    if selection
+        .requested_families
+        .as_ref()
+        .is_some_and(|families| families.is_empty() || families.len() > 8)
+    {
+        return Err(BackendError::bad_request(
+            "warden_code_variant_selection_invalid",
+            "Warden code variant requested family list is invalid.",
+        ));
+    }
+    Ok(())
+}
+
+fn variant_family_allowed_by_authority(
+    family: WardenServerSelectedVariantFamily,
+    modes: DeviceVariantExecutionModes,
+    jit_policy_epoch: u64,
+    aot_digests: &DeviceVariantAotArtifactDigests,
+    strategy_jit_policy_epoch: Option<u64>,
+) -> bool {
+    match family {
+        WardenServerSelectedVariantFamily::InterpreterPortable
+        | WardenServerSelectedVariantFamily::QuickenedInterpreter
+        | WardenServerSelectedVariantFamily::ObservationHidden => modes.interpreter,
+        WardenServerSelectedVariantFamily::SuperinstructionHeavy
+        | WardenServerSelectedVariantFamily::CathedralInflated => {
+            modes.superinstruction_interpreter || modes.interpreter
+        }
+        WardenServerSelectedVariantFamily::SignedAotStub => {
+            modes.signed_aot_stub && !aot_digests.is_empty()
+        }
+        WardenServerSelectedVariantFamily::RuntimePolicyJit => {
+            modes.policy_runtime_jit
+                && jit_policy_epoch != 0
+                && strategy_jit_policy_epoch == Some(jit_policy_epoch)
+        }
+    }
+}
+
+fn variant_family_allowed_by_platform(
+    family: WardenServerSelectedVariantFamily,
+    platform: WardenPlatformCapabilityClass,
+) -> bool {
+    match family {
+        WardenServerSelectedVariantFamily::RuntimePolicyJit => {
+            matches!(
+                platform,
+                WardenPlatformCapabilityClass::PolicyRuntimeJitCapable
+            )
+        }
+        WardenServerSelectedVariantFamily::SignedAotStub => matches!(
+            platform,
+            WardenPlatformCapabilityClass::SignedAotCapable
+                | WardenPlatformCapabilityClass::PolicyRuntimeJitCapable
+        ),
+        WardenServerSelectedVariantFamily::InterpreterPortable
+        | WardenServerSelectedVariantFamily::QuickenedInterpreter
+        | WardenServerSelectedVariantFamily::SuperinstructionHeavy
+        | WardenServerSelectedVariantFamily::CathedralInflated
+        | WardenServerSelectedVariantFamily::ObservationHidden => true,
+    }
+}
+
+fn validate_variant_profile_for_authority(
+    profile: WardenCodeVariantProfile,
+    policy_mode: DeviceVariantPolicyMode,
+) -> Result<(), BackendError> {
+    let allowed = match profile {
+        WardenCodeVariantProfile::Hidden => matches!(
+            policy_mode,
+            DeviceVariantPolicyMode::InternalPlaytest
+                | DeviceVariantPolicyMode::PublicObserve
+                | DeviceVariantPolicyMode::RankedProtect
+                | DeviceVariantPolicyMode::RankedEnforce
+        ),
+        WardenCodeVariantProfile::Protected => matches!(
+            policy_mode,
+            DeviceVariantPolicyMode::RankedProtect | DeviceVariantPolicyMode::RankedEnforce
+        ),
+        WardenCodeVariantProfile::Ranked => matches!(
+            policy_mode,
+            DeviceVariantPolicyMode::RankedProtect | DeviceVariantPolicyMode::RankedEnforce
+        ),
+        WardenCodeVariantProfile::Playtest | WardenCodeVariantProfile::Canary => {
+            matches!(policy_mode, DeviceVariantPolicyMode::InternalPlaytest)
+        }
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(BackendError::forbidden(
+            "warden_code_variant_profile_denied",
+            "Warden code variant profile is not allowed by backend policy mode.",
+        ))
+    }
+}
+
+fn validate_variant_unlock_class(
+    family: WardenServerSelectedVariantFamily,
+    profile: WardenCodeVariantProfile,
+    unlock_class: WardenVmProgramUnlockClass,
+) -> Result<(), BackendError> {
+    if matches!(unlock_class, WardenVmProgramUnlockClass::PerBuild)
+        && !matches!(
+            profile,
+            WardenCodeVariantProfile::Playtest | WardenCodeVariantProfile::Canary
+        )
+    {
+        return Err(BackendError::forbidden(
+            "warden_unlock_class_denied",
+            "Per-build VM program unlocks are not allowed for protected production variants.",
+        ));
+    }
+    if matches!(family, WardenServerSelectedVariantFamily::CathedralInflated)
+        && unlock_class.security_rank() < WardenVmProgramUnlockClass::PerMatch.security_rank()
+    {
+        return Err(BackendError::forbidden(
+            "warden_unlock_class_denied",
+            "Cathedral-inflated variants require a match-bound or stronger unlock class.",
+        ));
+    }
+    Ok(())
+}
+
+fn variant_profile_allowed_for_session(
+    profile: WardenCodeVariantProfile,
+    session: WardenSessionClass,
+) -> bool {
+    match profile {
+        WardenCodeVariantProfile::Hidden => true,
+        WardenCodeVariantProfile::Protected => matches!(
+            session,
+            WardenSessionClass::Trusted
+                | WardenSessionClass::Ranked
+                | WardenSessionClass::InternalPlaytest
+        ),
+        WardenCodeVariantProfile::Ranked => matches!(session, WardenSessionClass::Ranked),
+        WardenCodeVariantProfile::Playtest | WardenCodeVariantProfile::Canary => {
+            matches!(session, WardenSessionClass::InternalPlaytest)
+        }
+    }
+}
+
+fn variant_selection_score(
+    entry: &StoredCodeVariantEntry,
+    selection: &WardenCodeVariantSelectionInput,
+) -> u32 {
+    let mut score = 1_000_u32
+        + family_priority(entry.family)
+        + confidence_priority(selection.device_subject_confidence);
+    score += match (entry.profile, selection.session_class) {
+        (WardenCodeVariantProfile::Ranked, WardenSessionClass::Ranked) => 700,
+        (WardenCodeVariantProfile::Protected, WardenSessionClass::Ranked) => 550,
+        (WardenCodeVariantProfile::Protected, WardenSessionClass::Trusted) => 500,
+        (WardenCodeVariantProfile::Canary, WardenSessionClass::InternalPlaytest) => 450,
+        (WardenCodeVariantProfile::Playtest, WardenSessionClass::InternalPlaytest) => 350,
+        (WardenCodeVariantProfile::Hidden, _) => 100,
+        _ => 0,
+    };
+    if selection.account_policy == PolicyDecision::ObserveOnly
+        || selection.risk_score >= 800
+        || selection.device_subject_confidence == DeviceSubjectConfidenceClass::ContextOnly
+    {
+        if entry.family == WardenServerSelectedVariantFamily::ObservationHidden {
+            score += 2_000;
+        } else {
+            score = score.saturating_sub(600);
+        }
+    }
+    score.saturating_sub(u32::from(selection.risk_score / 5))
+}
+
+fn family_priority(family: WardenServerSelectedVariantFamily) -> u32 {
+    match family {
+        WardenServerSelectedVariantFamily::RuntimePolicyJit => 700,
+        WardenServerSelectedVariantFamily::SignedAotStub => 650,
+        WardenServerSelectedVariantFamily::CathedralInflated => 600,
+        WardenServerSelectedVariantFamily::SuperinstructionHeavy => 500,
+        WardenServerSelectedVariantFamily::QuickenedInterpreter => 400,
+        WardenServerSelectedVariantFamily::InterpreterPortable => 300,
+        WardenServerSelectedVariantFamily::ObservationHidden => 200,
+    }
+}
+
+fn confidence_priority(confidence: DeviceSubjectConfidenceClass) -> u32 {
+    match confidence {
+        DeviceSubjectConfidenceClass::Strong => 300,
+        DeviceSubjectConfidenceClass::Medium => 200,
+        DeviceSubjectConfidenceClass::Weak => 100,
+        DeviceSubjectConfidenceClass::ContextOnly => 0,
+    }
+}
+
+fn selection_tie_break_digest(
+    entry: &StoredCodeVariantEntry,
+    selection: &WardenCodeVariantSelectionInput,
+    strategy_digest: [u8; 32],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"fun.backend.warden.code_variant.selection_tiebreak.v1");
+    hasher.update(&strategy_digest);
+    hasher.update(&entry.selection_digest(selection));
+    hasher.update(&entry.variant_id.to_le_bytes());
+    *hasher.finalize().as_bytes()
+}
+
 #[handler]
 pub async fn issue_variant_catalog(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
@@ -538,6 +1189,20 @@ async fn issue_variant_catalog_inner(
         .map_err(|_| BackendError::forbidden("warden_strategy_denied", "Variant strategy denied."))?
         .as_bytes();
     let handler_digest = request.handler_island_plan.handler_island_digest.as_bytes();
+    let entries = validate_code_variant_catalog_entries(
+        &body.code_variant_entries,
+        &body.authority,
+        strategy_digest,
+    )?;
+    let selected_entry = select_server_code_variant(
+        entries.values(),
+        &body.selection_input,
+        &body.authority,
+        strategy_digest,
+    )?;
+    let selected_code_variant =
+        selected_entry.to_selected_variant(&body.selection_input, strategy_digest);
+    let unlock_policy = selected_entry.unlock_policy_summary();
     state
         .warden_variants
         .store_catalog(
@@ -549,6 +1214,12 @@ async fn issue_variant_catalog_inner(
                 catalog_digest: signed.signed_catalog.catalog.manifest_digest.0,
                 ticket_signature_domain_digest: None,
                 handler_island_plan_digest_prefix: digest_prefix(&handler_digest),
+                selected_code_variant: selected_entry.clone(),
+                selected_selection_digest_prefix: selected_code_variant
+                    .selection_digest_prefix
+                    .clone(),
+                selected_backend_policy_epoch: body.selection_input.backend_policy_epoch,
+                entries,
             },
         )
         .await;
@@ -570,10 +1241,13 @@ async fn issue_variant_catalog_inner(
         signed_variant_catalog: signed.signed_catalog,
         strategy_digest_prefix: digest_prefix(&strategy_digest),
         handler_island_plan_digest_prefix: digest_prefix(&handler_digest),
+        sealed_bundle_ref: selected_code_variant.sealed_bundle_ref.clone(),
+        selected_code_variant,
+        unlock_policy,
         redacted_diagnostics: WardenVariantServiceDiagnostic {
             schema_version: 1,
             status: "issued",
-            reason_class: "catalog_signed",
+            reason_class: "server_selected_variant_catalog_signed",
             package_digest_prefix: Some(digest_prefix(&request.package_digest.as_bytes())),
             strategy_digest_prefix: Some(digest_prefix(&strategy_digest)),
         },
@@ -601,6 +1275,17 @@ async fn issue_variant_ticket_inner(
             request.vm_abi_version,
         )
         .await?;
+    state
+        .warden_variants
+        .ensure_catalog_revocation_current(
+            strategy_digest,
+            request.epochs.minimum_allowed_device_revocation_epoch,
+        )
+        .await?;
+    state
+        .warden_variants
+        .ensure_selected_variant_matches(strategy_digest, &body.selected_code_variant)
+        .await?;
     let issued_catalog = WardenIssuedSignedVariantCatalog {
         signed_catalog: body.signed_catalog,
     };
@@ -623,7 +1308,7 @@ async fn issue_variant_ticket_inner(
         redacted_diagnostics: WardenVariantServiceDiagnostic {
             schema_version: 1,
             status: "issued",
-            reason_class: "ticket_signed",
+            reason_class: "server_selected_variant_ticket_signed",
             package_digest_prefix: Some(digest_prefix(&request.package_digest.as_bytes())),
             strategy_digest_prefix: Some(digest_prefix(&strategy_digest)),
         },
@@ -649,6 +1334,18 @@ async fn issue_vm_program_unlock_inner(
             package_digest,
             body.run_gate.runtime_binary_digest.as_bytes(),
             body.run_gate.vm_abi_version,
+        )
+        .await?;
+    service
+        .ensure_catalog_revocation_current(strategy_digest, body.run_gate.ticket.revocation_epoch)
+        .await?;
+    service
+        .ensure_selected_variant_unlock(
+            strategy_digest,
+            &body.selected_code_variant,
+            body.function_id,
+            sealed_vm_program_digest,
+            body.unlock_class,
         )
         .await?;
     ensure_hardware_proof_fresh(&body.hardware_run_proof, body.run_gate.now_epoch_ms)?;
@@ -736,6 +1433,150 @@ impl WardenVariantServiceState {
                 "warden_variant_strategy_mismatch",
                 "Variant strategy binding does not match this package.",
             ));
+        }
+        Ok(())
+    }
+
+    async fn ensure_catalog_revocation_current(
+        &self,
+        strategy_digest: [u8; 32],
+        minimum_allowed_revocation_epoch: u64,
+    ) -> Result<(), BackendError> {
+        let catalogs = self.catalogs.read().await;
+        let Some(catalog) = catalogs.get(&strategy_digest) else {
+            return Err(BackendError::forbidden(
+                "warden_variant_strategy_unknown",
+                "Variant strategy is not in a signed backend catalog.",
+            ));
+        };
+        if catalog.selected_code_variant.revoked
+            || catalog.selected_code_variant.revocation_epoch < minimum_allowed_revocation_epoch
+        {
+            return Err(BackendError::forbidden(
+                "warden_variant_catalog_revoked",
+                "Warden variant catalog is below the active revocation epoch.",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn ensure_selected_variant_matches(
+        &self,
+        strategy_digest: [u8; 32],
+        selected: &WardenServerSelectedCodeVariant,
+    ) -> Result<(), BackendError> {
+        let catalogs = self.catalogs.read().await;
+        let Some(catalog) = catalogs.get(&strategy_digest) else {
+            return Err(BackendError::forbidden(
+                "warden_variant_strategy_unknown",
+                "Variant strategy is not in a signed backend catalog.",
+            ));
+        };
+        if catalog.selected_backend_policy_epoch != selected.selected_by_backend_policy_epoch
+            || catalog.selected_selection_digest_prefix != selected.selection_digest_prefix
+            || !catalog
+                .selected_code_variant
+                .matches_selected_receipt(selected)
+        {
+            return Err(BackendError::forbidden(
+                "warden_variant_selection_receipt_mismatch",
+                "Warden selected variant does not match the backend signed selection.",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn ensure_selected_variant_unlock(
+        &self,
+        strategy_digest: [u8; 32],
+        selected: &WardenServerSelectedCodeVariant,
+        function_id: ProtectedFunctionId,
+        sealed_program_digest: [u8; 32],
+        unlock_class: WardenVmProgramUnlockClass,
+    ) -> Result<(), BackendError> {
+        self.ensure_selected_variant_matches(strategy_digest, selected)
+            .await?;
+        self.ensure_code_variant_available(
+            strategy_digest,
+            function_id,
+            selected.variant_id,
+            sealed_program_digest,
+            unlock_class,
+        )
+        .await
+    }
+
+    async fn ensure_code_variant_available(
+        &self,
+        strategy_digest: [u8; 32],
+        function_id: ProtectedFunctionId,
+        variant_id: u16,
+        sealed_program_digest: [u8; 32],
+        unlock_class: WardenVmProgramUnlockClass,
+    ) -> Result<(), BackendError> {
+        let catalogs = self.catalogs.read().await;
+        let Some(catalog) = catalogs.get(&strategy_digest) else {
+            return Err(BackendError::forbidden(
+                "warden_variant_strategy_unknown",
+                "Variant strategy is not in a signed backend catalog.",
+            ));
+        };
+        let Some(entry) = catalog.entries.get(&CodeVariantKey {
+            function_id: function_id.get(),
+            variant_id,
+        }) else {
+            return Err(BackendError::forbidden(
+                "warden_code_variant_unknown",
+                "Warden code variant is not in the signed backend catalog.",
+            ));
+        };
+        if entry.revoked {
+            return Err(BackendError::forbidden(
+                "warden_code_variant_revoked",
+                "Warden code variant has been revoked.",
+            ));
+        }
+        if entry.sealed_program_digest != sealed_program_digest
+            || entry.unlock_class != unlock_class
+            || entry.strategy_digest != strategy_digest
+        {
+            return Err(BackendError::forbidden(
+                "warden_code_variant_unlock_mismatch",
+                "Warden code variant unlock does not match the selected sealed program.",
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(
+        dead_code,
+        reason = "backend admin revocation route will call this when persistent variant records land"
+    )]
+    async fn revoke_code_variant(
+        &self,
+        strategy_digest: [u8; 32],
+        function_id: ProtectedFunctionId,
+        variant_id: u16,
+    ) -> Result<(), BackendError> {
+        let mut catalogs = self.catalogs.write().await;
+        let Some(catalog) = catalogs.get_mut(&strategy_digest) else {
+            return Err(BackendError::forbidden(
+                "warden_variant_strategy_unknown",
+                "Variant strategy is not in a signed backend catalog.",
+            ));
+        };
+        let Some(entry) = catalog.entries.get_mut(&CodeVariantKey {
+            function_id: function_id.get(),
+            variant_id,
+        }) else {
+            return Err(BackendError::forbidden(
+                "warden_code_variant_unknown",
+                "Warden code variant is not in the signed backend catalog.",
+            ));
+        };
+        entry.revoked = true;
+        if catalog.selected_code_variant.key() == entry.key() {
+            catalog.selected_code_variant.revoked = true;
         }
         Ok(())
     }
@@ -1039,6 +1880,65 @@ fn validate_public_payload(name: &'static str, value: Option<&Value>) -> Result<
     Ok(())
 }
 
+fn decode_nonzero_digest_field(value: &str, field: &'static str) -> Result<[u8; 32], BackendError> {
+    let digest = decode_digest_hex(value)?;
+    if digest.iter().all(|byte| *byte == 0) {
+        return Err(BackendError::bad_request(
+            "invalid_warden_digest",
+            match field {
+                "function_contract_digest" => "Function contract digest must be non-zero.",
+                "sealed_program_digest" => "Sealed VM program digest must be non-zero.",
+                "handler_island_digest" => "Handler island digest must be non-zero.",
+                "inflation_digest" => "Inflation digest must be non-zero.",
+                "opcode_numbering_digest" => "Opcode numbering digest must be non-zero.",
+                "register_remap_digest" => "Register remap digest must be non-zero.",
+                "block_layout_digest" => "Block layout digest must be non-zero.",
+                _ => "Warden digest must be non-zero.",
+            },
+        ));
+    }
+    Ok(digest)
+}
+
+fn validate_public_label(value: &str) -> Result<(), BackendError> {
+    if !value.is_empty()
+        && value.len() <= MAX_WARDEN_CODE_VARIANT_LABEL_BYTES
+        && value.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-' | b'.')
+        })
+    {
+        return Ok(());
+    }
+    Err(BackendError::bad_request(
+        "invalid_warden_selection_label",
+        "Warden selection labels must be bounded public lowercase labels.",
+    ))
+}
+
+fn validate_public_reference(value: &str) -> Result<(), BackendError> {
+    if value.is_empty()
+        || value.len() > 256
+        || value.bytes().any(|byte| {
+            !byte.is_ascii() || byte.is_ascii_control() || matches!(byte, b' ' | b'"' | b'\'')
+        })
+    {
+        return Err(BackendError::bad_request(
+            "invalid_warden_bundle_reference",
+            "Warden sealed bundle references must be bounded public references.",
+        ));
+    }
+    if FORBIDDEN_PUBLIC_DIAGNOSTIC_FIELDS
+        .iter()
+        .any(|forbidden| value.to_ascii_lowercase().contains(forbidden))
+    {
+        return Err(BackendError::bad_request(
+            "warden_bundle_redaction_violation",
+            "Warden sealed bundle reference contains forbidden raw fields.",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_reason_label(value: &str) -> Result<(), BackendError> {
     if !value.is_empty()
         && value.len() <= 64
@@ -1136,18 +2036,113 @@ fn now_epoch_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use serde_json::json;
 
     use super::{
-        WARDEN_HARDWARE_PROOF_MAX_AGE_MS, WardenServerRunSecretShareHandle,
-        WardenVariantServiceState, ensure_hardware_proof_fresh,
+        CodeVariantKey, StoredCodeVariantEntry, StoredVariantCatalog,
+        WARDEN_HARDWARE_PROOF_MAX_AGE_MS, WardenCodeVariantProfile,
+        WardenCodeVariantSelectionInput, WardenPlatformCapabilityClass,
+        WardenServerRunSecretShareHandle, WardenServerSelectedCodeVariant,
+        WardenServerSelectedVariantFamily, WardenVariantServiceState, ensure_hardware_proof_fresh,
         ensure_unlock_material_ttl_fits_ticket, json_contains_forbidden_field,
+        variant_family_allowed_by_authority, variant_family_allowed_by_platform,
+        variant_selection_score,
     };
     use fun_warden_core::{
-        ChallengeNonceDigest, DeviceVariantStrategyDigest, PairwiseDeviceSubjectDigest,
-        ProtectedPackageId, WardenRuntimeBinaryDigest,
+        ChallengeNonceDigest, DeviceSubjectConfidenceClass, DeviceVariantAotArtifactDigests,
+        DeviceVariantExecutionModes, DeviceVariantStrategyDigest, PairwiseDeviceSubjectDigest,
+        PolicyDecision, ProtectedFunctionId, ProtectedPackageId, WardenRuntimeBinaryDigest,
+        WardenVmProgramUnlockClass,
     };
     use fun_warden_vm::{WARDEN_VM_PROGRAM_GATE_SCHEMA_VERSION, WardenHardwareRunProof};
+
+    fn stored_entry(
+        function_id: ProtectedFunctionId,
+        variant_id: u16,
+        strategy_digest: [u8; 32],
+        sealed_program_digest: [u8; 32],
+        revocation_epoch: u64,
+    ) -> StoredCodeVariantEntry {
+        StoredCodeVariantEntry {
+            variant_id,
+            family: WardenServerSelectedVariantFamily::SuperinstructionHeavy,
+            function_id,
+            function_contract_digest: [21; 32],
+            sealed_program_digest,
+            handler_island_digest: [22; 32],
+            inflation_digest: [23; 32],
+            opcode_numbering_digest: [24; 32],
+            register_remap_digest: [25; 32],
+            block_layout_digest: [26; 32],
+            superinstruction_strategy_digest: [27; 32],
+            unlock_class: WardenVmProgramUnlockClass::PerSession,
+            profile: WardenCodeVariantProfile::Protected,
+            revocation_epoch,
+            strategy_digest,
+            sealed_bundle_ref: Some("warden-bundles/package/strategy".to_owned()),
+            revoked: false,
+        }
+    }
+
+    fn selected_variant(
+        entry: &StoredCodeVariantEntry,
+        selection_digest_prefix: &str,
+        policy_epoch: u64,
+    ) -> WardenServerSelectedCodeVariant {
+        WardenServerSelectedCodeVariant {
+            schema_version: 1,
+            variant_id: entry.variant_id,
+            family: entry.family,
+            profile: entry.profile,
+            function_id: entry.function_id,
+            sealed_bundle_ref: entry.sealed_bundle_ref.clone(),
+            unlock_class: entry.unlock_class,
+            sealed_program_digest_prefix: super::digest_prefix(&entry.sealed_program_digest),
+            selection_digest_prefix: selection_digest_prefix.to_owned(),
+            strategy_digest_prefix: super::digest_prefix(&entry.strategy_digest),
+            revocation_epoch: entry.revocation_epoch,
+            selected_by_backend_policy_epoch: policy_epoch,
+        }
+    }
+
+    async fn store_catalog_with_entries(
+        service: &WardenVariantServiceState,
+        strategy_digest: [u8; 32],
+        selected_entry: StoredCodeVariantEntry,
+        entries: Vec<StoredCodeVariantEntry>,
+    ) -> WardenServerSelectedCodeVariant {
+        let selected = selected_variant(&selected_entry, "selected1234", 9001);
+        let mut entry_map = BTreeMap::new();
+        for entry in entries {
+            entry_map.insert(
+                CodeVariantKey {
+                    function_id: entry.function_id.get(),
+                    variant_id: entry.variant_id,
+                },
+                entry,
+            );
+        }
+        service
+            .store_catalog(
+                strategy_digest,
+                StoredVariantCatalog {
+                    package_digest: [7; 32],
+                    runtime_binary_digest: [8; 32],
+                    vm_abi_version: 1,
+                    catalog_digest: [9; 32],
+                    ticket_signature_domain_digest: None,
+                    handler_island_plan_digest_prefix: "handler".to_owned(),
+                    selected_code_variant: selected_entry,
+                    selected_selection_digest_prefix: selected.selection_digest_prefix.clone(),
+                    selected_backend_policy_epoch: selected.selected_by_backend_policy_epoch,
+                    entries: entry_map,
+                },
+            )
+            .await;
+        selected
+    }
 
     #[test]
     fn warden_runtime_evidence_rejects_raw_unlock_and_code_fields() {
@@ -1200,6 +2195,198 @@ mod tests {
             .expect_err("strategy must be issued by backend catalog endpoint");
 
         assert_eq!(error.code(), "warden_variant_strategy_unknown");
+    }
+
+    #[tokio::test]
+    async fn client_cannot_swap_variant_id_before_ticket() {
+        let service = WardenVariantServiceState::default();
+        let strategy_digest = [5; 32];
+        let function_id = ProtectedFunctionId::new(17).expect("function");
+        let entry = stored_entry(function_id, 11, strategy_digest, [31; 32], 10);
+        let mut selected = store_catalog_with_entries(
+            &service,
+            strategy_digest,
+            entry.clone(),
+            vec![entry.clone()],
+        )
+        .await;
+        selected.variant_id = 12;
+
+        let error = service
+            .ensure_selected_variant_matches(strategy_digest, &selected)
+            .await
+            .expect_err("variant ID swapping must reject");
+
+        assert_eq!(error.code(), "warden_variant_selection_receipt_mismatch");
+    }
+
+    #[tokio::test]
+    async fn backend_refuses_catalog_below_revocation_epoch() {
+        let service = WardenVariantServiceState::default();
+        let strategy_digest = [6; 32];
+        let function_id = ProtectedFunctionId::new(18).expect("function");
+        let entry = stored_entry(function_id, 13, strategy_digest, [32; 32], 20);
+        store_catalog_with_entries(&service, strategy_digest, entry.clone(), vec![entry]).await;
+
+        let error = service
+            .ensure_catalog_revocation_current(strategy_digest, 21)
+            .await
+            .expect_err("old catalog must reject after revocation epoch advances");
+
+        assert_eq!(error.code(), "warden_variant_catalog_revoked");
+    }
+
+    #[tokio::test]
+    async fn sealed_program_digest_must_match_selected_strategy() {
+        let service = WardenVariantServiceState::default();
+        let strategy_a = [7; 32];
+        let strategy_b = [8; 32];
+        let function_id = ProtectedFunctionId::new(19).expect("function");
+        let entry_a = stored_entry(function_id, 14, strategy_a, [33; 32], 30);
+        let entry_b = stored_entry(function_id, 15, strategy_b, [34; 32], 30);
+        let selected_a =
+            store_catalog_with_entries(&service, strategy_a, entry_a.clone(), vec![entry_a]).await;
+        store_catalog_with_entries(&service, strategy_b, entry_b.clone(), vec![entry_b]).await;
+
+        let error = service
+            .ensure_selected_variant_unlock(
+                strategy_b,
+                &selected_a,
+                function_id,
+                [33; 32],
+                WardenVmProgramUnlockClass::PerSession,
+            )
+            .await
+            .expect_err("selected variant from another strategy must not unlock");
+
+        assert_eq!(error.code(), "warden_variant_selection_receipt_mismatch");
+    }
+
+    #[tokio::test]
+    async fn backend_can_revoke_one_function_variant_without_revoking_all_warden() {
+        let service = WardenVariantServiceState::default();
+        let strategy_digest = [9; 32];
+        let first_function = ProtectedFunctionId::new(20).expect("function");
+        let second_function = ProtectedFunctionId::new(21).expect("function");
+        let first_entry = stored_entry(first_function, 16, strategy_digest, [35; 32], 40);
+        let second_entry = stored_entry(second_function, 17, strategy_digest, [36; 32], 40);
+        store_catalog_with_entries(
+            &service,
+            strategy_digest,
+            first_entry.clone(),
+            vec![first_entry.clone(), second_entry.clone()],
+        )
+        .await;
+
+        service
+            .revoke_code_variant(strategy_digest, first_function, 16)
+            .await
+            .expect("single variant revocation succeeds");
+
+        let revoked = service
+            .ensure_code_variant_available(
+                strategy_digest,
+                first_function,
+                16,
+                [35; 32],
+                WardenVmProgramUnlockClass::PerSession,
+            )
+            .await
+            .expect_err("revoked function variant must reject");
+        assert_eq!(revoked.code(), "warden_code_variant_revoked");
+
+        service
+            .ensure_code_variant_available(
+                strategy_digest,
+                second_function,
+                17,
+                [36; 32],
+                WardenVmProgramUnlockClass::PerSession,
+            )
+            .await
+            .expect("neighbor function variant remains available");
+    }
+
+    #[test]
+    fn runtime_policy_jit_requires_policy_gates() {
+        let base_modes = DeviceVariantExecutionModes {
+            interpreter: true,
+            superinstruction_interpreter: true,
+            signed_aot_stub: false,
+            policy_runtime_jit: false,
+            lab_client_jit: false,
+        };
+        let aot = DeviceVariantAotArtifactDigests::empty();
+
+        assert!(!variant_family_allowed_by_authority(
+            WardenServerSelectedVariantFamily::RuntimePolicyJit,
+            base_modes,
+            9,
+            &aot,
+            Some(9),
+        ));
+        let jit_modes = DeviceVariantExecutionModes {
+            policy_runtime_jit: true,
+            ..base_modes
+        };
+        assert!(!variant_family_allowed_by_authority(
+            WardenServerSelectedVariantFamily::RuntimePolicyJit,
+            jit_modes,
+            0,
+            &aot,
+            Some(9),
+        ));
+        assert!(!variant_family_allowed_by_authority(
+            WardenServerSelectedVariantFamily::RuntimePolicyJit,
+            jit_modes,
+            9,
+            &aot,
+            Some(10),
+        ));
+        assert!(variant_family_allowed_by_authority(
+            WardenServerSelectedVariantFamily::RuntimePolicyJit,
+            jit_modes,
+            9,
+            &aot,
+            Some(9),
+        ));
+        assert!(!variant_family_allowed_by_platform(
+            WardenServerSelectedVariantFamily::RuntimePolicyJit,
+            WardenPlatformCapabilityClass::HardenedRuntime,
+        ));
+        assert!(variant_family_allowed_by_platform(
+            WardenServerSelectedVariantFamily::RuntimePolicyJit,
+            WardenPlatformCapabilityClass::PolicyRuntimeJitCapable,
+        ));
+    }
+
+    #[test]
+    fn server_selection_scoring_prefers_observation_hidden_for_observe_only() {
+        let function_id = ProtectedFunctionId::new(22).expect("function");
+        let mut protected = stored_entry(function_id, 18, [10; 32], [37; 32], 50);
+        protected.family = WardenServerSelectedVariantFamily::SuperinstructionHeavy;
+        protected.profile = WardenCodeVariantProfile::Protected;
+        let mut observation = stored_entry(function_id, 19, [10; 32], [38; 32], 50);
+        observation.family = WardenServerSelectedVariantFamily::ObservationHidden;
+        observation.profile = WardenCodeVariantProfile::Hidden;
+        let selection = WardenCodeVariantSelectionInput {
+            account_policy: PolicyDecision::ObserveOnly,
+            session_class: super::WardenSessionClass::Public,
+            device_subject_confidence: DeviceSubjectConfidenceClass::ContextOnly,
+            platform_capability: WardenPlatformCapabilityClass::Portable,
+            region: "us-east".to_owned(),
+            cohort: "cohort-a".to_owned(),
+            challenge_nonce_digest: ChallengeNonceDigest::new([39; 32]).expect("challenge"),
+            package_version_epoch: 1,
+            risk_score: 900,
+            backend_policy_epoch: 2,
+            requested_families: None,
+        };
+
+        assert!(
+            variant_selection_score(&observation, &selection)
+                > variant_selection_score(&protected, &selection)
+        );
     }
 
     #[test]
