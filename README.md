@@ -86,6 +86,10 @@ tag after local verification.
 The values in `.env.example` are fake local-only development values. Production
 secrets must come from a secret manager, OS key store, deployment secret, or
 encrypted CI secret. Never commit generated secrets or a live `.env`.
+New registrations receive no operator role by default. For a disposable
+loopback-only developer instance, `FUN_BACKEND_DEV_GRANT_LOCAL_OPERATOR_ON_REGISTER=1`
+restores the old bootstrap behavior; startup rejects that flag unless both the
+bind address and public base URL are loopback.
 
 PostgreSQL 18+ images store data under a major-versioned subdirectory, so the
 compose volume mounts `/var/lib/postgresql` instead of the older

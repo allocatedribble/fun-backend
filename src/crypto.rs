@@ -160,6 +160,7 @@ mod tests {
             data_keys,
             active_data_key_id: "v1".to_owned(),
             dev_return_verification_token: false,
+            dev_grant_local_operator_on_register: false,
         })
     }
 

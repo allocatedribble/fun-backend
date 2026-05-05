@@ -18,6 +18,7 @@ pub struct Config {
     pub data_keys: BTreeMap<String, [u8; KEY_BYTES]>,
     pub active_data_key_id: String,
     pub dev_return_verification_token: bool,
+    pub dev_grant_local_operator_on_register: bool,
 }
 
 impl Config {
@@ -42,8 +43,16 @@ impl Config {
         data_keys.insert(active_data_key_id.clone(), decode_key(&active_key_var)?);
         let dev_return_verification_token =
             env::var("FUN_BACKEND_DEV_RETURN_VERIFICATION_TOKEN").is_ok_and(|value| value == "1");
+        let dev_grant_local_operator_on_register =
+            env::var("FUN_BACKEND_DEV_GRANT_LOCAL_OPERATOR_ON_REGISTER")
+                .is_ok_and(|value| value == "1");
 
-        validate_production_guards(bind_addr, &public_base_url, dev_return_verification_token)?;
+        validate_production_guards(
+            bind_addr,
+            &public_base_url,
+            dev_return_verification_token,
+            dev_grant_local_operator_on_register,
+        )?;
 
         Ok(Self {
             bind_addr,
@@ -55,6 +64,7 @@ impl Config {
             data_keys,
             active_data_key_id,
             dev_return_verification_token,
+            dev_grant_local_operator_on_register,
         })
     }
 }
@@ -63,12 +73,19 @@ fn validate_production_guards(
     bind_addr: SocketAddr,
     public_base_url: &str,
     dev_return_verification_token: bool,
+    dev_grant_local_operator_on_register: bool,
 ) -> Result<(), BackendError> {
     let loopback_bind = bind_addr.ip().is_loopback();
     let loopback_public_url = public_url_is_loopback(public_base_url);
     if dev_return_verification_token && (!loopback_bind || !loopback_public_url) {
         return Err(BackendError::Config(
             "FUN_BACKEND_DEV_RETURN_VERIFICATION_TOKEN requires loopback bind and loopback public base URL."
+                .to_owned(),
+        ));
+    }
+    if dev_grant_local_operator_on_register && (!loopback_bind || !loopback_public_url) {
+        return Err(BackendError::Config(
+            "FUN_BACKEND_DEV_GRANT_LOCAL_OPERATOR_ON_REGISTER requires loopback bind and loopback public base URL."
                 .to_owned(),
         ));
     }
@@ -138,9 +155,31 @@ mod tests {
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
 
         assert!(
-            validate_production_guards(bind_addr, "https://backend.example.test", true).is_err()
+            validate_production_guards(bind_addr, "https://backend.example.test", true, false)
+                .is_err()
         );
-        assert!(validate_production_guards(bind_addr, "http://127.0.0.1:8787", true).is_ok());
+        assert!(
+            validate_production_guards(bind_addr, "http://127.0.0.1:8787", true, false).is_ok()
+        );
+    }
+
+    #[test]
+    fn production_guards_reject_dev_local_operator_registration_grant_on_public_url() {
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8787);
+
+        assert!(
+            validate_production_guards(bind_addr, "https://backend.example.test", false, true,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn loopback_allows_dev_local_operator_registration_grant() {
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
+
+        assert!(
+            validate_production_guards(bind_addr, "http://127.0.0.1:8787", false, true).is_ok()
+        );
     }
 
     #[test]
@@ -173,10 +212,12 @@ mod tests {
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8787);
 
         assert!(
-            validate_production_guards(bind_addr, "http://backend.example.test", false).is_err()
+            validate_production_guards(bind_addr, "http://backend.example.test", false, false)
+                .is_err()
         );
         assert!(
-            validate_production_guards(bind_addr, "https://backend.example.test", false).is_ok()
+            validate_production_guards(bind_addr, "https://backend.example.test", false, false)
+                .is_ok()
         );
     }
 }

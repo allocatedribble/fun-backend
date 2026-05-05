@@ -192,7 +192,9 @@ async fn register_account_inner(
     .execute(&mut *tx)
     .await?;
 
-    grant_local_operator(&mut tx, account_id).await?;
+    if state.config.dev_grant_local_operator_on_register {
+        grant_local_operator(&mut tx, account_id).await?;
+    }
     sqlx::query!(
         r#"
         INSERT INTO email_verifications (account_id, purpose, token_hash, expires_at)

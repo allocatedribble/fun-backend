@@ -500,6 +500,15 @@ mod tests {
     }
 
     #[test]
+    fn ungranted_account_cannot_receive_default_editor_ticket() {
+        let error =
+            resolve_ticket_capabilities_from_grants(Vec::new(), AuthAudience::FunEditor, &[])
+                .expect_err("accounts without a role must not receive default editor tickets");
+
+        assert_eq!(error.code(), "capability_denied");
+    }
+
+    #[test]
     fn elevated_operator_role_can_authorize_explicit_elevated_caps() {
         let resolved = resolve_ticket_capabilities_from_grants(
             AuthCapability::EDITOR_ELEVATED_CAPABILITIES.to_vec(),
