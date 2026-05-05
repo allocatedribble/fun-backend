@@ -1,6 +1,6 @@
 use std::{fmt, str::FromStr};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, ser::SerializeStruct};
 use uuid::Uuid;
 
 use crate::error::BackendError;
@@ -257,9 +257,9 @@ pub struct AccountProfileSummary {
     pub email_verified: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone)]
 pub struct BackendAuthTicket {
-    pub ticket_id: String,
+    pub ticket_token: String,
     pub audience: String,
     pub backend_base_url: String,
     pub subject: String,
@@ -268,7 +268,41 @@ pub struct BackendAuthTicket {
     pub expires_unix_ms: i128,
 }
 
-#[derive(Debug, Serialize)]
+impl fmt::Debug for BackendAuthTicket {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BackendAuthTicket")
+            .field("ticket_token", &"<redacted>")
+            .field("deprecated_ticket_id", &"<redacted>")
+            .field("audience", &self.audience)
+            .field("backend_base_url", &self.backend_base_url)
+            .field("subject", &self.subject)
+            .field("profile", &self.profile)
+            .field("capabilities", &self.capabilities)
+            .field("expires_unix_ms", &self.expires_unix_ms)
+            .finish()
+    }
+}
+
+impl Serialize for BackendAuthTicket {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let mut state = serializer.serialize_struct("BackendAuthTicket", 8)?;
+        state.serialize_field("ticket_token", &self.ticket_token)?;
+        state.serialize_field("ticket_id", &self.ticket_token)?;
+        state.serialize_field("audience", &self.audience)?;
+        state.serialize_field("backend_base_url", &self.backend_base_url)?;
+        state.serialize_field("subject", &self.subject)?;
+        state.serialize_field("profile", &self.profile)?;
+        state.serialize_field("capabilities", &self.capabilities)?;
+        state.serialize_field("expires_unix_ms", &self.expires_unix_ms)?;
+        state.end()
+    }
+}
+
+#[derive(Serialize)]
 pub struct AuthResponse {
     pub profile: AccountProfileSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -280,6 +314,29 @@ pub struct AuthResponse {
     pub verification_required: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dev_only_verification_token: Option<String>,
+}
+
+impl fmt::Debug for AuthResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AuthResponse")
+            .field("profile", &self.profile)
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("ticket", &self.ticket)
+            .field("expires_unix_ms", &self.expires_unix_ms)
+            .field("verification_required", &self.verification_required)
+            .field(
+                "dev_only_verification_token",
+                &self
+                    .dev_only_verification_token
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -296,4 +353,71 @@ pub struct TicketVerificationResponse {
     pub capabilities: Vec<AuthCapability>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_unix_ms: Option<i128>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AccountProfileSummary, AuthCapability, AuthResponse, BackendAuthTicket};
+
+    #[test]
+    fn auth_ticket_serializes_ticket_token_and_deprecated_alias() {
+        let ticket = sample_ticket("fun_tkt_test_secret");
+        let value = serde_json::to_value(&ticket).unwrap();
+
+        assert_eq!(value["ticket_token"], "fun_tkt_test_secret");
+        assert_eq!(value["ticket_id"], "fun_tkt_test_secret");
+        assert_eq!(value["audience"], "fun_backend");
+    }
+
+    #[test]
+    fn auth_ticket_debug_redacts_bearer_token() {
+        let ticket = sample_ticket("fun_tkt_debug_secret");
+        let debug = format!("{ticket:?}");
+
+        assert!(debug.contains("ticket_token"));
+        assert!(debug.contains("deprecated_ticket_id"));
+        assert!(!debug.contains("fun_tkt_debug_secret"));
+    }
+
+    #[test]
+    fn auth_response_debug_redacts_session_and_dev_tokens() {
+        let response = AuthResponse {
+            profile: sample_profile(),
+            session_token: Some("session-secret".to_owned()),
+            ticket: Some(sample_ticket("fun_tkt_response_secret")),
+            expires_unix_ms: Some(1_700_000_000_000),
+            verification_required: false,
+            dev_only_verification_token: Some("verification-secret".to_owned()),
+        };
+
+        let debug = format!("{response:?}");
+
+        assert!(!debug.contains("session-secret"));
+        assert!(!debug.contains("fun_tkt_response_secret"));
+        assert!(!debug.contains("verification-secret"));
+    }
+
+    fn sample_ticket(ticket_token: &str) -> BackendAuthTicket {
+        BackendAuthTicket {
+            ticket_token: ticket_token.to_owned(),
+            audience: "fun_backend".to_owned(),
+            backend_base_url: "http://127.0.0.1:8787".to_owned(),
+            subject: "00000000-0000-0000-0000-000000000001".to_owned(),
+            profile: sample_profile(),
+            capabilities: vec![AuthCapability::ReadEntities],
+            expires_unix_ms: 1_700_000_000_000,
+        }
+    }
+
+    fn sample_profile() -> AccountProfileSummary {
+        AccountProfileSummary {
+            subject: "00000000-0000-0000-0000-000000000001".to_owned(),
+            display_name: "Test Operator".to_owned(),
+            handle: "test_operator".to_owned(),
+            avatar_url: "data:image/svg+xml;utf8,<svg/>".to_owned(),
+            authorized: true,
+            email_redacted: None,
+            email_verified: Some(true),
+        }
+    }
 }

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE auth_tickets\n            SET created_at = now() - interval '2 minutes',\n                expires_at = now() - interval '1 minute'\n            WHERE account_id = $1\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "33c68b8eea5dd093e3d046f5f4670ed9e1ec256c84e1332332971a2564ecbfbf"
+}

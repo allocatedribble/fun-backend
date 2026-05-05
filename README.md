@@ -75,6 +75,12 @@ contract.
 It does not return a profile, session, ticket, or account-existence conflict;
 verification and login are the next authoritative steps.
 
+Auth ticket responses expose the bearer secret as `ticket_token`. During the
+compatibility rollout, responses also include the deprecated `ticket_id` alias
+with the same value for old clients. New clients must use `ticket_token`, keep
+it memory-only, send it only as an `Authorization: Bearer ...` value, and treat
+both field names as secrets in logs and diagnostics.
+
 ## Development
 
 Local PostgreSQL is provided by Docker Compose:

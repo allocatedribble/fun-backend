@@ -19,7 +19,7 @@ use crate::{
     profile::{ProfileRecord, load_profile_by_account_id},
     rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, ClientIdentity, labeled_discriminator},
     state::AppState,
-    tokens::generate_secret_token,
+    tokens::{generate_secret_token, generate_ticket_token},
     validation::{validate_audience, validate_capabilities},
 };
 
@@ -276,7 +276,7 @@ async fn create_ticket_tx(
     )
     .await?;
     let ticket_db_id = Uuid::new_v4();
-    let ticket_token = generate_secret_token();
+    let ticket_token = generate_ticket_token();
     let ticket_hash = state.token_hasher.hash_secret(&ticket_token)?;
     let expires_at = OffsetDateTime::now_utc() + Duration::minutes(15);
     sqlx::query!(
@@ -333,7 +333,7 @@ async fn create_ticket_tx(
 
     let profile_summary = profile.summary(true, None);
     Ok(BackendAuthTicket {
-        ticket_id: ticket_token.expose_secret().to_owned(),
+        ticket_token: ticket_token.expose_secret().to_owned(),
         audience: audience.as_str().to_owned(),
         backend_base_url: state.config.public_base_url.clone(),
         subject: profile.subject_id.to_string(),
@@ -676,5 +676,186 @@ fn inactive_account_error(status: AccountStatus) -> BackendError {
             "verification_required",
             "Email verification is required before ticket issuance.",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use secrecy::{ExposeSecret, SecretString};
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    use crate::{
+        config::RegistrationDefaultRole,
+        error::BackendError,
+        model::{AccountStatus, AuthAudience, BackendAuthTicket},
+        profile::ProfileRecord,
+        rate_limit::ClientIdentity,
+        test_support,
+        tokens::TICKET_TOKEN_PREFIX,
+    };
+
+    use super::{create_session_and_ticket, logout_inner, verify_ticket_inner};
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn issued_ticket_response_includes_prefixed_ticket_token(
+        pool: PgPool,
+    ) -> Result<(), BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let (_session_token, ticket, _profile) =
+            issue_test_ticket(&state, "ticket_token_shape", AuthAudience::FunBackend).await?;
+        let json = serde_json::to_value(&ticket).unwrap();
+
+        assert!(ticket.ticket_token.starts_with(TICKET_TOKEN_PREFIX));
+        assert_eq!(json["ticket_token"], ticket.ticket_token);
+        assert_eq!(json["ticket_id"], ticket.ticket_token);
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn ticket_cannot_access_audience_outside_issued_scope(
+        pool: PgPool,
+    ) -> Result<(), BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let (_session_token, ticket, _profile) =
+            issue_test_ticket(&state, "ticket_wrong_audience", AuthAudience::FunBackend).await?;
+
+        let same_audience = verify_ticket(&state, &ticket, AuthAudience::FunBackend).await?;
+        let wrong_audience = verify_ticket(&state, &ticket, AuthAudience::FunEditor).await?;
+
+        assert!(same_audience.active);
+        assert!(!wrong_audience.active);
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn ticket_cannot_be_used_after_expiration(pool: PgPool) -> Result<(), BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let (_session_token, ticket, profile) =
+            issue_test_ticket(&state, "ticket_expired", AuthAudience::FunBackend).await?;
+
+        sqlx::query!(
+            r#"
+            UPDATE auth_tickets
+            SET created_at = now() - interval '2 minutes',
+                expires_at = now() - interval '1 minute'
+            WHERE account_id = $1
+            "#,
+            profile.account_id
+        )
+        .execute(&state.pool)
+        .await?;
+
+        let verification = verify_ticket(&state, &ticket, AuthAudience::FunBackend).await?;
+
+        assert!(!verification.active);
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn ticket_cannot_be_used_after_logout(pool: PgPool) -> Result<(), BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let (session_token, ticket, _profile) =
+            issue_test_ticket(&state, "ticket_logout", AuthAudience::FunBackend).await?;
+
+        assert!(
+            verify_ticket(&state, &ticket, AuthAudience::FunBackend)
+                .await?
+                .active
+        );
+
+        logout_inner(&state, &session_token).await?;
+
+        let verification = verify_ticket(&state, &ticket, AuthAudience::FunBackend).await?;
+
+        assert!(!verification.active);
+        Ok(())
+    }
+
+    async fn verify_ticket(
+        state: &crate::state::AppState,
+        ticket: &BackendAuthTicket,
+        audience: AuthAudience,
+    ) -> Result<crate::model::TicketVerificationResponse, BackendError> {
+        verify_ticket_inner(
+            state,
+            &ClientIdentity::loopback(),
+            &SecretString::from(ticket.ticket_token.clone()),
+            audience,
+        )
+        .await
+    }
+
+    async fn issue_test_ticket(
+        state: &crate::state::AppState,
+        handle: &str,
+        audience: AuthAudience,
+    ) -> Result<(SecretString, BackendAuthTicket, ProfileRecord), BackendError> {
+        let profile = insert_active_profile(state, handle).await?;
+        let mut tx = state.pool.begin().await?;
+        let (_session_id, session_token, ticket) =
+            create_session_and_ticket(&mut tx, state, &profile, audience, &[]).await?;
+        tx.commit().await?;
+        assert!(session_token.expose_secret().len() >= 43);
+        Ok((session_token, ticket, profile))
+    }
+
+    async fn insert_active_profile(
+        state: &crate::state::AppState,
+        handle: &str,
+    ) -> Result<ProfileRecord, BackendError> {
+        let account_id = Uuid::new_v4();
+        let subject_id = Uuid::new_v4();
+        let email_lookup_hash = state.email_lookup_hasher.hash_bytes(handle.as_bytes())?;
+        let email_nonce = [0_u8; 12];
+        let email_ciphertext = b"encrypted-email";
+        sqlx::query!(
+            r#"
+            INSERT INTO accounts (
+              id,
+              subject_id,
+              status,
+              email_lookup_hash,
+              email_ciphertext,
+              email_nonce,
+              email_key_id,
+              email_verified_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, 'v1', now())
+            "#,
+            account_id,
+            subject_id,
+            AccountStatus::Active as AccountStatus,
+            email_lookup_hash.as_slice(),
+            email_ciphertext.as_slice(),
+            email_nonce.as_slice()
+        )
+        .execute(&state.pool)
+        .await?;
+
+        sqlx::query!(
+            r#"
+            INSERT INTO account_profiles (
+              account_id,
+              display_name,
+              handle,
+              avatar_seed
+            )
+            VALUES ($1, 'Test Operator', $2, 'TO')
+            "#,
+            account_id,
+            handle
+        )
+        .execute(&state.pool)
+        .await?;
+
+        Ok(ProfileRecord {
+            account_id,
+            subject_id,
+            display_name: "Test Operator".to_owned(),
+            handle: handle.to_owned(),
+            avatar_seed: "TO".to_owned(),
+            email_verified: true,
+        })
     }
 }

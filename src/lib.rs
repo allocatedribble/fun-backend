@@ -14,6 +14,7 @@ pub mod model;
 pub mod passwords;
 mod profile;
 pub mod rate_limit;
+pub mod redaction;
 pub mod rotation;
 pub mod state;
 #[cfg(test)]

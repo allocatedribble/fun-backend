@@ -10,6 +10,7 @@ use subtle::ConstantTimeEq;
 use crate::error::BackendError;
 
 type HmacSha256 = Hmac<Sha256>;
+pub const TICKET_TOKEN_PREFIX: &str = "fun_tkt_";
 
 #[derive(Clone)]
 pub struct LookupHasher {
@@ -200,6 +201,13 @@ pub fn generate_secret_token() -> SecretString {
     SecretString::from(URL_SAFE_NO_PAD.encode(bytes))
 }
 
+pub fn generate_ticket_token() -> SecretString {
+    let mut token = String::with_capacity(TICKET_TOKEN_PREFIX.len() + 43);
+    token.push_str(TICKET_TOKEN_PREFIX);
+    token.push_str(generate_secret_token().expose_secret());
+    SecretString::from(token)
+}
+
 pub fn generate_public_seed() -> String {
     let mut bytes = [0_u8; 8];
     OsRng.fill_bytes(&mut bytes);
@@ -231,7 +239,8 @@ mod tests {
     use secrecy::{ExposeSecret, SecretString};
 
     use super::{
-        LookupHasher, WardenHmacDomain, WardenHmacKeys, constant_time_eq, generate_secret_token,
+        LookupHasher, TICKET_TOKEN_PREFIX, WardenHmacDomain, WardenHmacKeys, constant_time_eq,
+        generate_secret_token, generate_ticket_token,
     };
 
     #[test]
@@ -241,6 +250,15 @@ mod tests {
             let token = generate_secret_token();
             assert!(seen.insert(token.expose_secret().to_owned()));
         }
+    }
+
+    #[test]
+    fn generated_ticket_tokens_are_prefixed_and_high_entropy_length() {
+        let token = generate_ticket_token();
+        let exposed = token.expose_secret();
+
+        assert!(exposed.starts_with(TICKET_TOKEN_PREFIX));
+        assert!(exposed.len() >= TICKET_TOKEN_PREFIX.len() + 43);
     }
 
     #[test]

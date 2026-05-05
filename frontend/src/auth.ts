@@ -27,7 +27,8 @@ export type AccountProfileSummary = {
 };
 
 export type BackendAuthTicket = {
-  ticket_id: string;
+  ticket_token: string;
+  ticket_id?: string;
   audience: string;
   backend_base_url: string;
   subject: string;
@@ -108,6 +109,6 @@ export function hasWardenAdminAccess(ticket: BackendAuthTicket | null): boolean 
 
 export function bearerHeaders(ticket: BackendAuthTicket): Record<string, string> {
   return {
-    authorization: `Bearer ${ticket.ticket_id}`
+    authorization: `Bearer ${ticket.ticket_token}`
   };
 }
