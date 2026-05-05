@@ -6,6 +6,7 @@ use crate::{
     authorization,
     config::{Config, RegistrationDefaultRole},
     error::BackendError,
+    passwords::PasswordWorkConfig,
     state::AppState,
 };
 
@@ -41,5 +42,6 @@ fn config(
         active_data_key_id: "v1".to_owned(),
         dev_return_verification_token,
         registration_default_role,
+        password_work: PasswordWorkConfig::test_fast(),
     }
 }

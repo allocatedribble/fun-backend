@@ -1,14 +1,22 @@
-use std::{collections::BTreeMap, env, net::SocketAddr};
+use std::{collections::BTreeMap, env, net::SocketAddr, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use url::{Host, Url};
 
-use crate::error::BackendError;
+use crate::{
+    error::BackendError,
+    passwords::{Argon2PasswordConfig, PasswordWorkConfig},
+};
 
 const KEY_BYTES: usize = 32;
 const REGISTRATION_DEFAULT_ROLE_ENV: &str = "FUN_BACKEND_REGISTRATION_DEFAULT_ROLE";
 const DEV_MODE_ENV: &str = "FUN_BACKEND_DEV_MODE";
 const AUTO_GRANT_LOCAL_OPERATOR_ENV: &str = "FUN_BACKEND_AUTO_GRANT_LOCAL_OPERATOR";
+const PASSWORD_WORKERS_ENV: &str = "FUN_BACKEND_PASSWORD_WORKERS";
+const PASSWORD_QUEUE_TIMEOUT_MS_ENV: &str = "FUN_BACKEND_PASSWORD_QUEUE_TIMEOUT_MS";
+const ARGON2_MEMORY_KIB_ENV: &str = "FUN_BACKEND_ARGON2_MEMORY_KIB";
+const ARGON2_TIME_COST_ENV: &str = "FUN_BACKEND_ARGON2_TIME_COST";
+const ARGON2_PARALLELISM_ENV: &str = "FUN_BACKEND_ARGON2_PARALLELISM";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationDefaultRole {
@@ -29,6 +37,7 @@ pub struct Config {
     pub active_data_key_id: String,
     pub dev_return_verification_token: bool,
     pub registration_default_role: RegistrationDefaultRole,
+    pub password_work: PasswordWorkConfig,
 }
 
 impl Config {
@@ -58,6 +67,7 @@ impl Config {
             env::var(REGISTRATION_DEFAULT_ROLE_ENV).ok().as_deref(),
             auto_grant_local_operator,
         )?;
+        let password_work = password_work_config_from_env()?;
 
         validate_production_guards(
             bind_addr,
@@ -78,6 +88,7 @@ impl Config {
             active_data_key_id,
             dev_return_verification_token,
             registration_default_role,
+            password_work,
         })
     }
 }
@@ -96,6 +107,22 @@ fn env_bool(name: &str) -> Result<bool, BackendError> {
             "{name} must be valid Unicode."
         ))),
     }
+}
+
+fn password_work_config_from_env() -> Result<PasswordWorkConfig, BackendError> {
+    let default = PasswordWorkConfig::production_default()?;
+    let default_argon2 = default.argon2();
+    let workers = env_usize(PASSWORD_WORKERS_ENV, default.workers())?;
+    let queue_timeout = Duration::from_millis(env_u64(
+        PASSWORD_QUEUE_TIMEOUT_MS_ENV,
+        duration_millis(default.queue_timeout()),
+    )?);
+    let argon2 = Argon2PasswordConfig::new(
+        env_u32(ARGON2_MEMORY_KIB_ENV, default_argon2.memory_kib())?,
+        env_u32(ARGON2_TIME_COST_ENV, default_argon2.time_cost())?,
+        env_u32(ARGON2_PARALLELISM_ENV, default_argon2.parallelism())?,
+    )?;
+    PasswordWorkConfig::new(workers, queue_timeout, argon2)
 }
 
 fn registration_default_role_from_env(
@@ -190,6 +217,37 @@ fn required_env(name: &str) -> Result<String, BackendError> {
     env::var(name).map_err(|_| BackendError::Config(format!("{name} is required.")))
 }
 
+fn env_usize(name: &str, default: usize) -> Result<usize, BackendError> {
+    env_parse(name, default)
+}
+
+fn env_u64(name: &str, default: u64) -> Result<u64, BackendError> {
+    env_parse(name, default)
+}
+
+fn env_u32(name: &str, default: u32) -> Result<u32, BackendError> {
+    env_parse(name, default)
+}
+
+fn env_parse<T>(name: &str, default: T) -> Result<T, BackendError>
+where
+    T: std::str::FromStr,
+{
+    match env::var(name) {
+        Ok(value) => value
+            .parse::<T>()
+            .map_err(|_| BackendError::Config(format!("{name} must be a positive integer."))),
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(env::VarError::NotUnicode(_)) => Err(BackendError::Config(format!(
+            "{name} must be valid Unicode."
+        ))),
+    }
+}
+
+fn duration_millis(duration: Duration) -> u64 {
+    duration.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
 fn decode_key(name: &str) -> Result<[u8; KEY_BYTES], BackendError> {
     let encoded = required_env(name)?;
     let decoded = STANDARD
@@ -206,9 +264,11 @@ mod tests {
 
     use base64::{Engine, engine::general_purpose::STANDARD};
 
+    use crate::passwords::{Argon2PasswordConfig, PasswordWorkConfig};
+
     use super::{
-        RegistrationDefaultRole, public_url_is_loopback, registration_default_role_from_env,
-        validate_production_guards,
+        RegistrationDefaultRole, duration_millis, public_url_is_loopback,
+        registration_default_role_from_env, validate_production_guards,
     };
 
     #[test]
@@ -368,5 +428,25 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn default_password_work_config_uses_explicit_argon2id_parameters() {
+        let config = PasswordWorkConfig::production_default().unwrap();
+        let argon2 = config.argon2();
+
+        assert_eq!(config.workers(), 4);
+        assert_eq!(duration_millis(config.queue_timeout()), 2_000);
+        assert_eq!(argon2.memory_kib(), 19 * 1024);
+        assert_eq!(argon2.time_cost(), 2);
+        assert_eq!(argon2.parallelism(), 1);
+    }
+
+    #[test]
+    fn startup_rejects_nonsensical_argon2_config() {
+        assert!(Argon2PasswordConfig::new(7, 1, 1).is_err());
+        assert!(Argon2PasswordConfig::new(8, 0, 1).is_err());
+        assert!(Argon2PasswordConfig::new(8, 1, 0).is_err());
+        assert!(Argon2PasswordConfig::new(8, 1, 9).is_err());
     }
 }

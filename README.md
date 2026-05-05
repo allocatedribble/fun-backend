@@ -101,6 +101,13 @@ or its explicit `FUN_BACKEND_AUTO_GRANT_LOCAL_OPERATOR=true` alias, requires
 Production role assignment should use the audited admin-only role endpoints
 after account verification and approval.
 
+Password hashing and verification run on a bounded blocking work queue instead
+of request async tasks. `FUN_BACKEND_PASSWORD_WORKERS` defaults to `4` and is
+capped to prevent accidental unbounded worker counts. Argon2id parameters are
+explicitly configured with `FUN_BACKEND_ARGON2_MEMORY_KIB`,
+`FUN_BACKEND_ARGON2_TIME_COST`, and `FUN_BACKEND_ARGON2_PARALLELISM`; invalid
+or extreme values fail startup.
+
 PostgreSQL 18+ images store data under a major-versioned subdirectory, so the
 compose volume mounts `/var/lib/postgresql` instead of the older
 `/var/lib/postgresql/data` path.

@@ -163,7 +163,7 @@ async fn register_account_inner(
         return Ok(registration_pending_response(state, resend_token));
     }
 
-    let password_hash = state.password_service.hash(&password)?;
+    let password_hash = state.password_work_queue.hash_password(password).await?;
     let account_id = Uuid::new_v4();
     let subject_id = Uuid::new_v4();
     let encrypted_email = state
@@ -420,7 +420,15 @@ async fn login_account_inner(
         return Err(login_failed());
     };
 
-    if !state.password_service.verify(&password, &row.password_hash) {
+    let needs_rehash = state
+        .password_work_queue
+        .needs_rehash(&row.password_hash, row.password_needs_rehash);
+    let password_for_rehash = needs_rehash.then(|| password.clone());
+    if !state
+        .password_work_queue
+        .verify_password(password, row.password_hash)
+        .await?
+    {
         append_login_failed_if_possible(state, row.account_id).await?;
         return Err(login_failed());
     }
@@ -438,11 +446,8 @@ async fn login_account_inner(
         email_verified: row.email_verified,
     };
     let mut tx = state.pool.begin().await?;
-    if state
-        .password_service
-        .needs_rehash(&row.password_hash, row.password_needs_rehash)
-    {
-        let password_hash = state.password_service.hash(&password)?;
+    if let Some(password) = password_for_rehash {
+        let password_hash = state.password_work_queue.hash_password(password).await?;
         sqlx::query!(
             r#"
             UPDATE account_credentials
@@ -702,14 +707,14 @@ mod tests {
         let fresh =
             register_account_inner(&state, account_request(email, "fun_backend", Vec::new()))
                 .await?;
-        let after_fresh_hashes = state.password_service.hash_invocation_count();
+        let after_fresh_hashes = state.password_work_queue.hash_invocation_count();
         let duplicate =
             register_account_inner(&state, account_request(email, "fun_backend", Vec::new()))
                 .await?;
 
         assert_eq!(after_fresh_hashes, 1);
         assert_eq!(
-            state.password_service.hash_invocation_count(),
+            state.password_work_queue.hash_invocation_count(),
             after_fresh_hashes
         );
         assert_eq!(
@@ -875,6 +880,60 @@ mod tests {
         .expect_err("ungranted account must not receive editor capabilities");
 
         assert_eq!(error.code(), "capability_denied");
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn concurrent_registration_and_login_password_work_does_not_deadlock(
+        pool: PgPool,
+    ) -> Result<(), crate::error::BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, true).await?;
+        let login_email = "concurrent-login@fun.local";
+        let registration = register_account_inner(
+            &state,
+            account_request(login_email, "fun_backend", Vec::new()),
+        )
+        .await?;
+        verify_email_inner(
+            &state,
+            VerifyEmailRequest {
+                token: registration.dev_only_verification_token.unwrap(),
+            },
+        )
+        .await?;
+
+        let login_one = login_account_inner(
+            &state,
+            account_request(login_email, "fun_backend", Vec::new()),
+        );
+        let login_two = login_account_inner(
+            &state,
+            account_request(login_email, "fun_backend", Vec::new()),
+        );
+        let register_one = register_account_inner(
+            &state,
+            account_request(
+                "concurrent-register-one@fun.local",
+                "fun_backend",
+                Vec::new(),
+            ),
+        );
+        let register_two = register_account_inner(
+            &state,
+            account_request(
+                "concurrent-register-two@fun.local",
+                "fun_backend",
+                Vec::new(),
+            ),
+        );
+
+        let (login_one, login_two, register_one, register_two) =
+            tokio::join!(login_one, login_two, register_one, register_two);
+
+        assert!(login_one?.session_token.is_some());
+        assert!(login_two?.session_token.is_some());
+        assert!(register_one?.verification_required);
+        assert!(register_two?.verification_required);
         Ok(())
     }
 

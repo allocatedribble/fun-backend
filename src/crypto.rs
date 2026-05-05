@@ -143,6 +143,7 @@ mod tests {
     use crate::{
         config::{Config, RegistrationDefaultRole},
         crypto::CryptoRegistry,
+        passwords::PasswordWorkConfig,
     };
 
     #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +165,7 @@ mod tests {
             active_data_key_id: "v1".to_owned(),
             dev_return_verification_token: false,
             registration_default_role: RegistrationDefaultRole::None,
+            password_work: PasswordWorkConfig::test_fast(),
         })
     }
 

@@ -68,6 +68,15 @@ impl BackendError {
     }
 
     #[must_use]
+    pub const fn service_unavailable(code: &'static str, message: &'static str) -> Self {
+        Self::Api {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code,
+            message,
+        }
+    }
+
+    #[must_use]
     pub const fn status(&self) -> StatusCode {
         match self {
             Self::Api { status, .. } => *status,
