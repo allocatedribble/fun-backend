@@ -21,7 +21,7 @@ const MAX_DB_CONNECT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_DB_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_DB_IDLE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_DB_MAX_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const EXPECTED_MIGRATION_VERSION: i64 = 10;
+const EXPECTED_MIGRATION_VERSION: i64 = 11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DbPoolConfig {

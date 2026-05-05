@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO email_verifications (\n              account_id,\n              purpose,\n              token_hash,\n              created_at,\n              expires_at\n            )\n            VALUES ($1, 'email_login', $2, $3, $4)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7706dcc0ba1bc16ef11523d9e5636866f2278064e4a2e0db402076427ce648d6"
+}

@@ -1,7 +1,7 @@
 # Fun Backend Data Manifest
 
 status: active
-scope: account_identity, authentication, authorization, encrypted_account_state, warden_device_subjects, abuse_controls
+scope: account_identity, authentication, authorization, encrypted_account_state, warden_device_subjects, abuse_controls, privacy_lifecycle
 
 ## Stored Sensitive Data
 
@@ -38,6 +38,30 @@ scope: account_identity, authentication, authorization, encrypted_account_state,
 | `warden_device_restricted_evidence.ciphertext` | secret_data | Store explicitly authorized, short-retention restricted Warden evidence after redaction. | Explicit security incident or developer/admin authorization only. | PostgreSQL `warden_device_restricted_evidence.ciphertext`, encrypted with AEAD. | Until `expires_at` or incident close, whichever is earlier by policy. | Security owner and automated verifier only. | Expiry cleanup or subject deletion; cryptoshred by key retirement. | never_log | never_send |
 | `abuse_rate_counters.discriminator` | pseudonymous/derived operational data | Distributed rate limiting by endpoint, subject lookup hash, client subnet hash, account/session/ticket/challenge/deployment label, byte budget, or global pressure. | Public account/auth and Warden boundaries after input shape validation and keyed discriminator derivation. | PostgreSQL `abuse_rate_counters.discriminator` with endpoint and dimension labels. | Short operational window plus cleanup policy; counters are not account history. | Backend abuse-control service only. | Expiry cleanup by `updated_at` and incident retention policy. | hashed | never_send |
 | `data_key_rotation_audit` | operational_security_data | Record completed maintenance rotations by job, operator label, table, old key ID, new key ID, and row counts without key material or plaintext. | `rotate-data-keys` maintenance command after successful transactional batch updates. | PostgreSQL `data_key_rotation_audit`. | Security audit retention window. | Backend security operations only. | Audit retention cleanup. | metadata_only | metadata_only |
+| `idempotency_records.idempotency_key` | pseudonymous/operational_replay_data | Deduplicate dangerous authenticated retries without storing raw bearer secrets. | Mutating Warden/admin/auth routes after actor authentication. | PostgreSQL `idempotency_records.idempotency_key`, scoped by actor account and action. | `FUN_BACKEND_IDEMPOTENCY_RETENTION_DAYS`, default 7 days. | Backend mutation handlers only. | `privacy-maintenance cleanup`. | metadata_only | never_send |
+| `idempotency_records.response` | operational_security_data | Replay the first completed safe JSON response for a duplicate mutation key. | Mutating Warden/admin/auth routes after a successful first mutation. | PostgreSQL `idempotency_records.response`. | `FUN_BACKEND_IDEMPOTENCY_RETENTION_DAYS`, default 7 days. | Backend mutation handlers only. | `privacy-maintenance cleanup`. | redacted | metadata_only |
+
+## Executable Lifecycle Policy
+
+| data_area | retention_env | default | cleanup_behavior |
+| --- | --- | --- | --- |
+| Terminal sessions | `FUN_BACKEND_SESSION_RETENTION_DAYS` | 30 days | Delete rows whose expiry or revocation terminal timestamp is older than policy. |
+| Terminal auth tickets | `FUN_BACKEND_TICKET_RETENTION_DAYS` | 7 days | Delete rows and cascading ticket capabilities after expiry or revocation retention. |
+| Verification tokens | `FUN_BACKEND_VERIFICATION_TOKEN_RETENTION_DAYS` | 7 days | Delete consumed or expired `email_verifications` rows. |
+| Warden challenges | `FUN_BACKEND_WARDEN_CHALLENGE_RETENTION_DAYS` | 7 days | Delete consumed or expired challenge rows after replay-retention policy. |
+| Warden restricted evidence | per-row `expires_at` | row policy | Delete expired restricted evidence rows. |
+| Warden/admin audit rows | `FUN_BACKEND_AUDIT_RETENTION_DAYS` | 365 days | Delete audit rows past policy; configure longer if legal/security policy requires. |
+| Warden code artifacts | `FUN_BACKEND_ARTIFACT_RETENTION_DAYS` | 30 days | Delete stale encrypted artifact rows only when no open investigation flag references them. |
+| Idempotency records | `FUN_BACKEND_IDEMPOTENCY_RETENTION_DAYS` | 7 days | Delete stale retry records and replay responses. |
+
+`privacy-maintenance cleanup` runs the retention policy. `privacy-maintenance
+delete-account` soft-deletes the account, overwrites the email lookup/encrypted
+email fields with non-contact placeholders, revokes sessions and tickets,
+deletes credentials, verification tokens, roles, private metadata, and account
+history, unlinks Warden device links, and records a pseudonymous
+`account_anonymized` audit row keyed by actor account ID and target account ID.
+It requires `--confirm-subject-id` to match `--subject-id` so accidental
+maintenance invocations fail closed.
 
 ## Encrypted Fields Covered By Data-Key Rotation
 
@@ -56,6 +80,7 @@ scope: account_identity, authentication, authorization, encrypted_account_state,
 - No raw email is stored in plaintext database columns or logs.
 - No raw IP address is stored for abuse-control counters; client dimensions use normalized, server-keyed subnet hashes.
 - Role-assignment audit metadata stores role wire names, action classes, and changed/no-op status only; it must not store raw emails, session tokens, tickets, or operator notes.
+- Idempotency records must not store raw request bodies, raw bearer tokens, raw session tokens, raw tickets, raw emails, passwords, or raw Warden evidence.
 - No raw stable hardware IDs, reusable device fingerprints, IP addresses, usernames, raw account identifiers, or hardware-identity fields are stored in public Warden evidence.
 - No raw Warden device keys, local install secrets, firmware values, platform values, storage values, GPU values, adapter values, or OS install values are stored; backend tables store only server-keyed digests and broad signal categories.
 - Uploaded Warden code artifacts are encrypted at rest, not executed, not loaded into the game runtime, and not returned as raw bytes through UI by default.

@@ -204,7 +204,7 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     use crate::{
-        config::{Config, RegistrationDefaultRole, RequestBodyLimits},
+        config::{Config, DataRetentionPolicy, RegistrationDefaultRole, RequestBodyLimits},
         crypto::CryptoRegistry,
         db::DbPoolConfig,
         passwords::PasswordWorkConfig,
@@ -236,6 +236,7 @@ mod tests {
             password_work: PasswordWorkConfig::test_fast(),
             rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
             request_body_limits: RequestBodyLimits::production_default().unwrap(),
+            retention_policy: DataRetentionPolicy::production_default().unwrap(),
         })
     }
 

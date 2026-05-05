@@ -227,6 +227,27 @@ of decoded artifact bytes; the JSON/base64 wire cap is derived from that value
 with a small metadata envelope allowance. Oversized bodies return a generic
 `413 payload_too_large` response and never echo submitted payload bytes.
 
+Sensitive-data lifecycle is executable through `privacy-maintenance`.
+Retention windows are explicit environment settings:
+`FUN_BACKEND_SESSION_RETENTION_DAYS`, `FUN_BACKEND_TICKET_RETENTION_DAYS`,
+`FUN_BACKEND_VERIFICATION_TOKEN_RETENTION_DAYS`,
+`FUN_BACKEND_WARDEN_CHALLENGE_RETENTION_DAYS`,
+`FUN_BACKEND_AUDIT_RETENTION_DAYS`, and
+`FUN_BACKEND_ARTIFACT_RETENTION_DAYS`; completed retry metadata uses
+`FUN_BACKEND_IDEMPOTENCY_RETENTION_DAYS`. Cleanup deletes terminal sessions,
+tickets, verification tokens, Warden challenges, expired restricted evidence,
+audit rows past policy, stale idempotency records, and stale code artifacts
+that are not attached to an open investigation. Account anonymization is a maintenance command that
+requires a confirmed subject ID and actor account ID; it soft-deletes the
+account, revokes sessions/tickets, deletes credentials and verification tokens,
+removes role/private-metadata/account-history rows, unlinks Warden devices, and
+keeps only pseudonymous audit metadata.
+
+```powershell
+cargo run --bin privacy-maintenance -- cleanup
+cargo run --bin privacy-maintenance -- delete-account --subject-id <subject_uuid> --confirm-subject-id <subject_uuid> --actor-account-id <actor_account_uuid>
+```
+
 Health endpoints are split by dependency depth. `/api/health/live` reports only
 process liveness. `/api/health/ready` and the compatibility `/api/health`
 check DB acquisition, DB reachability, applied migrations, loaded crypto

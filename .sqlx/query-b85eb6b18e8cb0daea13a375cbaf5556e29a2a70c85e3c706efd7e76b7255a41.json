@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM email_verifications\n        WHERE (consumed_at IS NOT NULL OR expires_at < $2)\n          AND COALESCE(consumed_at, expires_at) < $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b85eb6b18e8cb0daea13a375cbaf5556e29a2a70c85e3c706efd7e76b7255a41"
+}

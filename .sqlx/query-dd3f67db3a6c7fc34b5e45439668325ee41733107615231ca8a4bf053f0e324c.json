@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO account_credentials (account_id, kind, password_hash)\n            VALUES ($1, $2, $3)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        {
+          "Custom": {
+            "name": "credential_kind",
+            "kind": {
+              "Enum": [
+                "password_argon2id"
+              ]
+            }
+          }
+        },
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dd3f67db3a6c7fc34b5e45439668325ee41733107615231ca8a4bf053f0e324c"
+}

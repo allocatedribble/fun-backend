@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM warden_code_artifacts artifact\n        WHERE artifact.created_at < $1\n          AND NOT EXISTS (\n            SELECT 1\n            FROM warden_flags flag\n            WHERE flag.artifact_id = artifact.id\n              AND flag.status = 'open'::warden_flag_status\n          )\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "473935ea6c5c758b530689c3f84e092adebaa3cdba1f141d835b3ad4e8129976"
+}

@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO auth_tickets (\n              account_id,\n              ticket_hash,\n              audience,\n              created_at,\n              expires_at,\n              revoked_at\n            )\n            VALUES ($1, $2, $3, $4, $5, $6)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        {
+          "Custom": {
+            "name": "auth_audience",
+            "kind": {
+              "Enum": [
+                "fun_backend",
+                "fun_editor",
+                "game_launcher",
+                "game_server",
+                "cdn"
+              ]
+            }
+          }
+        },
+        "Timestamptz",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "428bafdb61f229d3faee1eed8ea6b32e8b7cef49baa3e7262c339c679c8baffb"
+}

@@ -37,9 +37,17 @@ const DB_IDLE_TIMEOUT_SECONDS_ENV: &str = "FUN_BACKEND_DB_IDLE_TIMEOUT_SECONDS";
 const DB_MAX_LIFETIME_SECONDS_ENV: &str = "FUN_BACKEND_DB_MAX_LIFETIME_SECONDS";
 const MAX_JSON_BODY_BYTES_ENV: &str = "FUN_BACKEND_MAX_JSON_BODY_BYTES";
 const MAX_ARTIFACT_BYTES_ENV: &str = "FUN_BACKEND_MAX_ARTIFACT_BYTES";
+const SESSION_RETENTION_DAYS_ENV: &str = "FUN_BACKEND_SESSION_RETENTION_DAYS";
+const TICKET_RETENTION_DAYS_ENV: &str = "FUN_BACKEND_TICKET_RETENTION_DAYS";
+const VERIFICATION_TOKEN_RETENTION_DAYS_ENV: &str = "FUN_BACKEND_VERIFICATION_TOKEN_RETENTION_DAYS";
+const WARDEN_CHALLENGE_RETENTION_DAYS_ENV: &str = "FUN_BACKEND_WARDEN_CHALLENGE_RETENTION_DAYS";
+const AUDIT_RETENTION_DAYS_ENV: &str = "FUN_BACKEND_AUDIT_RETENTION_DAYS";
+const ARTIFACT_RETENTION_DAYS_ENV: &str = "FUN_BACKEND_ARTIFACT_RETENTION_DAYS";
+const IDEMPOTENCY_RETENTION_DAYS_ENV: &str = "FUN_BACKEND_IDEMPOTENCY_RETENTION_DAYS";
 const ACTIVE_DATA_KEY_ID_ENV: &str = "FUN_BACKEND_ACTIVE_DATA_KEY_ID";
 const DATA_KEY_ENV_PREFIX: &str = "FUN_BACKEND_DATA_KEY_";
 const DATA_KEY_ENV_SUFFIX: &str = "_BASE64";
+const MAX_RETENTION_DAYS: u32 = 10 * 365;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationDefaultRole {
@@ -96,6 +104,91 @@ impl RequestBodyLimits {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataRetentionPolicy {
+    session_retention_days: u32,
+    ticket_retention_days: u32,
+    verification_token_retention_days: u32,
+    warden_challenge_retention_days: u32,
+    audit_retention_days: u32,
+    artifact_retention_days: u32,
+    idempotency_retention_days: u32,
+}
+
+impl DataRetentionPolicy {
+    pub fn production_default() -> Result<Self, BackendError> {
+        Self::new(30, 7, 7, 7, 365, 30, 7)
+    }
+
+    pub fn new(
+        session_retention_days: u32,
+        ticket_retention_days: u32,
+        verification_token_retention_days: u32,
+        warden_challenge_retention_days: u32,
+        audit_retention_days: u32,
+        artifact_retention_days: u32,
+        idempotency_retention_days: u32,
+    ) -> Result<Self, BackendError> {
+        validate_retention_days(SESSION_RETENTION_DAYS_ENV, session_retention_days)?;
+        validate_retention_days(TICKET_RETENTION_DAYS_ENV, ticket_retention_days)?;
+        validate_retention_days(
+            VERIFICATION_TOKEN_RETENTION_DAYS_ENV,
+            verification_token_retention_days,
+        )?;
+        validate_retention_days(
+            WARDEN_CHALLENGE_RETENTION_DAYS_ENV,
+            warden_challenge_retention_days,
+        )?;
+        validate_retention_days(AUDIT_RETENTION_DAYS_ENV, audit_retention_days)?;
+        validate_retention_days(ARTIFACT_RETENTION_DAYS_ENV, artifact_retention_days)?;
+        validate_retention_days(IDEMPOTENCY_RETENTION_DAYS_ENV, idempotency_retention_days)?;
+        Ok(Self {
+            session_retention_days,
+            ticket_retention_days,
+            verification_token_retention_days,
+            warden_challenge_retention_days,
+            audit_retention_days,
+            artifact_retention_days,
+            idempotency_retention_days,
+        })
+    }
+
+    #[must_use]
+    pub const fn session_retention_days(self) -> u32 {
+        self.session_retention_days
+    }
+
+    #[must_use]
+    pub const fn ticket_retention_days(self) -> u32 {
+        self.ticket_retention_days
+    }
+
+    #[must_use]
+    pub const fn verification_token_retention_days(self) -> u32 {
+        self.verification_token_retention_days
+    }
+
+    #[must_use]
+    pub const fn warden_challenge_retention_days(self) -> u32 {
+        self.warden_challenge_retention_days
+    }
+
+    #[must_use]
+    pub const fn audit_retention_days(self) -> u32 {
+        self.audit_retention_days
+    }
+
+    #[must_use]
+    pub const fn artifact_retention_days(self) -> u32 {
+        self.artifact_retention_days
+    }
+
+    #[must_use]
+    pub const fn idempotency_retention_days(self) -> u32 {
+        self.idempotency_retention_days
+    }
+}
+
 #[must_use]
 pub const fn artifact_base64_wire_bytes(decoded_bytes: usize) -> usize {
     decoded_bytes.div_ceil(3) * 4
@@ -117,6 +210,7 @@ pub struct Config {
     pub password_work: PasswordWorkConfig,
     pub rate_limiter: AbuseRateLimiterConfig,
     pub request_body_limits: RequestBodyLimits,
+    pub retention_policy: DataRetentionPolicy,
 }
 
 impl fmt::Debug for Config {
@@ -140,6 +234,7 @@ impl fmt::Debug for Config {
             .field("password_work", &self.password_work)
             .field("rate_limiter", &self.rate_limiter)
             .field("request_body_limits", &self.request_body_limits)
+            .field("retention_policy", &self.retention_policy)
             .finish()
     }
 }
@@ -173,6 +268,7 @@ impl Config {
         let rate_limiter = rate_limiter_config_from_env()?;
         rate_limiter.validate()?;
         let request_body_limits = request_body_limits_from_env_iter(env::vars())?;
+        let retention_policy = data_retention_policy_from_env_iter(env::vars())?;
 
         validate_production_guards(
             bind_addr,
@@ -197,6 +293,7 @@ impl Config {
             password_work,
             rate_limiter,
             request_body_limits,
+            retention_policy,
         })
     }
 }
@@ -330,6 +427,51 @@ where
             &values,
             MAX_ARTIFACT_BYTES_ENV,
             default.max_artifact_bytes(),
+        )?,
+    )
+}
+
+fn data_retention_policy_from_env_iter<I>(vars: I) -> Result<DataRetentionPolicy, BackendError>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let values: BTreeMap<String, String> = vars.into_iter().collect();
+    let default = DataRetentionPolicy::production_default()?;
+    DataRetentionPolicy::new(
+        env_u32_from_map(
+            &values,
+            SESSION_RETENTION_DAYS_ENV,
+            default.session_retention_days(),
+        )?,
+        env_u32_from_map(
+            &values,
+            TICKET_RETENTION_DAYS_ENV,
+            default.ticket_retention_days(),
+        )?,
+        env_u32_from_map(
+            &values,
+            VERIFICATION_TOKEN_RETENTION_DAYS_ENV,
+            default.verification_token_retention_days(),
+        )?,
+        env_u32_from_map(
+            &values,
+            WARDEN_CHALLENGE_RETENTION_DAYS_ENV,
+            default.warden_challenge_retention_days(),
+        )?,
+        env_u32_from_map(
+            &values,
+            AUDIT_RETENTION_DAYS_ENV,
+            default.audit_retention_days(),
+        )?,
+        env_u32_from_map(
+            &values,
+            ARTIFACT_RETENTION_DAYS_ENV,
+            default.artifact_retention_days(),
+        )?,
+        env_u32_from_map(
+            &values,
+            IDEMPOTENCY_RETENTION_DAYS_ENV,
+            default.idempotency_retention_days(),
         )?,
     )
 }
@@ -563,6 +705,15 @@ pub(crate) fn normalize_data_key_id(value: &str) -> Result<String, BackendError>
     Ok(normalized)
 }
 
+fn validate_retention_days(name: &'static str, value: u32) -> Result<(), BackendError> {
+    if value == 0 || value > MAX_RETENTION_DAYS {
+        return Err(BackendError::Config(format!(
+            "{name} must be between 1 and {MAX_RETENTION_DAYS} days."
+        )));
+    }
+    Ok(())
+}
+
 fn decode_key(name: &str) -> Result<[u8; KEY_BYTES], BackendError> {
     let encoded = required_env(name)?;
     decode_key_value(name, &encoded)
@@ -586,11 +737,12 @@ mod tests {
     use crate::passwords::{Argon2PasswordConfig, PasswordWorkConfig};
 
     use super::{
-        AbuseRateLimiterConfig, ClientIdentityConfig, DbPoolConfig, RateLimiterBackend,
-        RegistrationDefaultRole, RequestBodyLimits, artifact_base64_wire_bytes,
-        db_pool_config_from_env_iter, duration_millis, load_data_keys_from_env_iter,
-        normalize_data_key_id, public_url_is_loopback, registration_default_role_from_env,
-        request_body_limits_from_env_iter, validate_data_keys, validate_production_guards,
+        AbuseRateLimiterConfig, ClientIdentityConfig, DataRetentionPolicy, DbPoolConfig,
+        RateLimiterBackend, RegistrationDefaultRole, RequestBodyLimits, artifact_base64_wire_bytes,
+        data_retention_policy_from_env_iter, db_pool_config_from_env_iter, duration_millis,
+        load_data_keys_from_env_iter, normalize_data_key_id, public_url_is_loopback,
+        registration_default_role_from_env, request_body_limits_from_env_iter, validate_data_keys,
+        validate_production_guards,
     };
 
     #[test]
@@ -625,6 +777,7 @@ mod tests {
             password_work: PasswordWorkConfig::test_fast(),
             rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
             request_body_limits: RequestBodyLimits::production_default().unwrap(),
+            retention_policy: DataRetentionPolicy::production_default().unwrap(),
         };
 
         let debug = format!("{config:?}");
@@ -901,6 +1054,61 @@ mod tests {
             request_body_limits_from_env_iter([(
                 super::MAX_ARTIFACT_BYTES_ENV.to_owned(),
                 (crate::warden::repository::MAX_WARDEN_CODE_ARTIFACT_BYTES + 1).to_string(),
+            )])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn retention_policy_parses_env_values() {
+        let policy = data_retention_policy_from_env_iter([
+            (
+                super::SESSION_RETENTION_DAYS_ENV.to_owned(),
+                "31".to_owned(),
+            ),
+            (super::TICKET_RETENTION_DAYS_ENV.to_owned(), "9".to_owned()),
+            (
+                super::VERIFICATION_TOKEN_RETENTION_DAYS_ENV.to_owned(),
+                "8".to_owned(),
+            ),
+            (
+                super::WARDEN_CHALLENGE_RETENTION_DAYS_ENV.to_owned(),
+                "6".to_owned(),
+            ),
+            (super::AUDIT_RETENTION_DAYS_ENV.to_owned(), "730".to_owned()),
+            (
+                super::ARTIFACT_RETENTION_DAYS_ENV.to_owned(),
+                "45".to_owned(),
+            ),
+            (
+                super::IDEMPOTENCY_RETENTION_DAYS_ENV.to_owned(),
+                "10".to_owned(),
+            ),
+        ])
+        .unwrap();
+
+        assert_eq!(policy.session_retention_days(), 31);
+        assert_eq!(policy.ticket_retention_days(), 9);
+        assert_eq!(policy.verification_token_retention_days(), 8);
+        assert_eq!(policy.warden_challenge_retention_days(), 6);
+        assert_eq!(policy.audit_retention_days(), 730);
+        assert_eq!(policy.artifact_retention_days(), 45);
+        assert_eq!(policy.idempotency_retention_days(), 10);
+    }
+
+    #[test]
+    fn invalid_retention_policy_fails_startup() {
+        assert!(
+            data_retention_policy_from_env_iter([(
+                super::SESSION_RETENTION_DAYS_ENV.to_owned(),
+                "0".to_owned()
+            )])
+            .is_err()
+        );
+        assert!(
+            data_retention_policy_from_env_iter([(
+                super::AUDIT_RETENTION_DAYS_ENV.to_owned(),
+                (super::MAX_RETENTION_DAYS + 1).to_string()
             )])
             .is_err()
         );

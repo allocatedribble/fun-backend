@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO warden_challenges (\n              account_id,\n              challenge_id_hash,\n              challenge_nonce_hash,\n              package_digest,\n              executable_digest,\n              requested_policy_mode,\n              deployment_id,\n              expires_at,\n              created_at\n            )\n            VALUES ($1, $2, $3, $4, $5, 'standard', 'test-deployment', $6, $7)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "Bytea",
+        "Bytea",
+        "Bytea",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f162a55a6acceabd249da2e3dc458bb1b959b07c400b70d21202fc81c4a2dcab"
+}

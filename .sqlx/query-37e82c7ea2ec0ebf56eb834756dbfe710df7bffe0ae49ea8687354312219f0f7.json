@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE account_profiles\n        SET display_name = $2,\n            handle = $3,\n            avatar_seed = $4,\n            updated_at = now()\n        WHERE account_id = $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "37e82c7ea2ec0ebf56eb834756dbfe710df7bffe0ae49ea8687354312219f0f7"
+}

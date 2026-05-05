@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM auth_tickets\n        WHERE (revoked_at IS NOT NULL OR expires_at < $2)\n          AND COALESCE(revoked_at, expires_at) < $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0bcf1777e0018fe8985953ed5f5a875200a9a69dd4bddafafdbeecec821ea73c"
+}

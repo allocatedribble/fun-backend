@@ -10,6 +10,7 @@ mod frontend;
 mod history;
 mod http;
 mod idempotency;
+pub mod lifecycle;
 mod metadata;
 pub mod model;
 mod observability;

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM warden_challenges\n        WHERE (consumed_at IS NOT NULL OR expires_at < $2)\n          AND COALESCE(consumed_at, expires_at) < $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1895225fdd458e132179dec208c0a8e6f641e468b7e68bd1d246b66139476bbb"
+}

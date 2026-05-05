@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE accounts\n        SET status = 'deleted'::account_status,\n            email_lookup_hash = $2,\n            email_ciphertext = $3,\n            email_nonce = $4,\n            email_key_id = $5,\n            email_verified_at = NULL,\n            deleted_at = now(),\n            updated_at = now()\n        WHERE id = $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "Bytea",
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2ecc465cc863aa92a7379538af8bfcc2611a171fcf25e2cc8779c66604bbc982"
+}

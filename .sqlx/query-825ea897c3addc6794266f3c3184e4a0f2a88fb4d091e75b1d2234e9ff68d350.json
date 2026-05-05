@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM sessions\n        WHERE (revoked_at IS NOT NULL OR expires_at < $2)\n          AND COALESCE(revoked_at, expires_at) < $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "825ea897c3addc6794266f3c3184e4a0f2a88fb4d091e75b1d2234e9ff68d350"
+}
