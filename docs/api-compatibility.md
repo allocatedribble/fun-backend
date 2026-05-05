@@ -1,0 +1,132 @@
+# Fun Backend API Compatibility Notes
+
+status: active
+scope: current backend API rollout contracts
+
+This file documents compatibility behavior that clients may see during the
+security hardening rollout. New clients should implement the replacement
+contract immediately and treat deprecated fields as secrets until removed.
+
+## Registration Response
+
+`POST /api/account/register` returns a generic successful registration shape for
+new accounts and retained existing emails:
+
+```json
+{
+  "status": "registration_pending",
+  "verification_required": true
+}
+```
+
+Development-only local runs may include `dev_only_verification_token` when
+`FUN_BACKEND_DEV_RETURN_VERIFICATION_TOKEN=1`, loopback bind, and loopback
+public base URL are all configured. Production must not enable that setting.
+
+Clients must not expect:
+
+- HTTP 409 for existing emails.
+- `account_exists`, `exists`, `already`, or `conflict` text in the body.
+- A session token, auth ticket, profile, or role grant from registration.
+
+Verification and login remain the authoritative next steps.
+
+## Ticket Token Rename
+
+Auth ticket responses expose the bearer secret as `ticket_token`.
+
+Current compatibility response:
+
+```json
+{
+  "ticket_token": "fun_tkt_<redacted>",
+  "ticket_id": "fun_tkt_<redacted>",
+  "audience": "fun_backend",
+  "capabilities": ["warden_read"],
+  "expires_unix_ms": 1770000000000
+}
+```
+
+`ticket_id` is deprecated and currently aliases the same bearer secret for old
+clients. New clients must:
+
+- Read `ticket_token`.
+- Treat both `ticket_token` and `ticket_id` as secrets.
+- Keep ticket tokens memory-only.
+- Send ticket tokens only through `Authorization: Bearer <ticket_token>` or the
+  explicit ticket verification/revocation body where required.
+- Avoid logging, analytics, local storage, crash reports, and UI state
+  serialization for either field.
+
+After the compatibility window, `ticket_id` should be removed or retained only
+behind an explicit compatibility flag.
+
+## Capability Discovery
+
+`GET /api/profile/capabilities` returns the authenticated actor's own roles and
+effective capabilities by audience. It requires an authenticated session bearer
+token and returns safe display labels without exposing internal policy details.
+
+Clients should fetch this once after login and request the minimum ticket needed
+for the current view or action:
+
+- Warden list/detail: `warden_read`.
+- Investigation flag/unblock-request views: `warden_read`,
+  `warden_investigate`.
+- Warden artifact upload: `warden_artifact_upload`.
+- Warden block/unblock/account block: fresh narrow `warden_block`.
+- Admin role edit: `admin_users_write`.
+
+Clients must not probe broad capability sets until one request succeeds. That
+pattern creates avoidable denied-capability audit rows and makes real probing
+harder to distinguish from UI fallback noise.
+
+## Rate-Limit Response
+
+Public rate limits return HTTP 429 with a generic body and `Retry-After`:
+
+```json
+{
+  "error": "rate_limited",
+  "message": "Too many attempts. Try again later.",
+  "retry_after_seconds": 60
+}
+```
+
+The response intentionally does not reveal the exact exhausted bucket, account
+existence, email status, token validity, or internal key material. Authenticated
+operator metrics expose aggregate bucket type counters without raw subject,
+token, email, or IP labels.
+
+## Health Endpoint Split
+
+Use `/api/health/live` for liveness. It checks process responsiveness only and
+does not depend on PostgreSQL.
+
+Use `/api/health/ready` for readiness. It checks database acquisition,
+database reachability, migration version, loaded crypto configuration, and
+production rate-limiter readiness.
+
+`/api/health` remains a compatibility alias for readiness. New deployment
+probes should use the split endpoints directly.
+
+## Metrics Endpoints
+
+`/metrics` and `/api/metrics` expose the same Prometheus-compatible metrics
+body. They are intended for internal scrape paths or protected deployment
+edges, not unauthenticated public internet exposure.
+
+The metrics output must not include `session_token`, `ticket_token`,
+`ticket_id`, raw email, raw IP, raw Warden evidence, or raw encrypted blob
+labels.
+
+## Idempotency Header
+
+Dangerous mutation routes accept a bounded `Idempotency-Key` header. The wire
+header is case-insensitive; examples use `Idempotency-Key`. Accepted values are
+8 to 128 visible token characters: ASCII alphanumerics plus `_`, `.`, `:`, and
+`-`.
+
+Completed duplicate requests replay the first JSON response. In-progress
+duplicates return `idempotency_in_progress`. Validation failures return
+`invalid_idempotency_key`.
