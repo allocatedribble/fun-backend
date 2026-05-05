@@ -1,0 +1,418 @@
+use salvo::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::{
+    authorization::{
+        AssignableRole, AuthorizedBackendActor, grant_assignable_role, require_backend_capability,
+        revoke_assignable_role,
+    },
+    error::{BackendError, render_result},
+    http::state_from_depot,
+    model::AuthCapability,
+    state::AppState,
+    warden::{
+        audit::{AdminAuditEventInput, insert_admin_audit_event},
+        path_uuid,
+    },
+};
+
+#[derive(Debug, Deserialize)]
+struct RoleGrantRequest {
+    role: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RoleMutationResponse {
+    subject_id: Uuid,
+    role: &'static str,
+    changed: bool,
+    tickets_revoked: u64,
+}
+
+#[handler]
+pub async fn grant_user_role(depot: &Depot, req: &mut Request, res: &mut Response) {
+    let result = async {
+        let state = state_from_depot(depot)?;
+        let actor = require_backend_capability(state, req, AuthCapability::AdminUsersWrite).await?;
+        let subject_id = path_uuid(req, "subject_id", "invalid_subject_id")?;
+        let payload = req.parse_json::<RoleGrantRequest>().await.map_err(|_| {
+            BackendError::bad_request("invalid_role_request", "Could not parse role request.")
+        })?;
+        let role = AssignableRole::parse_wire(payload.role.as_str())?;
+        grant_user_role_inner(state, &actor, subject_id, role).await
+    }
+    .await;
+    render_result(res, result);
+}
+
+#[handler]
+pub async fn revoke_user_role(depot: &Depot, req: &mut Request, res: &mut Response) {
+    let result = async {
+        let state = state_from_depot(depot)?;
+        let actor = require_backend_capability(state, req, AuthCapability::AdminUsersWrite).await?;
+        let subject_id = path_uuid(req, "subject_id", "invalid_subject_id")?;
+        let role_name = req
+            .param::<String>("role_name")
+            .ok_or_else(|| BackendError::bad_request("invalid_role", "Missing role identifier."))?;
+        let role = AssignableRole::parse_wire(role_name.as_str())?;
+        revoke_user_role_inner(state, &actor, subject_id, role).await
+    }
+    .await;
+    render_result(res, result);
+}
+
+async fn grant_user_role_inner(
+    state: &AppState,
+    actor: &AuthorizedBackendActor,
+    subject_id: Uuid,
+    role: AssignableRole,
+) -> Result<RoleMutationResponse, BackendError> {
+    ensure_role_admin(actor)?;
+    let account_id = load_account_id_by_subject(state, subject_id).await?;
+    let mut tx = state.pool.begin().await?;
+    let changed = grant_assignable_role(&mut tx, account_id, role).await?;
+    let tickets_revoked =
+        revoke_active_tickets_if_role_changed(&mut tx, account_id, changed).await?;
+    tx.commit().await?;
+    audit_role_mutation(
+        state,
+        actor,
+        account_id,
+        role,
+        "grant_account_role",
+        changed,
+        tickets_revoked,
+    )
+    .await?;
+    Ok(RoleMutationResponse {
+        subject_id,
+        role: role.as_str(),
+        changed,
+        tickets_revoked,
+    })
+}
+
+async fn revoke_user_role_inner(
+    state: &AppState,
+    actor: &AuthorizedBackendActor,
+    subject_id: Uuid,
+    role: AssignableRole,
+) -> Result<RoleMutationResponse, BackendError> {
+    ensure_role_admin(actor)?;
+    let account_id = load_account_id_by_subject(state, subject_id).await?;
+    let mut tx = state.pool.begin().await?;
+    let changed = revoke_assignable_role(&mut tx, account_id, role).await?;
+    let tickets_revoked =
+        revoke_active_tickets_if_role_changed(&mut tx, account_id, changed).await?;
+    tx.commit().await?;
+    audit_role_mutation(
+        state,
+        actor,
+        account_id,
+        role,
+        "revoke_account_role",
+        changed,
+        tickets_revoked,
+    )
+    .await?;
+    Ok(RoleMutationResponse {
+        subject_id,
+        role: role.as_str(),
+        changed,
+        tickets_revoked,
+    })
+}
+
+fn ensure_role_admin(actor: &AuthorizedBackendActor) -> Result<(), BackendError> {
+    if actor
+        .capabilities
+        .contains(&AuthCapability::AdminUsersWrite)
+    {
+        return Ok(());
+    }
+    Err(BackendError::forbidden(
+        "capability_denied",
+        "Requested capability is not authorized.",
+    ))
+}
+
+async fn load_account_id_by_subject(
+    state: &AppState,
+    subject_id: Uuid,
+) -> Result<Uuid, BackendError> {
+    sqlx::query_scalar!(
+        r#"
+        SELECT id AS "id!"
+        FROM accounts
+        WHERE subject_id = $1
+          AND deleted_at IS NULL
+        "#,
+        subject_id
+    )
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| BackendError::bad_request("unknown_account", "Account was not found."))
+}
+
+async fn revoke_active_tickets_if_role_changed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: Uuid,
+    changed: bool,
+) -> Result<u64, BackendError> {
+    if !changed {
+        return Ok(0);
+    }
+    Ok(sqlx::query!(
+        r#"
+        UPDATE auth_tickets
+        SET revoked_at = now()
+        WHERE account_id = $1
+          AND revoked_at IS NULL
+        "#,
+        account_id
+    )
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
+async fn audit_role_mutation(
+    state: &AppState,
+    actor: &AuthorizedBackendActor,
+    target_account_id: Uuid,
+    role: AssignableRole,
+    action: &'static str,
+    changed: bool,
+    tickets_revoked: u64,
+) -> Result<(), BackendError> {
+    insert_admin_audit_event(
+        state,
+        AdminAuditEventInput {
+            actor_account_id: actor.account_id,
+            action,
+            target_account_id: Some(target_account_id),
+            target_device_subject_id: None,
+            target_artifact_id: None,
+            request_id: None,
+            metadata: json!({
+                "schema_version": 1,
+                "role": role.as_str(),
+                "changed": changed,
+                "tickets_revoked": tickets_revoked,
+            }),
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    use crate::{
+        authorization::{self, AuthorizedBackendActor, BackendAuthKind},
+        config::RegistrationDefaultRole,
+        model::{AuthAudience, AuthCapability},
+        test_support,
+    };
+
+    use super::{AssignableRole, ensure_role_admin, grant_user_role_inner, revoke_user_role_inner};
+
+    fn actor_with_capabilities(capabilities: Vec<AuthCapability>) -> AuthorizedBackendActor {
+        AuthorizedBackendActor {
+            account_id: Uuid::new_v4(),
+            subject_id: Uuid::new_v4(),
+            display_name: "Test Operator".to_owned(),
+            handle: "test_operator".to_owned(),
+            capabilities,
+            auth_kind: BackendAuthKind::Session,
+        }
+    }
+
+    #[test]
+    fn admin_users_write_authorizes_role_mutation() {
+        let actor = actor_with_capabilities(vec![AuthCapability::AdminUsersWrite]);
+
+        assert!(ensure_role_admin(&actor).is_ok());
+    }
+
+    #[test]
+    fn non_admin_cannot_mutate_roles() {
+        let actor = actor_with_capabilities(vec![AuthCapability::WardenRead]);
+        let error = ensure_role_admin(&actor).expect_err("warden read is not role authority");
+
+        assert_eq!(error.code(), "capability_denied");
+    }
+
+    #[test]
+    fn assignable_roles_are_allowlisted() {
+        assert_eq!(
+            AssignableRole::parse_wire("local_operator").unwrap(),
+            AssignableRole::LocalOperator
+        );
+        assert!(AssignableRole::parse_wire("owner").is_err());
+        assert!(AssignableRole::parse_wire("local_operator;drop").is_err());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn admin_can_assign_and_revoke_local_operator(
+        pool: PgPool,
+    ) -> Result<(), crate::error::BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let actor_subject_id = Uuid::new_v4();
+        let actor_account_id = insert_active_account(&state.pool, actor_subject_id, 31).await?;
+        let target_subject_id = Uuid::new_v4();
+        let target_account_id = insert_active_account(&state.pool, target_subject_id, 47).await?;
+        let actor = actor_with_account(
+            actor_account_id,
+            actor_subject_id,
+            vec![AuthCapability::AdminUsersWrite],
+        );
+
+        let grant_response = grant_user_role_inner(
+            &state,
+            &actor,
+            target_subject_id,
+            AssignableRole::LocalOperator,
+        )
+        .await?;
+
+        assert!(grant_response.changed);
+        assert_eq!(grant_response.role, "local_operator");
+        assert_eq!(
+            authorization::resolve_ticket_capabilities(
+                &state.pool,
+                target_account_id,
+                AuthAudience::FunEditor,
+                &AuthCapability::EDITOR_DEFAULT_CAPABILITIES,
+            )
+            .await?,
+            sorted_editor_defaults()
+        );
+
+        let revoke_response = revoke_user_role_inner(
+            &state,
+            &actor,
+            target_subject_id,
+            AssignableRole::LocalOperator,
+        )
+        .await?;
+
+        assert!(revoke_response.changed);
+        let error = authorization::resolve_ticket_capabilities(
+            &state.pool,
+            target_account_id,
+            AuthAudience::FunEditor,
+            &AuthCapability::EDITOR_DEFAULT_CAPABILITIES,
+        )
+        .await
+        .expect_err("revoked local_operator must remove editor ticket authority");
+        assert_eq!(error.code(), "capability_denied");
+
+        let audit_count = sqlx::query_scalar!(
+            r#"
+            SELECT count(*)::bigint AS "count!"
+            FROM warden_admin_audit_events
+            WHERE actor_account_id = $1
+              AND target_account_id = $2
+              AND action IN ('grant_account_role', 'revoke_account_role')
+              AND metadata->>'role' = 'local_operator'
+            "#,
+            actor_account_id,
+            target_account_id
+        )
+        .fetch_one(&state.pool)
+        .await?;
+        assert_eq!(audit_count, 2);
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn non_admin_cannot_assign_role_to_account(
+        pool: PgPool,
+    ) -> Result<(), crate::error::BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let target_subject_id = Uuid::new_v4();
+        let target_account_id = insert_active_account(&state.pool, target_subject_id, 61).await?;
+        let actor = actor_with_capabilities(vec![AuthCapability::WardenRead]);
+
+        let error = grant_user_role_inner(
+            &state,
+            &actor,
+            target_subject_id,
+            AssignableRole::LocalOperator,
+        )
+        .await
+        .expect_err("non-admin role mutation must fail");
+
+        assert_eq!(error.code(), "capability_denied");
+        let role_count = sqlx::query_scalar!(
+            r#"
+            SELECT count(*)::bigint AS "count!"
+            FROM account_roles
+            WHERE account_id = $1
+            "#,
+            target_account_id
+        )
+        .fetch_one(&state.pool)
+        .await?;
+        assert_eq!(role_count, 0);
+        Ok(())
+    }
+
+    fn actor_with_account(
+        account_id: Uuid,
+        subject_id: Uuid,
+        capabilities: Vec<AuthCapability>,
+    ) -> AuthorizedBackendActor {
+        AuthorizedBackendActor {
+            account_id,
+            subject_id,
+            display_name: "Test Operator".to_owned(),
+            handle: "test_operator".to_owned(),
+            capabilities,
+            auth_kind: BackendAuthKind::Session,
+        }
+    }
+
+    async fn insert_active_account(
+        pool: &PgPool,
+        subject_id: Uuid,
+        seed: u8,
+    ) -> Result<Uuid, crate::error::BackendError> {
+        let email_lookup_hash = [seed; 32];
+        let email_ciphertext = [seed.wrapping_add(1); 32];
+        let email_nonce = [seed.wrapping_add(2); 12];
+        let account_id = sqlx::query_scalar!(
+            r#"
+            INSERT INTO accounts (
+              subject_id,
+              status,
+              email_lookup_hash,
+              email_ciphertext,
+              email_nonce,
+              email_key_id,
+              email_verified_at
+            )
+            VALUES ($1, 'active'::account_status, $2, $3, $4, 'v1', now())
+            RETURNING id
+            "#,
+            subject_id,
+            email_lookup_hash.as_slice(),
+            email_ciphertext.as_slice(),
+            email_nonce.as_slice()
+        )
+        .fetch_one(pool)
+        .await?;
+        Ok(account_id)
+    }
+
+    fn sorted_editor_defaults() -> Vec<AuthCapability> {
+        let mut capabilities = AuthCapability::EDITOR_DEFAULT_CAPABILITIES.to_vec();
+        capabilities.sort_by_key(|capability| capability.as_str());
+        capabilities
+    }
+}

@@ -140,7 +140,10 @@ mod tests {
 
     use serde::{Deserialize, Serialize};
 
-    use crate::{config::Config, crypto::CryptoRegistry};
+    use crate::{
+        config::{Config, RegistrationDefaultRole},
+        crypto::CryptoRegistry,
+    };
 
     #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct Payload {
@@ -160,7 +163,7 @@ mod tests {
             data_keys,
             active_data_key_id: "v1".to_owned(),
             dev_return_verification_token: false,
-            dev_grant_local_operator_on_register: false,
+            registration_default_role: RegistrationDefaultRole::None,
         })
     }
 

@@ -12,11 +12,52 @@ use crate::{
     state::AppState,
 };
 
-const LOCAL_OPERATOR_ROLE: &str = "local_operator";
-const LOCAL_OPERATOR_ELEVATED_ROLE: &str = "local_operator_elevated";
-const MODERATOR_ROLE: &str = "moderator";
-const DEVELOPER_ROLE: &str = "developer";
-const ADMIN_ROLE: &str = "admin";
+pub const VIEWER_ROLE: &str = "viewer";
+pub const LOCAL_OPERATOR_ROLE: &str = "local_operator";
+pub const LOCAL_OPERATOR_ELEVATED_ROLE: &str = "local_operator_elevated";
+pub const MODERATOR_ROLE: &str = "moderator";
+pub const DEVELOPER_ROLE: &str = "developer";
+pub const ADMIN_ROLE: &str = "admin";
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssignableRole {
+    Viewer,
+    LocalOperator,
+    LocalOperatorElevated,
+    Moderator,
+    Developer,
+    Admin,
+}
+
+impl AssignableRole {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => VIEWER_ROLE,
+            Self::LocalOperator => LOCAL_OPERATOR_ROLE,
+            Self::LocalOperatorElevated => LOCAL_OPERATOR_ELEVATED_ROLE,
+            Self::Moderator => MODERATOR_ROLE,
+            Self::Developer => DEVELOPER_ROLE,
+            Self::Admin => ADMIN_ROLE,
+        }
+    }
+
+    pub fn parse_wire(value: &str) -> Result<Self, BackendError> {
+        match value {
+            VIEWER_ROLE => Ok(Self::Viewer),
+            LOCAL_OPERATOR_ROLE => Ok(Self::LocalOperator),
+            LOCAL_OPERATOR_ELEVATED_ROLE => Ok(Self::LocalOperatorElevated),
+            MODERATOR_ROLE => Ok(Self::Moderator),
+            DEVELOPER_ROLE => Ok(Self::Developer),
+            ADMIN_ROLE => Ok(Self::Admin),
+            _ => Err(BackendError::bad_request(
+                "invalid_role",
+                "Role is not assignable.",
+            )),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +77,7 @@ pub struct AuthorizedBackendActor {
 }
 
 pub async fn seed_default_roles(pool: &PgPool) -> Result<(), BackendError> {
+    seed_role(pool, VIEWER_ROLE, &[]).await?;
     seed_role(
         pool,
         LOCAL_OPERATOR_ROLE,
@@ -124,6 +166,72 @@ pub async fn grant_local_operator(
     account_id: Uuid,
 ) -> Result<(), BackendError> {
     grant_role(tx, account_id, LOCAL_OPERATOR_ROLE).await
+}
+
+pub async fn grant_viewer(
+    tx: &mut Transaction<'_, Postgres>,
+    account_id: Uuid,
+) -> Result<(), BackendError> {
+    grant_role(tx, account_id, VIEWER_ROLE).await
+}
+
+pub async fn grant_assignable_role(
+    tx: &mut Transaction<'_, Postgres>,
+    account_id: Uuid,
+    role: AssignableRole,
+) -> Result<bool, BackendError> {
+    let role_id = load_role_id_for_update(tx, role).await?;
+    let inserted = sqlx::query_scalar!(
+        r#"
+        INSERT INTO account_roles (account_id, role_id)
+        VALUES ($1, $2)
+        ON CONFLICT DO NOTHING
+        RETURNING account_id
+        "#,
+        account_id,
+        role_id
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(inserted.is_some())
+}
+
+pub async fn revoke_assignable_role(
+    tx: &mut Transaction<'_, Postgres>,
+    account_id: Uuid,
+    role: AssignableRole,
+) -> Result<bool, BackendError> {
+    let role_id = load_role_id_for_update(tx, role).await?;
+    let deleted = sqlx::query_scalar!(
+        r#"
+        DELETE FROM account_roles
+        WHERE account_id = $1 AND role_id = $2
+        RETURNING account_id
+        "#,
+        account_id,
+        role_id
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(deleted.is_some())
+}
+
+async fn load_role_id_for_update(
+    tx: &mut Transaction<'_, Postgres>,
+    role: AssignableRole,
+) -> Result<Uuid, BackendError> {
+    sqlx::query_scalar!(
+        r#"
+        SELECT id AS "id!"
+        FROM roles
+        WHERE name = $1
+        FOR UPDATE
+        "#,
+        role.as_str()
+    )
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| BackendError::Config("seeded role is missing.".to_owned()))
 }
 
 pub async fn load_account_capabilities(

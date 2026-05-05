@@ -8,7 +8,8 @@ use uuid::Uuid;
 
 use crate::{
     auth,
-    authorization::grant_local_operator,
+    authorization::{grant_local_operator, grant_viewer},
+    config::RegistrationDefaultRole,
     crypto::account_email_aad,
     error::{BackendError, render_result},
     history::{
@@ -192,8 +193,14 @@ async fn register_account_inner(
     .execute(&mut *tx)
     .await?;
 
-    if state.config.dev_grant_local_operator_on_register {
-        grant_local_operator(&mut tx, account_id).await?;
+    match state.config.registration_default_role {
+        RegistrationDefaultRole::None => {}
+        RegistrationDefaultRole::Viewer => {
+            grant_viewer(&mut tx, account_id).await?;
+        }
+        RegistrationDefaultRole::LocalOperatorDevOnly => {
+            grant_local_operator(&mut tx, account_id).await?;
+        }
     }
     sqlx::query!(
         r#"
@@ -475,5 +482,193 @@ fn login_status_error(status: AccountStatus) -> BackendError {
             "verification_required",
             "Email verification is required before login.",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    use crate::{config::RegistrationDefaultRole, model::AuthCapability, test_support};
+
+    use super::{
+        AccountRequest, VerifyEmailRequest, login_account_inner, register_account_inner,
+        verify_email_inner,
+    };
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn self_registration_persists_core_rows_without_local_operator(
+        pool: PgPool,
+    ) -> Result<(), crate::error::BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let response = register_account_inner(
+            &state,
+            account_request("no-role-register@fun.local", "fun_backend", Vec::new()),
+        )
+        .await?;
+        let subject_id = Uuid::parse_str(&response.profile.subject).unwrap();
+
+        let row = sqlx::query!(
+            r#"
+            SELECT
+              a.id AS "account_id!",
+              (
+                SELECT count(*)::bigint
+                FROM account_credentials c
+                WHERE c.account_id = a.id
+              ) AS "credential_count!",
+              (
+                SELECT count(*)::bigint
+                FROM account_profiles p
+                WHERE p.account_id = a.id
+              ) AS "profile_count!",
+              (
+                SELECT count(*)::bigint
+                FROM email_verifications ev
+                WHERE ev.account_id = a.id
+              ) AS "verification_count!",
+              (
+                SELECT count(*)::bigint
+                FROM account_roles ar
+                JOIN roles r ON r.id = ar.role_id
+                WHERE ar.account_id = a.id
+                  AND r.name = 'local_operator'
+              ) AS "local_operator_count!",
+              (
+                SELECT count(*)::bigint
+                FROM account_roles ar
+                WHERE ar.account_id = a.id
+              ) AS "role_count!"
+            FROM accounts a
+            WHERE a.subject_id = $1
+            "#,
+            subject_id
+        )
+        .fetch_one(&state.pool)
+        .await?;
+
+        assert_eq!(row.credential_count, 1);
+        assert_eq!(row.profile_count, 1);
+        assert_eq!(row.verification_count, 1);
+        assert_eq!(row.local_operator_count, 0);
+        assert_eq!(row.role_count, 0);
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn verified_ungranted_account_can_login_but_cannot_request_editor_caps(
+        pool: PgPool,
+    ) -> Result<(), crate::error::BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, true).await?;
+        let email = "verified-no-role@fun.local";
+        let registration =
+            register_account_inner(&state, account_request(email, "fun_backend", Vec::new()))
+                .await?;
+        verify_email_inner(
+            &state,
+            VerifyEmailRequest {
+                token: registration.dev_only_verification_token.unwrap(),
+            },
+        )
+        .await?;
+
+        let login =
+            login_account_inner(&state, account_request(email, "fun_backend", Vec::new())).await?;
+
+        assert!(login.session_token.is_some());
+        assert!(login.ticket.is_some());
+        assert_eq!(
+            login.ticket.unwrap().capabilities,
+            Vec::<AuthCapability>::new()
+        );
+
+        let error = login_account_inner(
+            &state,
+            account_request(
+                email,
+                "fun_editor",
+                AuthCapability::EDITOR_DEFAULT_CAPABILITIES
+                    .iter()
+                    .map(|capability| capability.as_str().to_owned())
+                    .collect(),
+            ),
+        )
+        .await
+        .expect_err("ungranted account must not receive editor capabilities");
+
+        assert_eq!(error.code(), "capability_denied");
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn dev_local_operator_registration_policy_is_explicit(
+        pool: PgPool,
+    ) -> Result<(), crate::error::BackendError> {
+        let state =
+            test_support::app_state(pool, RegistrationDefaultRole::LocalOperatorDevOnly, true)
+                .await?;
+        let email = "dev-local-operator@fun.local";
+        let registration =
+            register_account_inner(&state, account_request(email, "fun_backend", Vec::new()))
+                .await?;
+        let subject_id = Uuid::parse_str(&registration.profile.subject).unwrap();
+        verify_email_inner(
+            &state,
+            VerifyEmailRequest {
+                token: registration.dev_only_verification_token.unwrap(),
+            },
+        )
+        .await?;
+
+        let local_operator_count = sqlx::query_scalar!(
+            r#"
+            SELECT count(*)::bigint AS "count!"
+            FROM accounts a
+            JOIN account_roles ar ON ar.account_id = a.id
+            JOIN roles r ON r.id = ar.role_id
+            WHERE a.subject_id = $1
+              AND r.name = 'local_operator'
+            "#,
+            subject_id
+        )
+        .fetch_one(&state.pool)
+        .await?;
+        assert_eq!(local_operator_count, 1);
+
+        let login = login_account_inner(
+            &state,
+            account_request(
+                email,
+                "fun_editor",
+                AuthCapability::EDITOR_DEFAULT_CAPABILITIES
+                    .iter()
+                    .map(|capability| capability.as_str().to_owned())
+                    .collect(),
+            ),
+        )
+        .await?;
+        assert_eq!(login.ticket.unwrap().capabilities, sorted_editor_defaults());
+        Ok(())
+    }
+
+    fn account_request(
+        email: &str,
+        audience: &str,
+        requested_capabilities: Vec<String>,
+    ) -> AccountRequest {
+        AccountRequest {
+            email: email.to_owned(),
+            password: "correct horse battery staple".to_owned(),
+            display_name: Some("Test Operator".to_owned()),
+            audience: Some(audience.to_owned()),
+            requested_capabilities: Some(requested_capabilities),
+        }
+    }
+
+    fn sorted_editor_defaults() -> Vec<AuthCapability> {
+        let mut capabilities = AuthCapability::EDITOR_DEFAULT_CAPABILITIES.to_vec();
+        capabilities.sort_by_key(|capability| capability.as_str());
+        capabilities
     }
 }

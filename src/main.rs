@@ -1,4 +1,5 @@
 mod accounts;
+mod admin_roles;
 mod auth;
 mod authorization;
 mod config;
@@ -14,6 +15,8 @@ mod passwords;
 mod profile;
 mod rate_limit;
 mod state;
+#[cfg(test)]
+mod test_support;
 mod tokens;
 mod validation;
 mod warden;
@@ -64,6 +67,13 @@ fn router(state: Arc<AppState>) -> Router {
         .push(Router::with_path("profile/me").get(auth::profile_me))
         .push(Router::with_path("warden/challenge").post(warden::challenge::issue_challenge))
         .push(Router::with_path("warden/attest").post(warden::attest::submit_attestation))
+        .push(
+            Router::with_path("admin/users/<subject_id>/roles").post(admin_roles::grant_user_role),
+        )
+        .push(
+            Router::with_path("admin/users/<subject_id>/roles/<role_name>")
+                .delete(admin_roles::revoke_user_role),
+        )
         .push(
             Router::with_path("admin/warden")
                 .push(Router::with_path("users").get(warden::admin::list_users))

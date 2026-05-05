@@ -1,0 +1,45 @@
+use std::{collections::BTreeMap, sync::Arc};
+
+use sqlx::PgPool;
+
+use crate::{
+    authorization,
+    config::{Config, RegistrationDefaultRole},
+    error::BackendError,
+    state::AppState,
+};
+
+pub async fn app_state(
+    pool: PgPool,
+    registration_default_role: RegistrationDefaultRole,
+    dev_return_verification_token: bool,
+) -> Result<AppState, BackendError> {
+    authorization::seed_default_roles(&pool).await?;
+    Ok(AppState::new(
+        pool,
+        Arc::new(config(
+            registration_default_role,
+            dev_return_verification_token,
+        )),
+    ))
+}
+
+fn config(
+    registration_default_role: RegistrationDefaultRole,
+    dev_return_verification_token: bool,
+) -> Config {
+    let mut data_keys = BTreeMap::new();
+    data_keys.insert("v1".to_owned(), *b"fun-backend-dev-data-key-0000001");
+    Config {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        public_base_url: "http://127.0.0.1:0".to_owned(),
+        database_url: "postgres://unused".to_owned(),
+        token_hash_key: *b"0123456789abcdef0123456789abcdef",
+        email_lookup_key: *b"fedcba9876543210fedcba9876543210",
+        warden_lookup_key: *b"fun-warden-dev-lookup-key-000001",
+        data_keys,
+        active_data_key_id: "v1".to_owned(),
+        dev_return_verification_token,
+        registration_default_role,
+    }
+}

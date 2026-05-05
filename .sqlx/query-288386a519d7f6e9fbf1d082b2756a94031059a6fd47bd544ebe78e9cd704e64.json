@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO accounts (\n              subject_id,\n              status,\n              email_lookup_hash,\n              email_ciphertext,\n              email_nonce,\n              email_key_id,\n              email_verified_at\n            )\n            VALUES ($1, 'active'::account_status, $2, $3, $4, 'v1', now())\n            RETURNING id\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "288386a519d7f6e9fbf1d082b2756a94031059a6fd47bd544ebe78e9cd704e64"
+}

@@ -52,6 +52,8 @@ contract.
 - `POST /api/auth/ticket/revoke`
 - `POST /api/auth/logout`
 - `GET /api/profile/me`
+- `POST /api/admin/users/{subject_id}/roles`
+- `DELETE /api/admin/users/{subject_id}/roles/{role_name}`
 - `POST /api/warden/challenge`
 - `POST /api/warden/attest`
 - `GET /api/admin/warden/users`
@@ -86,10 +88,13 @@ tag after local verification.
 The values in `.env.example` are fake local-only development values. Production
 secrets must come from a secret manager, OS key store, deployment secret, or
 encrypted CI secret. Never commit generated secrets or a live `.env`.
-New registrations receive no operator role by default. For a disposable
-loopback-only developer instance, `FUN_BACKEND_DEV_GRANT_LOCAL_OPERATOR_ON_REGISTER=1`
-restores the old bootstrap behavior; startup rejects that flag unless both the
-bind address and public base URL are loopback.
+New registrations receive no operator role by default:
+`FUN_BACKEND_REGISTRATION_DEFAULT_ROLE=none`. Supported values are `none`,
+`viewer`, and `local_operator_dev_only`. The `local_operator_dev_only` setting,
+or its explicit `FUN_BACKEND_AUTO_GRANT_LOCAL_OPERATOR=true` alias, requires
+`FUN_BACKEND_DEV_MODE=true`, loopback bind, and loopback public base URL.
+Production role assignment should use the audited admin-only role endpoints
+after account verification and approval.
 
 PostgreSQL 18+ images store data under a major-versioned subdirectory, so the
 compose volume mounts `/var/lib/postgresql` instead of the older

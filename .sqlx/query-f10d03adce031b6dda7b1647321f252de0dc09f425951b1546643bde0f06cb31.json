@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO account_roles (account_id, role_id)\n        VALUES ($1, $2)\n        ON CONFLICT DO NOTHING\n        RETURNING account_id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "account_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f10d03adce031b6dda7b1647321f252de0dc09f425951b1546643bde0f06cb31"
+}
