@@ -47,7 +47,9 @@ contract.
 Operator-facing security procedures live in
 [`docs/security-runbook.md`](docs/security-runbook.md). Deployment gating lives
 in [`docs/deployment-checklist.md`](docs/deployment-checklist.md). API rollout
-notes live in [`docs/api-compatibility.md`](docs/api-compatibility.md).
+notes live in [`docs/api-compatibility.md`](docs/api-compatibility.md). The
+hardening acceptance matrix lives in
+[`docs/final-acceptance-matrix.md`](docs/final-acceptance-matrix.md).
 
 ## Services
 
