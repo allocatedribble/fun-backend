@@ -1,0 +1,149 @@
+# Fun Backend Deployment Checklist
+
+status: active
+scope: production and production-like fun-backend deployments
+
+Use this checklist before serving public traffic. Check boxes should be
+answered with command output, CI links, dashboard screenshots, or incident
+ticket references. Do not paste secrets into the checklist record.
+
+## Mode And Network
+
+- [ ] `FUN_BACKEND_DEV_MODE=false`.
+- [ ] `FUN_BACKEND_ADDR` is the intended service bind address.
+- [ ] `FUN_BACKEND_PUBLIC_BASE_URL` is HTTPS for non-loopback deployments.
+- [ ] Hosted frontend development servers are not exposed to the public
+  internet.
+- [ ] `/api/health/live` succeeds from the process network.
+- [ ] `/api/health/ready` succeeds only after DB, migrations, crypto config,
+  and rate-limiter readiness pass.
+
+## Registration And Roles
+
+- [ ] `FUN_BACKEND_REGISTRATION_DEFAULT_ROLE=none`.
+- [ ] `FUN_BACKEND_AUTO_GRANT_LOCAL_OPERATOR=false`.
+- [ ] `FUN_BACKEND_DEV_RETURN_VERIFICATION_TOKEN=0` or unset.
+- [ ] No production account bootstrap depends on public self-registration for
+  role assignment.
+- [ ] Role grants and revokes are performed through
+  `POST /api/admin/users/{subject_id}/roles` and
+  `DELETE /api/admin/users/{subject_id}/roles/{role_name}` with
+  `admin_users_write`.
+- [ ] Account bootstrap and emergency operator accounts are documented outside
+  the repository with owner, reviewer, and removal date.
+
+## Secrets And Crypto
+
+- [ ] `FUN_BACKEND_TOKEN_HASH_KEY_BASE64` is present and comes from the
+  deployment secret store.
+- [ ] `FUN_BACKEND_EMAIL_LOOKUP_KEY_BASE64` is present and comes from the
+  deployment secret store.
+- [ ] `FUN_BACKEND_WARDEN_ROOT_KEY_BASE64` is present and comes from the
+  deployment secret store.
+- [ ] `FUN_BACKEND_ACTIVE_DATA_KEY_ID` is set to the intended active key.
+- [ ] At least one `FUN_BACKEND_DATA_KEY_<KEY_ID>_BASE64` value is loaded.
+- [ ] During data-key rotation, both the active key and every still-decryptable
+  old key are loaded.
+- [ ] `rotate-data-keys --dry-run` has no missing-key, malformed-envelope, or
+  decrypt failures.
+- [ ] Old data keys are not retired until backup restore testing proves they
+  are no longer required.
+- [ ] HMAC lookup secret rotation is tracked as maintenance, not treated as
+  zero-downtime rotation.
+
+## Abuse Controls
+
+- [ ] `FUN_BACKEND_RATE_LIMITER_BACKEND=postgres`.
+- [ ] `FUN_BACKEND_RATE_LIMITER_BACKEND=in_memory` is not used in production.
+- [ ] `FUN_BACKEND_ALLOW_IN_MEMORY_RATE_LIMITER=false` or unset.
+- [ ] `FUN_BACKEND_TRUSTED_PROXIES` contains only owned proxy IPs or CIDRs.
+- [ ] `FUN_BACKEND_CLIENT_IP_HEADER` is trusted only through configured
+  proxies.
+- [ ] 429 responses include `Retry-After` and `retry_after_seconds`.
+- [ ] Rate-limit metrics are scraped:
+  `fun_backend_rate_limit_allowed_total`,
+  `fun_backend_rate_limit_denied_total`, and
+  `fun_backend_rate_limit_backend_latency_ms`.
+
+## Database And Migrations
+
+- [ ] `DATABASE_URL` points at the intended PostgreSQL instance.
+- [ ] The local Compose database image is not being used as the production
+  deployment database.
+- [ ] `sqlx migrate run` succeeded against the target database.
+- [ ] `FUN_BACKEND_DB_MAX_CONNECTIONS` is sized for the database plan and app
+  replica count.
+- [ ] `FUN_BACKEND_DB_MIN_CONNECTIONS <= FUN_BACKEND_DB_MAX_CONNECTIONS`.
+- [ ] DB connect, acquire, idle, and max-lifetime timeouts are explicitly set
+  or accepted from documented defaults.
+- [ ] Pool metrics are scraped:
+  `fun_backend_db_pool_active_connections`,
+  `fun_backend_db_pool_idle_connections`,
+  `fun_backend_db_pool_last_acquire_latency_ms`, and
+  `fun_backend_db_pool_acquire_timeout_total`.
+- [ ] Backups are enabled.
+- [ ] Restore has been tested with the same key material needed to decrypt the
+  restored rows.
+
+## HTTP And Payload Limits
+
+- [ ] `FUN_BACKEND_MAX_JSON_BODY_BYTES` is set or accepted at 1 MiB.
+- [ ] `FUN_BACKEND_MAX_ARTIFACT_BYTES` is set or accepted at 16 MiB.
+- [ ] Ingress/proxy body limits do not exceed backend limits by an unsafe
+  margin.
+- [ ] `/metrics` and `/api/metrics` are internal-only or protected by the
+  deployment edge.
+- [ ] Request ID propagation is enabled at ingress with `x-request-id` or the
+  backend-generated ID is captured in logs.
+
+## Warden/Admin Policy
+
+- [ ] Warden read paths require `warden_read`.
+- [ ] Warden investigation paths require `warden_investigate`.
+- [ ] Warden artifact upload requires `warden_artifact_upload`.
+- [ ] Warden block/unblock/account block require a fresh narrow
+  `warden_block` ticket.
+- [ ] `admin_users_write` cannot substitute for `warden_block`.
+- [ ] Operators know the allowed reason codes:
+  `compromised_device`, `suspicious_attestation`, `manual_review`,
+  `policy_violation`, and `false_positive_reversal`.
+- [ ] Idempotency keys are used for dangerous retry-prone admin actions.
+
+## Data Lifecycle
+
+- [ ] Retention env vars are set or accepted from defaults:
+  `FUN_BACKEND_SESSION_RETENTION_DAYS`,
+  `FUN_BACKEND_TICKET_RETENTION_DAYS`,
+  `FUN_BACKEND_VERIFICATION_TOKEN_RETENTION_DAYS`,
+  `FUN_BACKEND_WARDEN_CHALLENGE_RETENTION_DAYS`,
+  `FUN_BACKEND_AUDIT_RETENTION_DAYS`,
+  `FUN_BACKEND_ARTIFACT_RETENTION_DAYS`, and
+  `FUN_BACKEND_IDEMPOTENCY_RETENTION_DAYS`.
+- [ ] `privacy-maintenance cleanup` is scheduled or manually run by an owner.
+- [ ] Account deletion/anonymization process is documented with approver and
+  actor account ID requirements.
+- [ ] Security audit retention matches legal and investigation policy.
+
+## CI And Supply Chain
+
+- [ ] GitHub Actions are green for formatting, SQLx metadata, clippy, tests,
+  migrations, dependency review, RustSec/cargo-deny, frontend audit/check/build,
+  and secret scanning.
+- [ ] GitHub Actions permissions remain least-privilege read-only unless a job
+  explicitly requires more.
+- [ ] Dependabot is enabled for Cargo, npm, Docker, and GitHub Actions.
+- [ ] No `postgres:latest` references remain.
+- [ ] Dependency audit findings are clean or documented with an explicit
+  exception owner and expiry.
+- [ ] Secret scanning and push protection are enabled where the hosting
+  platform supports them.
+
+## Final Gate
+
+- [ ] `docs/security-runbook.md` has a current incident contact/process.
+- [ ] `docs/api-compatibility.md` matches the deployed release.
+- [ ] Operators can rotate data keys without reading source code.
+- [ ] Operators can revoke auth, block Warden subjects, review denied
+  capability audits, and investigate rate-limit spikes from the runbook.
+- [ ] A rollback plan exists for the application version and database restore
+  path.
