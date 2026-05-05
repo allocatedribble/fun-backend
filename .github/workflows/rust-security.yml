@@ -34,12 +34,12 @@ jobs:
 
     steps:
       - name: Check out fun-backend
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           path: fun-backend
 
       - name: Check out fun-warden path dependency
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: allocatedribble/fun-warden
           path: fun-warden
