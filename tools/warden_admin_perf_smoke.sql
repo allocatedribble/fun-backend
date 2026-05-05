@@ -159,7 +159,7 @@ ANALYZE warden_account_device_links;
 ANALYZE warden_attestations;
 ANALYZE warden_flags;
 
-EXPLAIN (ANALYZE, BUFFERS)
+CREATE TEMP VIEW pass9_admin_list_probe AS
 WITH flagged_filter_accounts AS MATERIALIZED (
   SELECT DISTINCT wf.account_id
   FROM warden_flags wf
@@ -237,6 +237,9 @@ ORDER BY alc.last_seen_at DESC NULLS LAST, ma.subject_id
 LIMIT 25;
 
 EXPLAIN (ANALYZE, BUFFERS)
+SELECT * FROM pass9_admin_list_probe;
+
+CREATE TEMP VIEW pass9_detail_probe AS
 SELECT
   id,
   decision,
@@ -246,5 +249,42 @@ FROM warden_attestations
 WHERE account_id = (SELECT account_id FROM pass9_accounts WHERE ordinal = 500)
 ORDER BY created_at DESC
 LIMIT 25;
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT * FROM pass9_detail_probe;
+
+CREATE TEMP TABLE pass9_probe_timings (
+  probe text NOT NULL,
+  elapsed_ms double precision NOT NULL
+);
+
+DO $$
+DECLARE
+  started_at timestamptz;
+  sample_index integer;
+BEGIN
+  FOR sample_index IN 1..50 LOOP
+    started_at := clock_timestamp();
+    PERFORM count(*) FROM pass9_admin_list_probe;
+    INSERT INTO pass9_probe_timings (probe, elapsed_ms)
+    VALUES ('admin_list', EXTRACT(EPOCH FROM (clock_timestamp() - started_at)) * 1000.0);
+
+    started_at := clock_timestamp();
+    PERFORM count(*) FROM pass9_detail_probe;
+    INSERT INTO pass9_probe_timings (probe, elapsed_ms)
+    VALUES ('detail_lookup', EXTRACT(EPOCH FROM (clock_timestamp() - started_at)) * 1000.0);
+  END LOOP;
+END
+$$;
+
+SELECT
+  probe,
+  count(*) AS samples,
+  round((percentile_cont(0.50) WITHIN GROUP (ORDER BY elapsed_ms))::numeric, 3) AS p50_ms,
+  round((percentile_cont(0.95) WITHIN GROUP (ORDER BY elapsed_ms))::numeric, 3) AS p95_ms,
+  round(max(elapsed_ms)::numeric, 3) AS max_ms
+FROM pass9_probe_timings
+GROUP BY probe
+ORDER BY probe;
 
 ROLLBACK;
