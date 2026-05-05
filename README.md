@@ -7,9 +7,12 @@ and future backend tools do not live inside the game runtime checkout.
 ## Security And Privacy Baseline
 
 This service is account-facing, so it must follow the root
-`docs/security-privacy.md` precedent before any real customer use. The current
-local account flow is a development scaffold only until deployment secrets,
-rate limits, email delivery, and production authorization policy are reviewed.
+`docs/security-privacy.md` precedent before any real customer use. The core
+account, ticket, role, Warden, rate-limit, data-key, and lifecycle safeguards
+now default toward production-safe behavior, but this is not a deploy-by-default
+artifact. A production deployment still requires non-development secrets,
+HTTPS, reviewed email delivery, protected metrics, backups and restore proof,
+and the deployment checklist in `docs/deployment-checklist.md`.
 
 - Store the smallest account record possible.
 - Prefer pseudonymous subject IDs over reusable public identifiers.
@@ -40,6 +43,11 @@ rate limits, email delivery, and production authorization policy are reviewed.
 
 See [`docs/data-manifest.md`](docs/data-manifest.md) for the current stored data
 contract.
+
+Operator-facing security procedures live in
+[`docs/security-runbook.md`](docs/security-runbook.md). Deployment gating lives
+in [`docs/deployment-checklist.md`](docs/deployment-checklist.md). API rollout
+notes live in [`docs/api-compatibility.md`](docs/api-compatibility.md).
 
 ## Services
 
