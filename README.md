@@ -146,6 +146,54 @@ variants are selectable only when the signed backend policy and platform gates
 permit them; otherwise the service demotes to interpreter, quickened,
 superinstruction, AOT, cathedral-inflated, or observation-only families.
 
+## Production Readiness Summary
+
+The production default is least privilege. Public self-registration creates the
+account, credential, profile, and verification rows only; it does not grant
+`local_operator` or any editor/Warden/admin capability. Real role assignment
+uses the admin-only role endpoints and requires `admin_users_write`.
+
+The loopback-only development role escape hatch is intentionally hard to enable:
+`FUN_BACKEND_REGISTRATION_DEFAULT_ROLE=local_operator_dev_only` or
+`FUN_BACKEND_AUTO_GRANT_LOCAL_OPERATOR=true` requires
+`FUN_BACKEND_DEV_MODE=true`, loopback `FUN_BACKEND_ADDR`, and loopback
+`FUN_BACKEND_PUBLIC_BASE_URL`. Unsafe combinations fail startup and must never
+be used for public traffic.
+
+Production deployments must provide at least these settings from a secret
+manager or deployment secret store:
+
+- `FUN_BACKEND_ADDR` and an HTTPS `FUN_BACKEND_PUBLIC_BASE_URL`.
+- `DATABASE_URL` plus tuned PostgreSQL pool settings.
+- `FUN_BACKEND_TOKEN_HASH_KEY_BASE64`.
+- `FUN_BACKEND_EMAIL_LOOKUP_KEY_BASE64`.
+- `FUN_BACKEND_WARDEN_ROOT_KEY_BASE64`.
+- `FUN_BACKEND_ACTIVE_DATA_KEY_ID`.
+- One or more `FUN_BACKEND_DATA_KEY_<KEY_ID>_BASE64` values, including the
+  active key and any old keys still needed for decryption.
+- `FUN_BACKEND_RATE_LIMITER_BACKEND=postgres` unless a future distributed
+  backend is added and selected explicitly.
+- Retention windows and request body limits appropriate for the deployment.
+
+Development-only settings are clearly named and fail closed where possible:
+`FUN_BACKEND_DEV_RETURN_VERIFICATION_TOKEN`,
+`FUN_BACKEND_AUTO_GRANT_LOCAL_OPERATOR`,
+`FUN_BACKEND_REGISTRATION_DEFAULT_ROLE=local_operator_dev_only`,
+`FUN_BACKEND_RATE_LIMITER_BACKEND=in_memory`, and
+`FUN_BACKEND_ALLOW_IN_MEMORY_RATE_LIMITER=true`.
+
+Data-key rotation is online-compatible when old and new key material are loaded
+together. Set the new active key, keep old keys loaded, run
+`rotate-data-keys --dry-run`, then run the rotation command before retiring old
+key material. HMAC lookup secret rotation is not online-compatible yet; see the
+security runbook for the forced-session-revocation maintenance path.
+
+The local Compose database uses `postgres:16-alpine`, not `postgres:latest`.
+It is a local development dependency, not a production deployment recipe.
+Dependabot covers Cargo, npm, Docker, and GitHub Actions; CI runs dependency
+review, RustSec/cargo-deny checks, clippy, tests, SQLx preparation, frontend
+audit/build, and gitleaks.
+
 ## Development
 
 Local PostgreSQL is provided by Docker Compose:
