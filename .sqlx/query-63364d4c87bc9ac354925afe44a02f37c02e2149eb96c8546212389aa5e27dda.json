@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE idempotency_records\n            SET response = $4,\n                completed_at = now()\n            WHERE actor_account_id = $1\n              AND action = $2\n              AND idempotency_key = $3\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "63364d4c87bc9ac354925afe44a02f37c02e2149eb96c8546212389aa5e27dda"
+}

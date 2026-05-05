@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT\n          t.id AS \"ticket_id!\",\n          t.account_id AS \"account_id!\",\n          a.subject_id AS \"subject_id!\",\n          t.revoked_at\n        FROM auth_tickets t\n        JOIN accounts a ON a.id = t.account_id\n        WHERE t.ticket_hash = $1\n          AND a.deleted_at IS NULL\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ticket_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "account_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "subject_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 3,
+        "name": "revoked_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "c38652644d95615e533a643fe79023b730bac480a59b8a348e9636f16d87e865"
+}

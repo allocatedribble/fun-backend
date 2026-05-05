@@ -16,6 +16,7 @@ use crate::{
     error::{BackendError, render_result},
     history::{SessionRevokedV1, TicketIssuedV1, TicketRevokedV1, append_account_history},
     http::state_from_depot,
+    idempotency::{self, IdempotencyDecision},
     model::{
         AccountEventKind, AccountStatus, ActorRoleSummary, AuthAudience, AuthCapability,
         BackendAuthTicket, CapabilityDiscoveryResponse, CapabilityDisplaySummary,
@@ -71,6 +72,13 @@ struct ActiveTicket {
     ticket_id: Uuid,
     profile: ProfileRecord,
     expires_at: OffsetDateTime,
+}
+
+struct LogoutSession {
+    session_id: Uuid,
+    account_id: Uuid,
+    profile: ProfileRecord,
+    revoked: bool,
 }
 
 #[handler]
@@ -133,7 +141,13 @@ pub async fn revoke_ticket(depot: &Depot, req: &mut Request, res: &mut Response)
             "Could not parse ticket revoke request.",
         )
         .await?;
-        revoke_ticket_inner(state, &client, SecretString::from(payload.ticket)).await
+        revoke_ticket_inner(
+            state,
+            &client,
+            SecretString::from(payload.ticket),
+            Some(req),
+        )
+        .await
     }
     .await;
     render_result(res, result);
@@ -152,7 +166,7 @@ pub async fn logout(depot: &Depot, req: &mut Request, res: &mut Response) {
             Some(token) => SecretString::from(token),
             None => bearer_token(req)?,
         };
-        logout_inner(state, &token).await
+        logout_inner(state, &token, Some(req)).await
     }
     .await;
     render_result(res, result);
@@ -467,6 +481,61 @@ async fn verify_ticket_inner(
     })
 }
 
+async fn load_session_for_logout(
+    state: &AppState,
+    session_hash: &[u8; 32],
+    allow_revoked: bool,
+) -> Result<LogoutSession, BackendError> {
+    let row = sqlx::query!(
+        r#"
+        SELECT
+          s.id AS "session_id!",
+          s.account_id AS "account_id!",
+          s.revoked_at,
+          a.subject_id AS "subject_id!",
+          p.display_name AS "display_name!",
+          p.handle AS "handle!",
+          p.avatar_seed AS "avatar_seed!",
+          (a.email_verified_at IS NOT NULL) AS "email_verified!"
+        FROM sessions s
+        JOIN accounts a ON a.id = s.account_id
+        JOIN account_profiles p ON p.account_id = a.id
+        WHERE s.session_token_hash = $1
+          AND s.expires_at > now()
+          AND a.deleted_at IS NULL
+        "#,
+        session_hash.as_slice()
+    )
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(row) = row else {
+        return Err(BackendError::unauthorized(
+            "session_required",
+            "A valid account session is required.",
+        ));
+    };
+    let revoked = row.revoked_at.is_some();
+    if revoked && !allow_revoked {
+        return Err(BackendError::unauthorized(
+            "session_required",
+            "A valid account session is required.",
+        ));
+    }
+    Ok(LogoutSession {
+        session_id: row.session_id,
+        account_id: row.account_id,
+        revoked,
+        profile: ProfileRecord {
+            account_id: row.account_id,
+            subject_id: row.subject_id,
+            display_name: row.display_name,
+            handle: row.handle,
+            avatar_seed: row.avatar_seed,
+            email_verified: row.email_verified,
+        },
+    })
+}
+
 async fn load_active_ticket(
     state: &AppState,
     ticket: &SecretString,
@@ -535,6 +604,7 @@ async fn revoke_ticket_inner(
     state: &AppState,
     client: &ClientIdentity,
     ticket: SecretString,
+    req: Option<&Request>,
 ) -> Result<serde_json::Value, BackendError> {
     let ticket_hash = state.token_hasher.hash_secret(&ticket)?;
     let client_subnet_hash = client.source_subnet_hash(&state.abuse_hasher)?;
@@ -563,11 +633,11 @@ async fn revoke_ticket_inner(
         SELECT
           t.id AS "ticket_id!",
           t.account_id AS "account_id!",
-          a.subject_id AS "subject_id!"
+          a.subject_id AS "subject_id!",
+          t.revoked_at
         FROM auth_tickets t
         JOIN accounts a ON a.id = t.account_id
         WHERE t.ticket_hash = $1
-          AND t.revoked_at IS NULL
           AND a.deleted_at IS NULL
         "#,
         ticket_hash.as_slice()
@@ -580,75 +650,137 @@ async fn revoke_ticket_inner(
             "Ticket is not active.",
         ));
     };
-    let mut tx = state.pool.begin().await?;
-    sqlx::query!(
-        r#"
-        UPDATE auth_tickets
-        SET revoked_at = now()
-        WHERE id = $1 AND revoked_at IS NULL
-        "#,
-        row.ticket_id
-    )
-    .execute(&mut *tx)
-    .await?;
-    append_account_history(
-        &mut tx,
-        &state.crypto,
-        row.account_id,
-        AccountEventKind::TicketRevoked,
-        &TicketRevokedV1 {
-            schema_version: 1,
-            ticket_id: row.ticket_id,
-        },
-        Some(row.subject_id),
-        None,
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(serde_json::json!({ "revoked": true }))
+    let idempotency = match req {
+        Some(req) => Some(
+            idempotency::reserve(
+                state,
+                req,
+                row.account_id,
+                format!("auth.revoke_ticket:{}", row.ticket_id),
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let reservation = match idempotency {
+        Some(IdempotencyDecision::Replay(response)) => return Ok(response),
+        Some(IdempotencyDecision::Reserved(reservation)) => reservation,
+        None => None,
+    };
+    if row.revoked_at.is_some() {
+        if let Some(reservation) = reservation.as_ref() {
+            reservation.abandon(state).await?;
+        }
+        return Err(BackendError::unauthorized(
+            "ticket_expired",
+            "Ticket is not active.",
+        ));
+    }
+    let mutation = async {
+        let mut tx = state.pool.begin().await?;
+        sqlx::query!(
+            r#"
+            UPDATE auth_tickets
+            SET revoked_at = now()
+            WHERE id = $1 AND revoked_at IS NULL
+            "#,
+            row.ticket_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        append_account_history(
+            &mut tx,
+            &state.crypto,
+            row.account_id,
+            AccountEventKind::TicketRevoked,
+            &TicketRevokedV1 {
+                schema_version: 1,
+                ticket_id: row.ticket_id,
+            },
+            Some(row.subject_id),
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(serde_json::json!({ "revoked": true }))
+    }
+    .await;
+    idempotency::complete_or_abandon(state, reservation.as_ref(), mutation).await
 }
 
 async fn logout_inner(
     state: &AppState,
     session_token: &SecretString,
+    req: Option<&Request>,
 ) -> Result<serde_json::Value, BackendError> {
-    let session = load_active_session(state, session_token).await?;
-    let mut tx = state.pool.begin().await?;
-    sqlx::query!(
-        r#"
+    let session_hash = state.token_hasher.hash_secret(session_token)?;
+    let session = load_session_for_logout(state, &session_hash, req.is_some()).await?;
+    let idempotency = match req {
+        Some(req) => Some(
+            idempotency::reserve(
+                state,
+                req,
+                session.account_id,
+                format!("auth.logout:{}", session.session_id),
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let reservation = match idempotency {
+        Some(IdempotencyDecision::Replay(response)) => return Ok(response),
+        Some(IdempotencyDecision::Reserved(reservation)) => reservation,
+        None => None,
+    };
+    if session.revoked {
+        if let Some(reservation) = reservation.as_ref() {
+            reservation.abandon(state).await?;
+        }
+        return Err(BackendError::unauthorized(
+            "session_required",
+            "A valid account session is required.",
+        ));
+    }
+    let mutation = async {
+        let mut tx = state.pool.begin().await?;
+        sqlx::query!(
+            r#"
         UPDATE sessions
         SET revoked_at = now()
         WHERE id = $1 AND revoked_at IS NULL
         "#,
-        session.session_id
-    )
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query!(
-        r#"
+            session.session_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query!(
+            r#"
         UPDATE auth_tickets
         SET revoked_at = now()
         WHERE session_id = $1 AND revoked_at IS NULL
         "#,
-        session.session_id
-    )
-    .execute(&mut *tx)
-    .await?;
-    append_account_history(
-        &mut tx,
-        &state.crypto,
-        session.account_id,
-        AccountEventKind::SessionRevoked,
-        &SessionRevokedV1 {
-            schema_version: 1,
-            session_id: session.session_id,
-        },
-        Some(session.profile.subject_id),
-        None,
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(serde_json::json!({ "revoked": true }))
+            session.session_id
+        )
+        .execute(&mut *tx)
+        .await?;
+        append_account_history(
+            &mut tx,
+            &state.crypto,
+            session.account_id,
+            AccountEventKind::SessionRevoked,
+            &SessionRevokedV1 {
+                schema_version: 1,
+                session_id: session.session_id,
+            },
+            Some(session.profile.subject_id),
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(serde_json::json!({ "revoked": true }))
+    }
+    .await;
+    idempotency::complete_or_abandon(state, reservation.as_ref(), mutation).await
 }
 
 async fn authenticate_bearer(
@@ -900,7 +1032,7 @@ mod tests {
                 .active
         );
 
-        logout_inner(&state, &session_token).await?;
+        logout_inner(&state, &session_token, None).await?;
 
         let verification = verify_ticket(&state, &ticket, AuthAudience::FunBackend).await?;
 

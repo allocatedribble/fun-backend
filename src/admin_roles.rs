@@ -10,7 +10,9 @@ use crate::{
     },
     error::{BackendError, render_result},
     http::state_from_depot,
+    idempotency::{self, IdempotencyDecision},
     model::AuthCapability,
+    observability::request_id,
     request_body::parse_json_limited,
     state::AppState,
     warden::{
@@ -32,6 +34,15 @@ struct RoleMutationResponse {
     tickets_revoked: u64,
 }
 
+struct RoleAuditInput {
+    target_account_id: Uuid,
+    role: AssignableRole,
+    action: &'static str,
+    changed: bool,
+    tickets_revoked: u64,
+    request_id: Option<Uuid>,
+}
+
 #[handler]
 pub async fn grant_user_role(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
@@ -46,7 +57,26 @@ pub async fn grant_user_role(depot: &Depot, req: &mut Request, res: &mut Respons
         )
         .await?;
         let role = AssignableRole::parse_wire(payload.role.as_str())?;
-        grant_user_role_inner(state, &actor, subject_id, role).await
+        let idempotency = idempotency::reserve(
+            state,
+            req,
+            actor.account_id,
+            format!("admin.role_grant:{subject_id}:{}", role.as_str()),
+        )
+        .await?;
+        let reservation = match idempotency {
+            IdempotencyDecision::Replay(response) => return Ok(response),
+            IdempotencyDecision::Reserved(reservation) => reservation,
+        };
+        let result = grant_user_role_inner(
+            state,
+            &actor,
+            subject_id,
+            role,
+            request_id(req).map(|id| id.as_uuid()),
+        )
+        .await;
+        idempotency::complete_or_abandon(state, reservation.as_ref(), result).await
     }
     .await;
     render_result(res, result);
@@ -62,7 +92,26 @@ pub async fn revoke_user_role(depot: &Depot, req: &mut Request, res: &mut Respon
             .param::<String>("role_name")
             .ok_or_else(|| BackendError::bad_request("invalid_role", "Missing role identifier."))?;
         let role = AssignableRole::parse_wire(role_name.as_str())?;
-        revoke_user_role_inner(state, &actor, subject_id, role).await
+        let idempotency = idempotency::reserve(
+            state,
+            req,
+            actor.account_id,
+            format!("admin.role_revoke:{subject_id}:{}", role.as_str()),
+        )
+        .await?;
+        let reservation = match idempotency {
+            IdempotencyDecision::Replay(response) => return Ok(response),
+            IdempotencyDecision::Reserved(reservation) => reservation,
+        };
+        let result = revoke_user_role_inner(
+            state,
+            &actor,
+            subject_id,
+            role,
+            request_id(req).map(|id| id.as_uuid()),
+        )
+        .await;
+        idempotency::complete_or_abandon(state, reservation.as_ref(), result).await
     }
     .await;
     render_result(res, result);
@@ -73,6 +122,7 @@ async fn grant_user_role_inner(
     actor: &AuthorizedBackendActor,
     subject_id: Uuid,
     role: AssignableRole,
+    request_id: Option<Uuid>,
 ) -> Result<RoleMutationResponse, BackendError> {
     ensure_role_admin(actor)?;
     let account_id = load_account_id_by_subject(state, subject_id).await?;
@@ -84,11 +134,14 @@ async fn grant_user_role_inner(
     audit_role_mutation(
         state,
         actor,
-        account_id,
-        role,
-        "grant_account_role",
-        changed,
-        tickets_revoked,
+        RoleAuditInput {
+            target_account_id: account_id,
+            role,
+            action: "grant_account_role",
+            changed,
+            tickets_revoked,
+            request_id,
+        },
     )
     .await?;
     Ok(RoleMutationResponse {
@@ -104,6 +157,7 @@ async fn revoke_user_role_inner(
     actor: &AuthorizedBackendActor,
     subject_id: Uuid,
     role: AssignableRole,
+    request_id: Option<Uuid>,
 ) -> Result<RoleMutationResponse, BackendError> {
     ensure_role_admin(actor)?;
     let account_id = load_account_id_by_subject(state, subject_id).await?;
@@ -115,11 +169,14 @@ async fn revoke_user_role_inner(
     audit_role_mutation(
         state,
         actor,
-        account_id,
-        role,
-        "revoke_account_role",
-        changed,
-        tickets_revoked,
+        RoleAuditInput {
+            target_account_id: account_id,
+            role,
+            action: "revoke_account_role",
+            changed,
+            tickets_revoked,
+            request_id,
+        },
     )
     .await?;
     Ok(RoleMutationResponse {
@@ -186,26 +243,22 @@ async fn revoke_active_tickets_if_role_changed(
 async fn audit_role_mutation(
     state: &AppState,
     actor: &AuthorizedBackendActor,
-    target_account_id: Uuid,
-    role: AssignableRole,
-    action: &'static str,
-    changed: bool,
-    tickets_revoked: u64,
+    input: RoleAuditInput,
 ) -> Result<(), BackendError> {
     insert_admin_audit_event(
         state,
         AdminAuditEventInput {
             actor_account_id: actor.account_id,
-            action,
-            target_account_id: Some(target_account_id),
+            action: input.action,
+            target_account_id: Some(input.target_account_id),
             target_device_subject_id: None,
             target_artifact_id: None,
-            request_id: None,
+            request_id: input.request_id,
             metadata: json!({
                 "schema_version": 1,
-                "role": role.as_str(),
-                "changed": changed,
-                "tickets_revoked": tickets_revoked,
+                "role": input.role.as_str(),
+                "changed": input.changed,
+                "tickets_revoked": input.tickets_revoked,
             }),
         },
     )
@@ -214,12 +267,14 @@ async fn audit_role_mutation(
 
 #[cfg(test)]
 mod tests {
+    use salvo::test::TestClient;
     use sqlx::PgPool;
     use uuid::Uuid;
 
     use crate::{
         authorization::{self, AuthorizedBackendActor, BackendAuthKind},
         config::RegistrationDefaultRole,
+        idempotency::{self, IdempotencyDecision},
         model::{AuthAudience, AuthCapability},
         test_support,
     };
@@ -234,6 +289,8 @@ mod tests {
             handle: "test_operator".to_owned(),
             capabilities,
             auth_kind: BackendAuthKind::Session,
+            ticket_id: None,
+            ticket_issued_at: None,
         }
     }
 
@@ -282,6 +339,7 @@ mod tests {
             &actor,
             target_subject_id,
             AssignableRole::LocalOperator,
+            None,
         )
         .await?;
 
@@ -303,6 +361,7 @@ mod tests {
             &actor,
             target_subject_id,
             AssignableRole::LocalOperator,
+            None,
         )
         .await?;
 
@@ -349,6 +408,7 @@ mod tests {
             &actor,
             target_subject_id,
             AssignableRole::LocalOperator,
+            None,
         )
         .await
         .expect_err("non-admin role mutation must fail");
@@ -368,6 +428,62 @@ mod tests {
         Ok(())
     }
 
+    #[sqlx::test(migrations = "./migrations")]
+    async fn duplicate_role_mutation_idempotency_key_replays_without_new_audit(
+        pool: PgPool,
+    ) -> Result<(), crate::error::BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let actor_subject_id = Uuid::new_v4();
+        let actor_account_id = insert_active_account(&state.pool, actor_subject_id, 71).await?;
+        let target_subject_id = Uuid::new_v4();
+        let target_account_id = insert_active_account(&state.pool, target_subject_id, 81).await?;
+        let actor = actor_with_account(
+            actor_account_id,
+            actor_subject_id,
+            vec![AuthCapability::AdminUsersWrite],
+        );
+        let req = TestClient::post("http://127.0.0.1/api/admin/users/subject/roles")
+            .add_header("idempotency-key", "role-grant-1", true)
+            .build();
+        let action = format!(
+            "admin.role_grant:{target_subject_id}:{}",
+            AssignableRole::LocalOperator.as_str()
+        );
+        let first = idempotency::reserve(&state, &req, actor.account_id, action.clone()).await?;
+        let reservation = match first {
+            IdempotencyDecision::Reserved(Some(reservation)) => reservation,
+            _ => panic!("first idempotency key use should reserve"),
+        };
+        let response = grant_user_role_inner(
+            &state,
+            &actor,
+            target_subject_id,
+            AssignableRole::LocalOperator,
+            None,
+        )
+        .await?;
+        reservation.complete(&state, &response).await?;
+
+        let replay = idempotency::reserve(&state, &req, actor.account_id, action).await?;
+
+        assert!(matches!(replay, IdempotencyDecision::Replay(_)));
+        let audit_count = sqlx::query_scalar!(
+            r#"
+            SELECT count(*)::bigint AS "count!"
+            FROM warden_admin_audit_events
+            WHERE actor_account_id = $1
+              AND target_account_id = $2
+              AND action = 'grant_account_role'
+            "#,
+            actor_account_id,
+            target_account_id
+        )
+        .fetch_one(&state.pool)
+        .await?;
+        assert_eq!(audit_count, 1);
+        Ok(())
+    }
+
     fn actor_with_account(
         account_id: Uuid,
         subject_id: Uuid,
@@ -380,6 +496,8 @@ mod tests {
             handle: "test_operator".to_owned(),
             capabilities,
             auth_kind: BackendAuthKind::Session,
+            ticket_id: None,
+            ticket_issued_at: None,
         }
     }
 

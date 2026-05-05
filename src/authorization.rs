@@ -4,6 +4,7 @@ use salvo::Request;
 use secrecy::SecretString;
 use serde::Serialize;
 use sqlx::{PgPool, Postgres, Transaction};
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::{
@@ -93,7 +94,11 @@ pub struct AuthorizedBackendActor {
     pub handle: String,
     pub capabilities: Vec<AuthCapability>,
     pub auth_kind: BackendAuthKind,
+    pub ticket_id: Option<Uuid>,
+    pub ticket_issued_at: Option<OffsetDateTime>,
 }
+
+const FRESH_DANGEROUS_TICKET_MAX_AGE: Duration = Duration::minutes(5);
 
 pub async fn seed_default_roles(pool: &PgPool) -> Result<(), BackendError> {
     seed_role(pool, VIEWER_ROLE, &[]).await?;
@@ -478,6 +483,16 @@ pub async fn require_backend_capability(
     ))
 }
 
+pub async fn require_fresh_backend_ticket_capability(
+    state: &AppState,
+    req: &mut Request,
+    capability: AuthCapability,
+) -> Result<AuthorizedBackendActor, BackendError> {
+    let actor = require_backend_capability(state, req, capability).await?;
+    ensure_fresh_ticket_for_capability(&actor, capability, OffsetDateTime::now_utc())?;
+    Ok(actor)
+}
+
 async fn load_backend_actor_from_session(
     state: &AppState,
     token: &SecretString,
@@ -520,6 +535,8 @@ async fn load_backend_actor_from_session(
         handle: row.handle,
         capabilities: backend_allowed_capabilities(capabilities),
         auth_kind: BackendAuthKind::Session,
+        ticket_id: None,
+        ticket_issued_at: None,
     }))
 }
 
@@ -533,6 +550,7 @@ async fn load_backend_actor_from_ticket(
         SELECT
           t.id AS "ticket_id!",
           t.account_id AS "account_id!",
+          t.created_at AS "created_at!",
           a.subject_id AS "subject_id!",
           p.display_name AS "display_name!",
           p.handle AS "handle!"
@@ -561,6 +579,8 @@ async fn load_backend_actor_from_ticket(
         handle: row.handle,
         capabilities: backend_allowed_capabilities(capabilities),
         auth_kind: BackendAuthKind::FunBackendTicket,
+        ticket_id: Some(row.ticket_id),
+        ticket_issued_at: Some(row.created_at),
     }))
 }
 
@@ -584,6 +604,38 @@ async fn load_ticket_capabilities(
 
 fn backend_allowed_capabilities(capabilities: Vec<AuthCapability>) -> Vec<AuthCapability> {
     effective_capabilities_for_audience(&capabilities, AuthAudience::FunBackend)
+}
+
+fn ensure_fresh_ticket_for_capability(
+    actor: &AuthorizedBackendActor,
+    capability: AuthCapability,
+    now: OffsetDateTime,
+) -> Result<(), BackendError> {
+    if actor.auth_kind != BackendAuthKind::FunBackendTicket {
+        return Err(BackendError::forbidden(
+            "fresh_ticket_required",
+            "This action requires a fresh scoped backend ticket.",
+        ));
+    }
+    let Some(issued_at) = actor.ticket_issued_at else {
+        return Err(BackendError::forbidden(
+            "fresh_ticket_required",
+            "This action requires a fresh scoped backend ticket.",
+        ));
+    };
+    if issued_at < now - FRESH_DANGEROUS_TICKET_MAX_AGE {
+        return Err(BackendError::forbidden(
+            "fresh_ticket_required",
+            "This action requires a fresh scoped backend ticket.",
+        ));
+    }
+    if actor.capabilities.len() != 1 || actor.capabilities.first() != Some(&capability) {
+        return Err(BackendError::forbidden(
+            "narrow_ticket_required",
+            "This action requires a narrow scoped backend ticket.",
+        ));
+    }
+    Ok(())
 }
 
 async fn audit_denied_backend_capability(
@@ -650,6 +702,7 @@ fn bearer_token(req: &Request) -> Result<SecretString, BackendError> {
 #[cfg(test)]
 mod tests {
     use salvo::test::TestClient;
+    use time::{Duration, OffsetDateTime};
     use uuid::Uuid;
 
     use crate::{
@@ -662,8 +715,25 @@ mod tests {
     use super::{
         AuthorizedBackendActor, BackendAuthKind, audience_allows_profile_only,
         audit_denied_backend_capability, capability_allowed_for_audience,
-        resolve_ticket_capabilities_from_grants,
+        ensure_fresh_ticket_for_capability, resolve_ticket_capabilities_from_grants,
     };
+
+    fn actor_for_step_up(
+        auth_kind: BackendAuthKind,
+        capabilities: Vec<AuthCapability>,
+        issued_at: Option<OffsetDateTime>,
+    ) -> AuthorizedBackendActor {
+        AuthorizedBackendActor {
+            account_id: Uuid::new_v4(),
+            subject_id: Uuid::new_v4(),
+            display_name: "Step Up".to_owned(),
+            handle: "step_up".to_owned(),
+            capabilities,
+            auth_kind,
+            ticket_id: Some(Uuid::new_v4()),
+            ticket_issued_at: issued_at,
+        }
+    }
 
     #[test]
     fn audience_policy_is_explicit() {
@@ -765,6 +835,64 @@ mod tests {
         assert_eq!(error.code(), "capability_denied");
     }
 
+    #[test]
+    fn dangerous_warden_action_requires_fresh_narrow_ticket() {
+        let now = OffsetDateTime::now_utc();
+        let fresh = actor_for_step_up(
+            BackendAuthKind::FunBackendTicket,
+            vec![AuthCapability::WardenBlock],
+            Some(now),
+        );
+        let session = actor_for_step_up(
+            BackendAuthKind::Session,
+            vec![AuthCapability::WardenBlock],
+            None,
+        );
+        let stale = actor_for_step_up(
+            BackendAuthKind::FunBackendTicket,
+            vec![AuthCapability::WardenBlock],
+            Some(now - Duration::minutes(6)),
+        );
+        let broad = actor_for_step_up(
+            BackendAuthKind::FunBackendTicket,
+            vec![AuthCapability::AdminUsersWrite, AuthCapability::WardenBlock],
+            Some(now),
+        );
+        let admin_only = actor_for_step_up(
+            BackendAuthKind::FunBackendTicket,
+            vec![AuthCapability::AdminUsersWrite],
+            Some(now),
+        );
+
+        assert!(
+            ensure_fresh_ticket_for_capability(&fresh, AuthCapability::WardenBlock, now).is_ok()
+        );
+        assert_eq!(
+            ensure_fresh_ticket_for_capability(&session, AuthCapability::WardenBlock, now)
+                .unwrap_err()
+                .code(),
+            "fresh_ticket_required"
+        );
+        assert_eq!(
+            ensure_fresh_ticket_for_capability(&stale, AuthCapability::WardenBlock, now)
+                .unwrap_err()
+                .code(),
+            "fresh_ticket_required"
+        );
+        assert_eq!(
+            ensure_fresh_ticket_for_capability(&broad, AuthCapability::WardenBlock, now)
+                .unwrap_err()
+                .code(),
+            "narrow_ticket_required"
+        );
+        assert_eq!(
+            ensure_fresh_ticket_for_capability(&admin_only, AuthCapability::WardenBlock, now)
+                .unwrap_err()
+                .code(),
+            "narrow_ticket_required"
+        );
+    }
+
     #[sqlx::test(migrations = "./migrations")]
     async fn denied_capability_audit_includes_request_context(pool: sqlx::PgPool) {
         let state = test_support::app_state(pool, RegistrationDefaultRole::None, false)
@@ -802,6 +930,8 @@ mod tests {
             handle: "denied_capability".to_owned(),
             auth_kind: BackendAuthKind::FunBackendTicket,
             capabilities: vec![AuthCapability::WardenRead],
+            ticket_id: Some(Uuid::new_v4()),
+            ticket_issued_at: Some(OffsetDateTime::now_utc()),
         };
         let expected_request_id = Uuid::new_v4();
         let mut req = TestClient::post(

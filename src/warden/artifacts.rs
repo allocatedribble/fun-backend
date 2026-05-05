@@ -13,7 +13,9 @@ use crate::{
     config::artifact_base64_wire_bytes,
     error::{BackendError, render_result},
     http::state_from_depot,
+    idempotency::{self, IdempotencyDecision},
     model::AuthCapability,
+    observability::request_id,
     rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, ClientIdentity, labeled_discriminator},
     request_body::parse_json_limited,
     state::AppState,
@@ -84,6 +86,18 @@ pub async fn upload_artifact(depot: &Depot, req: &mut Request, res: &mut Respons
         let client = state.rate_limiter.client_identity(req);
         let actor =
             require_backend_capability(state, req, AuthCapability::WardenArtifactUpload).await?;
+        let idempotency = idempotency::reserve(
+            state,
+            req,
+            actor.account_id,
+            "warden.upload_artifact".to_owned(),
+        )
+        .await?;
+        let reservation = match idempotency {
+            IdempotencyDecision::Replay(response) => return Ok(response),
+            IdempotencyDecision::Reserved(reservation) => reservation,
+        };
+        let audit_request_id = request_id(req).map(|id| id.as_uuid());
         let body = parse_json_limited::<ArtifactUploadBody>(
             req,
             state
@@ -94,7 +108,8 @@ pub async fn upload_artifact(depot: &Depot, req: &mut Request, res: &mut Respons
             "Could not parse Warden artifact upload.",
         )
         .await?;
-        upload_artifact_inner(state, &client, &actor, body).await
+        let result = upload_artifact_inner(state, &client, &actor, body, audit_request_id).await;
+        idempotency::complete_or_abandon(state, reservation.as_ref(), result).await
     }
     .await;
     render_result(res, result);
@@ -105,6 +120,7 @@ async fn upload_artifact_inner(
     client: &ClientIdentity,
     actor: &AuthorizedBackendActor,
     body: ArtifactUploadBody,
+    request_id: Option<Uuid>,
 ) -> Result<ArtifactUploadResponse, BackendError> {
     validate_artifact_type(&body.artifact_type)?;
     let bytes =
@@ -171,7 +187,7 @@ async fn upload_artifact_inner(
             target_account_id: None,
             target_device_subject_id: None,
             target_artifact_id: Some(artifact_id),
-            request_id: Some(artifact_id),
+            request_id,
             metadata: json!({
                 "schema_version": 1,
                 "artifact_type": body.artifact_type,
@@ -461,11 +477,13 @@ mod tests {
             handle: "artifact_admin".to_owned(),
             capabilities: vec![AuthCapability::WardenArtifactUpload],
             auth_kind: BackendAuthKind::Session,
+            ticket_id: None,
+            ticket_issued_at: None,
         };
         let body = artifact_body(b"MZlocal");
 
         let response =
-            upload_artifact_inner(&state, &ClientIdentity::loopback(), &actor, body).await?;
+            upload_artifact_inner(&state, &ClientIdentity::loopback(), &actor, body, None).await?;
 
         assert_eq!(response.byte_len, 7);
         assert_eq!(response.status, "uploaded");

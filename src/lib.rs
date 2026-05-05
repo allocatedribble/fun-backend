@@ -9,6 +9,7 @@ pub mod error;
 mod frontend;
 mod history;
 mod http;
+mod idempotency;
 mod metadata;
 pub mod model;
 mod observability;

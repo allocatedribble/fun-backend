@@ -100,6 +100,21 @@ requests, `warden_artifact_upload` for artifact workflows, `warden_block` for
 device blocks, and `admin_users_write` for account edits. It must not probe
 broader backend capability sets until one succeeds.
 
+Dangerous Warden admin mutations require a fresh, narrow backend ticket instead
+of a broad browsing ticket. Account block, device-subject block, and
+device-subject unblock require a `fun_backend` ticket issued within five
+minutes whose only backend capability is `warden_block`; `admin_users_write`
+cannot substitute for Warden blocking authority. These routes accept an
+optional `Idempotency-Key` header, as do Warden artifact upload, ticket/session
+revocation, and role grant/revoke routes. Idempotency records are keyed by
+actor account, action/route target, and key, and completed retries replay the
+first JSON response rather than creating duplicate block, artifact, role, or
+audit rows. Warden admin requests use structured reason codes:
+`compromised_device`, `suspicious_attestation`, `manual_review`,
+`policy_violation`, and `false_positive_reversal`; optional notes are
+length-limited and audit rows store the actor, request ID, reason code, and
+whether a note was present.
+
 The Warden variant endpoints are policy and catalog control-plane APIs. The
 backend refuses VM-equivalent unlocks unless the protected function has a stored
 equivalence certification, the variant strategy was issued through a signed

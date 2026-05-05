@@ -9,14 +9,16 @@ use uuid::Uuid;
 use crate::{
     error::{BackendError, render_result},
     http::state_from_depot,
+    idempotency::{self, IdempotencyDecision},
     model::AuthCapability,
+    observability::request_id,
     request_body::parse_json_limited,
     state::AppState,
     validation::validate_email,
     warden::{
         audit::{AdminAuditEventInput, insert_admin_audit_event},
         clamp_limit, parse_uuid, path_uuid,
-        policy::require_backend_capability,
+        policy::{require_backend_capability, require_fresh_backend_ticket_capability},
         repository::{
             WardenBlockReasonClass, block_warden_device_subject, unblock_warden_device_subject,
         },
@@ -148,7 +150,9 @@ struct WardenUserDetail {
 
 #[derive(Debug, Deserialize)]
 struct BlockAccountBody {
-    reason_class: String,
+    reason_code: Option<String>,
+    reason_class: Option<String>,
+    note: Option<String>,
     confirmation: String,
 }
 
@@ -601,7 +605,9 @@ pub async fn get_user(depot: &Depot, req: &mut Request, res: &mut Response) {
 pub async fn block_account(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
-        let actor = require_backend_capability(state, req, AuthCapability::AdminUsersWrite).await?;
+        let actor =
+            require_fresh_backend_ticket_capability(state, req, AuthCapability::WardenBlock)
+                .await?;
         let subject_id = path_uuid(req, "subject_id", "invalid_subject_id")?;
         let body = parse_json_limited::<BlockAccountBody>(
             req,
@@ -616,128 +622,153 @@ pub async fn block_account(depot: &Depot, req: &mut Request, res: &mut Response)
                 "Account block requires confirmation.",
             ));
         }
-        let reason_class = WardenBlockReasonClass::parse_wire(&body.reason_class)?;
-        let account = sqlx::query!(
-            r#"
-            SELECT id AS "id!"
-            FROM accounts
-            WHERE subject_id = $1
-              AND deleted_at IS NULL
-            "#,
-            subject_id
-        )
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| BackendError::bad_request("unknown_account", "Account was not found."))?;
-
-        let mut tx = state.pool.begin().await?;
-        sqlx::query!(
-            r#"
-            UPDATE accounts
-            SET status = 'warden_blocked'::account_status,
-                updated_at = now()
-            WHERE id = $1
-              AND deleted_at IS NULL
-            "#,
-            account.id
-        )
-        .execute(&mut *tx)
-        .await?;
-        let block_id = sqlx::query_scalar!(
-            r#"
-            INSERT INTO warden_blocks (
-              scope,
-              account_id,
-              reason_class,
-              created_by_account_id
-            )
-            VALUES ('account'::warden_block_scope, $1, $2, $3)
-            RETURNING id
-            "#,
-            account.id,
-            reason_class.as_str(),
-            actor.account_id
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        sqlx::query!(
-            r#"
-            INSERT INTO warden_flags (
-              account_id,
-              severity,
-              reason_class,
-              source,
-              summary,
-              created_by_account_id
-            )
-            VALUES (
-              $1,
-              'policy_blocking'::warden_flag_severity,
-              $2,
-              'admin_account_block',
-              'Account block applied by backend administrator.',
-              $3
-            )
-            "#,
-            account.id,
-            reason_class.as_str(),
-            actor.account_id
-        )
-        .execute(&mut *tx)
-        .await?;
-        let sessions_revoked = sqlx::query!(
-            r#"
-            UPDATE sessions
-            SET revoked_at = now()
-            WHERE account_id = $1
-              AND revoked_at IS NULL
-            "#,
-            account.id
-        )
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        let tickets_revoked = sqlx::query!(
-            r#"
-            UPDATE auth_tickets
-            SET revoked_at = now()
-            WHERE account_id = $1
-              AND revoked_at IS NULL
-            "#,
-            account.id
-        )
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        sqlx::query!(
-            r#"
-            INSERT INTO warden_admin_audit_events (
-              actor_account_id,
-              action,
-              target_account_id,
-              request_id,
-              metadata
-            )
-            VALUES ($1, 'block_account', $2, $3, $4)
-            "#,
+        let reason =
+            parse_admin_block_reason(body.reason_code.as_deref(), body.reason_class.as_deref())?;
+        if let Some(note) = body.note.as_deref() {
+            validate_optional_notes(note)?;
+        }
+        let idempotency = idempotency::reserve(
+            state,
+            req,
             actor.account_id,
-            account.id,
-            block_id,
-            json!({
-                "schema_version": 1,
-                "reason_class": reason_class.as_str(),
-                "sessions_revoked": sessions_revoked,
-                "tickets_revoked": tickets_revoked,
-            })
+            format!("warden.block_account:{subject_id}"),
         )
-        .execute(&mut *tx)
         .await?;
-        tx.commit().await?;
-        Ok(AccountBlockResponse {
-            block_id,
-            sessions_revoked,
-            tickets_revoked,
-        })
+        let reservation = match idempotency {
+            IdempotencyDecision::Replay(response) => return Ok(response),
+            IdempotencyDecision::Reserved(reservation) => reservation,
+        };
+        let audit_request_id = request_id(req).map(|id| id.as_uuid());
+        let mutation = async {
+            let account = sqlx::query!(
+                r#"
+                SELECT id AS "id!"
+                FROM accounts
+                WHERE subject_id = $1
+                  AND deleted_at IS NULL
+                "#,
+                subject_id
+            )
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| {
+                BackendError::bad_request("unknown_account", "Account was not found.")
+            })?;
+
+            let mut tx = state.pool.begin().await?;
+            sqlx::query!(
+                r#"
+                UPDATE accounts
+                SET status = 'warden_blocked'::account_status,
+                    updated_at = now()
+                WHERE id = $1
+                  AND deleted_at IS NULL
+                "#,
+                account.id
+            )
+            .execute(&mut *tx)
+            .await?;
+            let block_id = sqlx::query_scalar!(
+                r#"
+                INSERT INTO warden_blocks (
+                  scope,
+                  account_id,
+                  reason_class,
+                  created_by_account_id
+                )
+                VALUES ('account'::warden_block_scope, $1, $2, $3)
+                RETURNING id
+                "#,
+                account.id,
+                reason.class.as_str(),
+                actor.account_id
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            sqlx::query!(
+                r#"
+                INSERT INTO warden_flags (
+                  account_id,
+                  severity,
+                  reason_class,
+                  source,
+                  summary,
+                  created_by_account_id
+                )
+                VALUES (
+                  $1,
+                  'policy_blocking'::warden_flag_severity,
+                  $2,
+                  'admin_account_block',
+                  'Account block applied by backend administrator.',
+                  $3
+                )
+                "#,
+                account.id,
+                reason.class.as_str(),
+                actor.account_id
+            )
+            .execute(&mut *tx)
+            .await?;
+            let sessions_revoked = sqlx::query!(
+                r#"
+                UPDATE sessions
+                SET revoked_at = now()
+                WHERE account_id = $1
+                  AND revoked_at IS NULL
+                "#,
+                account.id
+            )
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            let tickets_revoked = sqlx::query!(
+                r#"
+                UPDATE auth_tickets
+                SET revoked_at = now()
+                WHERE account_id = $1
+                  AND revoked_at IS NULL
+                "#,
+                account.id
+            )
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            sqlx::query!(
+                r#"
+                INSERT INTO warden_admin_audit_events (
+                  actor_account_id,
+                  action,
+                  target_account_id,
+                  request_id,
+                  metadata
+                )
+                VALUES ($1, 'block_account', $2, $3, $4)
+                "#,
+                actor.account_id,
+                account.id,
+                audit_request_id,
+                json!({
+                    "schema_version": 2,
+                    "reason_code": reason.code.as_str(),
+                    "reason_class": reason.class.as_str(),
+                    "note_present": body.note.as_ref().is_some_and(|note| !note.trim().is_empty()),
+                    "block_id": block_id,
+                    "sessions_revoked": sessions_revoked,
+                    "tickets_revoked": tickets_revoked,
+                })
+            )
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(AccountBlockResponse {
+                block_id,
+                sessions_revoked,
+                tickets_revoked,
+            })
+        }
+        .await;
+        idempotency::complete_or_abandon(state, reservation.as_ref(), mutation).await
     }
     .await;
     render_result(res, result);
@@ -811,28 +842,89 @@ pub async fn resolve_flag(depot: &Depot, req: &mut Request, res: &mut Response) 
 
 #[derive(Debug, Deserialize)]
 pub struct BlockDeviceBody {
-    pub reason_class: String,
+    pub reason_code: Option<String>,
+    pub reason_class: Option<String>,
+    pub note: Option<String>,
     pub confirmation: String,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct UnblockDeviceBody {
-    pub reason_class: String,
+    pub reason_code: Option<String>,
+    pub reason_class: Option<String>,
+    pub note: Option<String>,
     pub confirmation: String,
     pub clear_account_flags: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct UnblockRequestBody {
-    pub reason_class: String,
+    pub reason_code: Option<String>,
+    pub reason_class: Option<String>,
     pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AdminReasonCode {
+    CompromisedDevice,
+    SuspiciousAttestation,
+    ManualReview,
+    PolicyViolation,
+    FalsePositiveReversal,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AdminReason {
+    code: AdminReasonCode,
+    class: WardenBlockReasonClass,
+}
+
+impl AdminReasonCode {
+    fn parse(value: &str) -> Result<Self, BackendError> {
+        match value {
+            "compromised_device" => Ok(Self::CompromisedDevice),
+            "suspicious_attestation" => Ok(Self::SuspiciousAttestation),
+            "manual_review" => Ok(Self::ManualReview),
+            "policy_violation" => Ok(Self::PolicyViolation),
+            "false_positive_reversal" => Ok(Self::FalsePositiveReversal),
+            _ => Err(BackendError::bad_request(
+                "invalid_reason_code",
+                "Reason code is not supported.",
+            )),
+        }
+    }
+
+    #[must_use]
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::CompromisedDevice => "compromised_device",
+            Self::SuspiciousAttestation => "suspicious_attestation",
+            Self::ManualReview => "manual_review",
+            Self::PolicyViolation => "policy_violation",
+            Self::FalsePositiveReversal => "false_positive_reversal",
+        }
+    }
+
+    #[must_use]
+    const fn default_block_class(self) -> WardenBlockReasonClass {
+        match self {
+            Self::CompromisedDevice => WardenBlockReasonClass::DeveloperAdminManualAction,
+            Self::SuspiciousAttestation => WardenBlockReasonClass::RepeatedHighConfidenceTamper,
+            Self::ManualReview => WardenBlockReasonClass::DeveloperAdminManualAction,
+            Self::PolicyViolation => WardenBlockReasonClass::DeveloperAdminManualAction,
+            Self::FalsePositiveReversal => WardenBlockReasonClass::DeveloperAdminManualAction,
+        }
+    }
 }
 
 #[handler]
 pub async fn block_device(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
-        let actor = require_backend_capability(state, req, AuthCapability::WardenBlock).await?;
+        let actor =
+            require_fresh_backend_ticket_capability(state, req, AuthCapability::WardenBlock)
+                .await?;
         let device_subject_id = path_uuid(req, "device_subject_id", "invalid_device_subject_id")?;
         let body = parse_json_limited::<BlockDeviceBody>(
             req,
@@ -847,22 +939,65 @@ pub async fn block_device(depot: &Depot, req: &mut Request, res: &mut Response) 
                 "Device-subject block requires confirmation.",
             ));
         }
-        let reason_class = WardenBlockReasonClass::parse_wire(&body.reason_class)?;
-        let result = block_warden_device_subject(
+        let reason =
+            parse_admin_block_reason(body.reason_code.as_deref(), body.reason_class.as_deref())?;
+        if let Some(note) = body.note.as_deref() {
+            validate_optional_notes(note)?;
+        }
+        let idempotency = idempotency::reserve(
             state,
-            device_subject_id,
-            reason_class,
-            Some(actor.account_id),
-            &crate::warden::repository::WardenDeviceBlockEvidenceSummary {
-                schema_version: 1,
-                reason_class,
-                confidence_score: 1000,
-                high_confidence_tamper_sessions: 0,
-                signal_count: 0,
-            },
+            req,
+            actor.account_id,
+            format!("warden.block_device:{device_subject_id}"),
         )
         .await?;
-        Ok(result)
+        let reservation = match idempotency {
+            IdempotencyDecision::Replay(response) => return Ok(response),
+            IdempotencyDecision::Reserved(reservation) => reservation,
+        };
+        let audit_request_id = request_id(req).map(|id| id.as_uuid());
+        let mutation = async {
+            let result = block_warden_device_subject(
+                state,
+                device_subject_id,
+                reason.class,
+                Some(actor.account_id),
+                &crate::warden::repository::WardenDeviceBlockEvidenceSummary {
+                    schema_version: 1,
+                    reason_class: reason.class,
+                    confidence_score: 1000,
+                    high_confidence_tamper_sessions: 0,
+                    signal_count: 0,
+                },
+            )
+            .await?;
+            insert_admin_audit_event(
+                state,
+                AdminAuditEventInput {
+                    actor_account_id: actor.account_id,
+                    action: "admin_block_device_subject",
+                    target_account_id: None,
+                    target_device_subject_id: Some(device_subject_id),
+                    target_artifact_id: None,
+                    request_id: audit_request_id,
+                    metadata: json!({
+                        "schema_version": 2,
+                        "reason_code": reason.code.as_str(),
+                        "reason_class": reason.class.as_str(),
+                        "note_present": body.note.as_ref().is_some_and(|note| !note.trim().is_empty()),
+                        "block_id": result.block_id,
+                        "linked_account_count": result.linked_account_count,
+                        "sessions_revoked": result.sessions_revoked,
+                        "tickets_revoked": result.tickets_revoked,
+                        "flags_created": result.flags_created,
+                    }),
+                },
+            )
+            .await?;
+            Ok(result)
+        }
+        .await;
+        idempotency::complete_or_abandon(state, reservation.as_ref(), mutation).await
     }
     .await;
     render_result(res, result);
@@ -872,7 +1007,9 @@ pub async fn block_device(depot: &Depot, req: &mut Request, res: &mut Response) 
 pub async fn unblock_device(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
-        let actor = require_backend_capability(state, req, AuthCapability::AdminUsersWrite).await?;
+        let actor =
+            require_fresh_backend_ticket_capability(state, req, AuthCapability::WardenBlock)
+                .await?;
         let device_subject_id = path_uuid(req, "device_subject_id", "invalid_device_subject_id")?;
         let body = parse_json_limited::<UnblockDeviceBody>(
             req,
@@ -887,16 +1024,59 @@ pub async fn unblock_device(depot: &Depot, req: &mut Request, res: &mut Response
                 "Device-subject unblock requires confirmation.",
             ));
         }
-        validate_admin_reason(&body.reason_class)?;
-        let result = unblock_warden_device_subject(
+        let reason =
+            parse_admin_reversal_reason(body.reason_code.as_deref(), body.reason_class.as_deref())?;
+        if let Some(note) = body.note.as_deref() {
+            validate_optional_notes(note)?;
+        }
+        let idempotency = idempotency::reserve(
             state,
+            req,
             actor.account_id,
-            device_subject_id,
-            &body.reason_class,
-            body.clear_account_flags.unwrap_or(false),
+            format!("warden.unblock_device:{device_subject_id}"),
         )
         .await?;
-        Ok(result)
+        let reservation = match idempotency {
+            IdempotencyDecision::Replay(response) => return Ok(response),
+            IdempotencyDecision::Reserved(reservation) => reservation,
+        };
+        let audit_request_id = request_id(req).map(|id| id.as_uuid());
+        let mutation = async {
+            let result = unblock_warden_device_subject(
+                state,
+                actor.account_id,
+                device_subject_id,
+                reason.as_str(),
+                body.clear_account_flags.unwrap_or(false),
+            )
+            .await?;
+            insert_admin_audit_event(
+                state,
+                AdminAuditEventInput {
+                    actor_account_id: actor.account_id,
+                    action: "admin_unblock_device_subject",
+                    target_account_id: None,
+                    target_device_subject_id: Some(device_subject_id),
+                    target_artifact_id: None,
+                    request_id: audit_request_id,
+                    metadata: json!({
+                        "schema_version": 2,
+                        "reason_code": reason.as_str(),
+                        "note_present": body.note.as_ref().is_some_and(|note| !note.trim().is_empty()),
+                        "clear_account_flags": body.clear_account_flags.unwrap_or(false),
+                        "blocks_lifted": result.blocks_lifted,
+                        "account_blocks_lifted": result.account_blocks_lifted,
+                        "linked_account_count": result.linked_account_count,
+                        "account_statuses_restored": result.account_statuses_restored,
+                        "flags_cleared": result.flags_cleared,
+                    }),
+                },
+            )
+            .await?;
+            Ok(result)
+        }
+        .await;
+        idempotency::complete_or_abandon(state, reservation.as_ref(), mutation).await
     }
     .await;
     render_result(res, result);
@@ -916,7 +1096,8 @@ pub async fn request_device_unblock(depot: &Depot, req: &mut Request, res: &mut 
             "Could not parse unblock request.",
         )
         .await?;
-        validate_admin_reason(&body.reason_class)?;
+        let reason =
+            parse_admin_reversal_reason(body.reason_code.as_deref(), body.reason_class.as_deref())?;
         if let Some(notes) = body.notes.as_deref() {
             validate_optional_notes(notes)?;
         }
@@ -928,10 +1109,10 @@ pub async fn request_device_unblock(depot: &Depot, req: &mut Request, res: &mut 
                 target_account_id: None,
                 target_device_subject_id: Some(device_subject_id),
                 target_artifact_id: None,
-                request_id: None,
+                request_id: request_id(req).map(|id| id.as_uuid()),
                 metadata: json!({
-                    "schema_version": 1,
-                    "reason_class": body.reason_class,
+                    "schema_version": 2,
+                    "reason_code": reason.as_str(),
                     "notes_present": body.notes.as_ref().is_some_and(|notes| !notes.trim().is_empty()),
                     "executed": false,
                 }),
@@ -947,19 +1128,51 @@ pub async fn request_device_unblock(depot: &Depot, req: &mut Request, res: &mut 
     render_result(res, result);
 }
 
-fn validate_admin_reason(value: &str) -> Result<(), BackendError> {
-    if !value.trim().is_empty()
-        && value.len() <= 96
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-    {
-        return Ok(());
+fn parse_admin_block_reason(
+    reason_code: Option<&str>,
+    legacy_reason_class: Option<&str>,
+) -> Result<AdminReason, BackendError> {
+    if let Some(reason_code) = reason_code {
+        let code = AdminReasonCode::parse(reason_code)?;
+        let class = match legacy_reason_class {
+            Some(reason_class) => WardenBlockReasonClass::parse_wire(reason_class)?,
+            None => code.default_block_class(),
+        };
+        return Ok(AdminReason { code, class });
     }
-    Err(BackendError::bad_request(
-        "invalid_reason_class",
-        "Reason class must be bounded ASCII.",
-    ))
+    let Some(reason_class) = legacy_reason_class else {
+        return Err(BackendError::bad_request(
+            "invalid_reason_code",
+            "A structured reason code is required.",
+        ));
+    };
+    Ok(AdminReason {
+        code: AdminReasonCode::ManualReview,
+        class: WardenBlockReasonClass::parse_wire(reason_class)?,
+    })
+}
+
+fn parse_admin_reversal_reason(
+    reason_code: Option<&str>,
+    legacy_reason_class: Option<&str>,
+) -> Result<AdminReasonCode, BackendError> {
+    let reason = match reason_code {
+        Some(reason_code) => AdminReasonCode::parse(reason_code)?,
+        None if legacy_reason_class.is_some() => AdminReasonCode::FalsePositiveReversal,
+        None => {
+            return Err(BackendError::bad_request(
+                "invalid_reason_code",
+                "A structured reason code is required.",
+            ));
+        }
+    };
+    if reason != AdminReasonCode::FalsePositiveReversal && reason != AdminReasonCode::ManualReview {
+        return Err(BackendError::bad_request(
+            "invalid_reason_code",
+            "Reversal actions require a reversal reason code.",
+        ));
+    }
+    Ok(reason)
 }
 
 fn validate_optional_notes(value: &str) -> Result<(), BackendError> {
@@ -981,11 +1194,43 @@ mod tests {
     use uuid::Uuid;
 
     use crate::{
-        config::RegistrationDefaultRole, error::BackendError, test_support,
-        validation::validate_email, warden::repository::WARDEN_DEVICE_LOOKUP_KEY_ID,
+        config::RegistrationDefaultRole,
+        error::BackendError,
+        test_support,
+        validation::validate_email,
+        warden::repository::{WARDEN_DEVICE_LOOKUP_KEY_ID, WardenBlockReasonClass},
     };
 
-    use super::{WardenUsersListInput, WardenUsersQuery, list_users_inner};
+    use super::{
+        AdminReasonCode, WardenUsersListInput, WardenUsersQuery, list_users_inner,
+        parse_admin_block_reason, parse_admin_reversal_reason,
+    };
+
+    #[test]
+    fn admin_reason_codes_are_allowlisted_and_mapped() {
+        let compromised = parse_admin_block_reason(Some("compromised_device"), None).unwrap();
+        let suspicious = parse_admin_block_reason(Some("suspicious_attestation"), None).unwrap();
+
+        assert_eq!(compromised.code, AdminReasonCode::CompromisedDevice);
+        assert_eq!(
+            compromised.class,
+            WardenBlockReasonClass::DeveloperAdminManualAction
+        );
+        assert_eq!(
+            suspicious.class,
+            WardenBlockReasonClass::RepeatedHighConfidenceTamper
+        );
+        assert!(parse_admin_block_reason(Some("raw_attacker_text"), None).is_err());
+    }
+
+    #[test]
+    fn reversal_reason_codes_are_narrow() {
+        assert_eq!(
+            parse_admin_reversal_reason(Some("false_positive_reversal"), None).unwrap(),
+            AdminReasonCode::FalsePositiveReversal
+        );
+        assert!(parse_admin_reversal_reason(Some("compromised_device"), None).is_err());
+    }
 
     #[sqlx::test(migrations = "./migrations")]
     async fn admin_list_aggregates_without_duplicate_users(

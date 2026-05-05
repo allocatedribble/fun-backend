@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id AS \"id!\"\n            FROM accounts\n            WHERE subject_id = $1\n              AND deleted_at IS NULL\n            ",
+  "query": "\n                SELECT id AS \"id!\"\n                FROM accounts\n                WHERE subject_id = $1\n                  AND deleted_at IS NULL\n                ",
   "describe": {
     "columns": [
       {
@@ -18,5 +18,5 @@
       false
     ]
   },
-  "hash": "47f9ea0dd7c4721dfb994b9daa633873f0d59e648a7772377bab05d70c1db2b6"
+  "hash": "80cde3ed1bb93a470bc1549492de7c14e965376aeb14fa56087263cea2c4f2c1"
 }

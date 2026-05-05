@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                INSERT INTO warden_flags (\n                  account_id,\n                  severity,\n                  reason_class,\n                  source,\n                  summary,\n                  created_by_account_id\n                )\n                VALUES (\n                  $1,\n                  'policy_blocking'::warden_flag_severity,\n                  $2,\n                  'admin_account_block',\n                  'Account block applied by backend administrator.',\n                  $3\n                )\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d55f51208f53150fa262e12062583ccf2e291677c92864a1dfe78052988c6cd9"
+}
