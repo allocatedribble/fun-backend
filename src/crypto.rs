@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use chacha20poly1305::{
     ChaCha20Poly1305, Key, Nonce,
@@ -12,6 +18,19 @@ use crate::{config::Config, error::BackendError};
 pub struct CryptoRegistry {
     active_key_id: Arc<str>,
     keys: Arc<BTreeMap<String, [u8; 32]>>,
+    metrics: Arc<CryptoMetrics>,
+}
+
+#[derive(Debug, Default)]
+struct CryptoMetrics {
+    decrypt_missing_key_total: AtomicU64,
+    decrypt_failure_total: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CryptoMetricsSnapshot {
+    pub decrypt_missing_key_total: u64,
+    pub decrypt_failure_total: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +46,7 @@ impl CryptoRegistry {
         Self {
             active_key_id: Arc::from(config.active_data_key_id.as_str()),
             keys: Arc::new(config.data_keys.clone()),
+            metrics: Arc::new(CryptoMetrics::default()),
         }
     }
 
@@ -80,6 +100,17 @@ impl CryptoRegistry {
         self.keys.keys().cloned().collect()
     }
 
+    #[must_use]
+    pub fn metrics_snapshot(&self) -> CryptoMetricsSnapshot {
+        CryptoMetricsSnapshot {
+            decrypt_missing_key_total: self
+                .metrics
+                .decrypt_missing_key_total
+                .load(Ordering::Relaxed),
+            decrypt_failure_total: self.metrics.decrypt_failure_total.load(Ordering::Relaxed),
+        }
+    }
+
     #[allow(
         dead_code,
         reason = "decrypt path is required for metadata/history reads as those APIs come online"
@@ -109,8 +140,16 @@ impl CryptoRegistry {
         ciphertext: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>, BackendError> {
-        let key = self.keys.get(key_id).ok_or(BackendError::Crypto)?;
+        let Some(key) = self.keys.get(key_id) else {
+            self.metrics
+                .decrypt_missing_key_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(BackendError::Crypto);
+        };
         if nonce.len() != 12 {
+            self.metrics
+                .decrypt_failure_total
+                .fetch_add(1, Ordering::Relaxed);
             return Err(BackendError::Crypto);
         }
         let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
@@ -122,7 +161,12 @@ impl CryptoRegistry {
                     aad,
                 },
             )
-            .map_err(|_| BackendError::Crypto)
+            .map_err(|_| {
+                self.metrics
+                    .decrypt_failure_total
+                    .fetch_add(1, Ordering::Relaxed);
+                BackendError::Crypto
+            })
     }
 }
 
@@ -274,5 +318,36 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn decrypt_failure_metrics_record_key_presence_only() {
+        let registry = registry("v1", &[("v1", *b"0123456789abcdef0123456789abcdef")]);
+        let encrypted = registry.encrypt_bytes(b"secret", b"aad:v1").unwrap();
+
+        assert!(
+            registry
+                .decrypt_bytes(
+                    "missing",
+                    &encrypted.nonce,
+                    &encrypted.ciphertext,
+                    b"aad:v1"
+                )
+                .is_err()
+        );
+        assert!(
+            registry
+                .decrypt_bytes(
+                    &encrypted.key_id,
+                    &[1_u8; 3],
+                    &encrypted.ciphertext,
+                    b"aad:v1"
+                )
+                .is_err()
+        );
+        let snapshot = registry.metrics_snapshot();
+
+        assert_eq!(snapshot.decrypt_missing_key_total, 1);
+        assert_eq!(snapshot.decrypt_failure_total, 1);
     }
 }

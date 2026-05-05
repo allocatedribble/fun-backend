@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -188,6 +190,7 @@ async fn list_users_inner(
     state: &AppState,
     input: WardenUsersListInput,
 ) -> Result<WardenUsersResponse, BackendError> {
+    let started = Instant::now();
     let search = AdminUserSearch::from_raw(state, input.q.as_deref())?;
     let email_lookup_hash = search.email_lookup_hash;
     let cursor = input
@@ -330,6 +333,10 @@ async fn list_users_inner(
         }
         .encode()
     });
+    let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    state
+        .metrics
+        .record_admin_user_search(latency_ms, users.len());
     Ok(WardenUsersResponse { users, next_cursor })
 }
 

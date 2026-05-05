@@ -11,6 +11,7 @@ mod history;
 mod http;
 mod metadata;
 pub mod model;
+mod observability;
 pub mod passwords;
 mod profile;
 pub mod rate_limit;
@@ -153,6 +154,7 @@ fn router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .hoop(affix_state::inject(state))
+        .hoop(observability::RequestObservability)
         .push(Router::with_path("metrics").get(http::metrics))
         .push(api)
         .push(frontend::router())

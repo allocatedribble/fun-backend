@@ -152,6 +152,9 @@ fn metrics_text(state: &AppState) -> String {
         .db_pool_metrics
         .snapshot(&state.pool, state.config.db_pool);
     let rate_limit = state.rate_limiter.metrics_snapshot();
+    let backend = state.metrics.snapshot();
+    let password = state.password_work_queue.metrics_snapshot();
+    let crypto = state.crypto.metrics_snapshot();
     let mut body = String::new();
     write_gauge(
         &mut body,
@@ -225,15 +228,242 @@ fn metrics_text(state: &AppState) -> String {
         "Whether the abuse limiter is using local fallback mode.",
         rate_limit.fallback_mode_active,
     );
+    write_rate_limit_bucket_counters(&mut body, &rate_limit.bucket_totals);
+    write_counter(
+        &mut body,
+        "fun_backend_auth_registration_attempt_total",
+        "Observed public registration attempts.",
+        backend.auth_registration_attempt_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_auth_registration_duplicate_total",
+        "Suppressed duplicate registration attempts.",
+        backend.auth_registration_duplicate_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_auth_login_success_total",
+        "Successful account login attempts.",
+        backend.auth_login_success_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_auth_login_failure_total",
+        "Failed account login attempts.",
+        backend.auth_login_failure_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_auth_ticket_issue_success_total",
+        "Successful scoped ticket issuance attempts.",
+        backend.auth_ticket_issue_success_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_auth_ticket_issue_failure_total",
+        "Failed scoped ticket issuance attempts.",
+        backend.auth_ticket_issue_failure_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_auth_password_queue_wait_micros_total",
+        "Total time spent waiting for password worker capacity.",
+        password.queue_wait_micros_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_auth_password_hash_micros_total",
+        "Total blocking password hash work time.",
+        password.hash_micros_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_auth_password_verify_micros_total",
+        "Total blocking password verification work time.",
+        password.verify_micros_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_auth_password_hash_total",
+        "Completed password hash work items.",
+        password.hash_count,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_auth_password_verify_total",
+        "Completed password verification work items.",
+        password.verify_count,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_auth_password_saturation_rejected_total",
+        "Password work items rejected because worker capacity was exhausted.",
+        password.rejected_due_to_saturation,
+    );
+    write_gauge(
+        &mut body,
+        "fun_backend_auth_password_current_in_flight",
+        "Current password work items running on blocking workers.",
+        password.current_in_flight as u64,
+    );
+    write_gauge(
+        &mut body,
+        "fun_backend_auth_password_max_in_flight",
+        "Maximum observed concurrent password work items.",
+        password.max_in_flight as u64,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_warden_challenge_issued_total",
+        "Warden challenges issued.",
+        backend.warden_challenge_issued_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_warden_attestation_accept_total",
+        "Warden attestations accepted for admission.",
+        backend.warden_attestation_accept_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_warden_attestation_reject_total",
+        "Warden attestations rejected or restricted.",
+        backend.warden_attestation_reject_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_warden_artifact_upload_total",
+        "Warden artifact upload records stored.",
+        backend.warden_artifact_upload_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_warden_artifact_upload_bytes_total",
+        "Total accepted Warden artifact bytes.",
+        backend.warden_artifact_upload_bytes_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_admin_user_search_total",
+        "Admin Warden user search requests.",
+        backend.admin_user_search_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_admin_user_search_latency_ms_total",
+        "Total observed admin Warden user search latency in milliseconds.",
+        backend.admin_user_search_latency_ms_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_admin_user_search_result_empty_total",
+        "Admin Warden user searches returning zero users.",
+        backend.admin_user_search_result_empty_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_admin_user_search_result_small_total",
+        "Admin Warden user searches returning one to ten users.",
+        backend.admin_user_search_result_small_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_admin_user_search_result_medium_total",
+        "Admin Warden user searches returning eleven to one hundred users.",
+        backend.admin_user_search_result_medium_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_admin_user_search_result_large_total",
+        "Admin Warden user searches returning more than one hundred users.",
+        backend.admin_user_search_result_large_total,
+    );
+    write_gauge_with_labels(
+        &mut body,
+        "fun_backend_crypto_active_data_key_info",
+        "Active data encryption key identifier as a safe operational label.",
+        &[("key_id", state.crypto.active_key_id())],
+        1,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_crypto_decrypt_missing_key_total",
+        "Decrypt attempts that referenced unavailable key material.",
+        crypto.decrypt_missing_key_total,
+    );
+    write_counter(
+        &mut body,
+        "fun_backend_crypto_decrypt_failure_total",
+        "Decrypt attempts that failed with available key material.",
+        crypto.decrypt_failure_total,
+    );
     body
 }
 
 fn write_gauge(body: &mut String, name: &'static str, help: &'static str, value: u64) {
-    write_metric(body, name, help, "gauge", value);
+    write_metric(body, name, help, "gauge", &[], value);
 }
 
 fn write_counter(body: &mut String, name: &'static str, help: &'static str, value: u64) {
-    write_metric(body, name, help, "counter", value);
+    write_metric(body, name, help, "counter", &[], value);
+}
+
+fn write_gauge_with_labels(
+    body: &mut String,
+    name: &'static str,
+    help: &'static str,
+    labels: &[(&str, &str)],
+    value: u64,
+) {
+    write_metric(body, name, help, "gauge", labels, value);
+}
+
+fn write_rate_limit_bucket_counters(
+    body: &mut String,
+    buckets: &[crate::rate_limit::RateLimitBucketMetricSnapshot],
+) {
+    write_rate_limit_bucket_counter(
+        body,
+        buckets,
+        "allowed",
+        "fun_backend_rate_limit_allowed_by_bucket_total",
+    );
+    write_rate_limit_bucket_counter(
+        body,
+        buckets,
+        "denied",
+        "fun_backend_rate_limit_denied_by_bucket_total",
+    );
+}
+
+fn write_rate_limit_bucket_counter(
+    body: &mut String,
+    buckets: &[crate::rate_limit::RateLimitBucketMetricSnapshot],
+    decision: &'static str,
+    metric_name: &'static str,
+) {
+    let mut wrote_header = false;
+    for bucket in buckets.iter().filter(|bucket| bucket.decision == decision) {
+        if !wrote_header {
+            write_metric_header(
+                body,
+                metric_name,
+                "Abuse-control checks by endpoint and bucket type.",
+                "counter",
+            );
+            wrote_header = true;
+        }
+        write_metric_sample(
+            body,
+            metric_name,
+            &[
+                ("endpoint", bucket.endpoint),
+                ("bucket_type", bucket.bucket_type),
+            ],
+            bucket.total,
+        );
+    }
 }
 
 fn write_metric(
@@ -241,16 +471,61 @@ fn write_metric(
     name: &'static str,
     help: &'static str,
     metric_type: &'static str,
+    labels: &[(&str, &str)],
     value: u64,
+) {
+    write_metric_header(body, name, help, metric_type);
+    write_metric_sample(body, name, labels, value);
+}
+
+fn write_metric_header(
+    body: &mut String,
+    name: &'static str,
+    help: &'static str,
+    metric_type: &'static str,
 ) {
     let _ = writeln!(body, "# HELP {name} {help}");
     let _ = writeln!(body, "# TYPE {name} {metric_type}");
-    let _ = writeln!(body, "{name} {value}");
+}
+
+fn write_metric_sample(body: &mut String, name: &'static str, labels: &[(&str, &str)], value: u64) {
+    let _ = write!(body, "{name}");
+    write_labels(body, labels);
+    let _ = writeln!(body, " {value}");
+}
+
+fn write_labels(body: &mut String, labels: &[(&str, &str)]) {
+    if labels.is_empty() {
+        return;
+    }
+    body.push('{');
+    for (index, (key, value)) in labels.iter().enumerate() {
+        if index > 0 {
+            body.push(',');
+        }
+        let _ = write!(body, "{key}=\"");
+        write_escaped_label_value(body, value);
+        body.push('"');
+    }
+    body.push('}');
+}
+
+fn write_escaped_label_value(body: &mut String, value: &str) {
+    for character in value.chars() {
+        match character {
+            '\\' => body.push_str("\\\\"),
+            '"' => body.push_str("\\\""),
+            '\n' => body.push_str("\\n"),
+            _ => body.push(character),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{live_response, write_gauge};
+    use crate::{config::RegistrationDefaultRole, test_support};
+
+    use super::{live_response, metrics_text, write_gauge, write_gauge_with_labels};
 
     #[test]
     fn liveness_response_has_no_database_fields() {
@@ -275,5 +550,47 @@ mod tests {
 
         assert!(body.contains("# TYPE fun_backend_db_pool_active_connections gauge"));
         assert!(body.contains("fun_backend_db_pool_active_connections 3"));
+    }
+
+    #[test]
+    fn metric_labels_are_escaped() {
+        let mut body = String::new();
+        write_gauge_with_labels(
+            &mut body,
+            "fun_backend_test_info",
+            "test",
+            &[("key_id", "v1\"\\\n")],
+            1,
+        );
+
+        assert!(body.contains("fun_backend_test_info{key_id=\"v1\\\"\\\\\\n\"} 1"));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn metrics_output_uses_secret_safe_names(pool: sqlx::PgPool) {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false)
+            .await
+            .unwrap();
+        state.metrics.record_registration_attempt();
+        state.metrics.record_ticket_issue_result(false);
+
+        let body = metrics_text(&state);
+
+        assert!(body.contains("fun_backend_crypto_active_data_key_info{key_id=\"v1\"} 1"));
+        for forbidden in [
+            "session_token",
+            "ticket_token",
+            "ticket_id",
+            "authorization",
+            "verification_token",
+            "admission_ticket",
+            "raw_evidence",
+            "email_lookup_hash",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "metrics output exposed forbidden field name: {forbidden}"
+            );
+        }
     }
 }

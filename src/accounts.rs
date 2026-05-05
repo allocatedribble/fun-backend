@@ -1,7 +1,4 @@
-use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration as StdDuration,
-};
+use std::time::Duration as StdDuration;
 
 use salvo::prelude::*;
 use secrecy::{ExposeSecret, SecretString};
@@ -48,7 +45,6 @@ const REGISTRATION_MESSAGE: &str =
     "If the address is eligible, verification instructions will be sent.";
 const VERIFICATION_TOKEN_TTL_MINUTES: i64 = 30;
 const VERIFICATION_RESEND_WINDOW_MINUTES: i64 = 5;
-static AUTH_REGISTRATION_DUPLICATE_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Deserialize)]
 struct AccountRequest {
@@ -77,6 +73,7 @@ struct RegistrationResponse {
 pub async fn register_account(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
+        state.metrics.record_registration_attempt();
         let client = state.rate_limiter.client_identity(req);
         let payload =
             parse_account_request(req, state.config.request_body_limits.max_json_body_bytes())
@@ -95,7 +92,9 @@ pub async fn login_account(depot: &Depot, req: &mut Request, res: &mut Response)
         let payload =
             parse_account_request(req, state.config.request_body_limits.max_json_body_bytes())
                 .await?;
-        login_account_inner(state, &client, payload).await
+        let result = login_account_inner(state, &client, payload).await;
+        state.metrics.record_login_result(result.is_ok());
+        result
     }
     .await;
     render_result(res, result);
@@ -191,7 +190,12 @@ async fn register_account_inner(
         )
         .await?;
         tx.commit().await?;
-        record_duplicate_registration(&email_lookup_hash, row.status, resend_token.is_some());
+        record_duplicate_registration(
+            state,
+            &email_lookup_hash,
+            row.status,
+            resend_token.is_some(),
+        );
         return Ok(registration_pending_response(state, resend_token));
     }
 
@@ -406,13 +410,12 @@ fn registration_pending_response(
 }
 
 fn record_duplicate_registration(
+    state: &AppState,
     email_lookup_hash: &[u8; 32],
     status: AccountStatus,
     resend_issued: bool,
 ) {
-    let duplicate_total = AUTH_REGISTRATION_DUPLICATE_TOTAL
-        .fetch_add(1, Ordering::Relaxed)
-        .saturating_add(1);
+    let duplicate_total = state.metrics.record_registration_duplicate();
     tracing::info!(
         target: "fun_backend::auth",
         event = "registration.duplicate_email_hash",

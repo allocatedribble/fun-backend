@@ -216,8 +216,15 @@ Health endpoints are split by dependency depth. `/api/health/live` reports only
 process liveness. `/api/health/ready` and the compatibility `/api/health`
 check DB acquisition, DB reachability, applied migrations, loaded crypto
 configuration, and the production rate-limiter backend. `/metrics` and
-`/api/metrics` expose compact Prometheus-compatible pool and abuse-control
-counters without account, email, token, or IP labels.
+`/api/metrics` expose compact Prometheus-compatible pool, abuse-control, auth,
+password worker, Warden, crypto, and admin-search counters without account,
+email, token, or IP labels. HTTP middleware accepts a valid UUID
+`x-request-id` or generates one, returns the normalized value, and emits
+structured request logs with route, method, status, latency, bounded actor
+context, and client subnet hash prefixes. Request logs do not include request
+bodies, authorization headers, passwords, session tokens, ticket tokens,
+verification tokens, admission ticket secrets, encrypted blob bytes, or raw
+Warden evidence.
 
 ```powershell
 $env:DATABASE_URL="postgres://fun_backend:fun_backend_dev_password@127.0.0.1:5432/fun_backend"

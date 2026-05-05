@@ -9,8 +9,9 @@ use uuid::Uuid;
 
 use crate::{
     authorization::{
-        DISCOVERABLE_AUDIENCES, effective_capabilities_for_audience, load_account_capabilities,
-        load_account_role_names, resolve_ticket_capabilities, role_display_label,
+        BackendAuthKind, DISCOVERABLE_AUDIENCES, effective_capabilities_for_audience,
+        load_account_capabilities, load_account_role_names, resolve_ticket_capabilities,
+        role_display_label,
     },
     error::{BackendError, render_result},
     history::{SessionRevokedV1, TicketIssuedV1, TicketRevokedV1, append_account_history},
@@ -20,6 +21,7 @@ use crate::{
         BackendAuthTicket, CapabilityDiscoveryResponse, CapabilityDisplaySummary,
         TicketVerificationResponse,
     },
+    observability::observe_authenticated_actor,
     profile::{ProfileRecord, load_profile_by_account_id},
     rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, ClientIdentity, labeled_discriminator},
     request_body::{parse_json_limited, parse_optional_json_limited},
@@ -83,7 +85,9 @@ pub async fn request_ticket(depot: &Depot, req: &mut Request, res: &mut Response
             "Could not parse ticket request.",
         )
         .await?;
-        request_ticket_inner(state, &client, payload).await
+        let result = request_ticket_inner(state, &client, payload).await;
+        state.metrics.record_ticket_issue_result(result.is_ok());
+        result
     }
     .await;
     render_result(res, result);
@@ -159,7 +163,7 @@ pub async fn profile_me(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
         let token = bearer_token(req)?;
-        authenticate_bearer(state, &token).await
+        authenticate_bearer(state, req, &token).await
     }
     .await;
     render_result(res, result);
@@ -170,7 +174,7 @@ pub async fn profile_capabilities(depot: &Depot, req: &mut Request, res: &mut Re
     let result = async {
         let state = state_from_depot(depot)?;
         let token = bearer_token(req)?;
-        profile_capabilities_inner(state, &token).await
+        profile_capabilities_inner(state, &token, Some(req)).await
     }
     .await;
     render_result(res, result);
@@ -649,6 +653,7 @@ async fn logout_inner(
 
 async fn authenticate_bearer(
     state: &AppState,
+    req: &mut Request,
     token: &SecretString,
 ) -> Result<crate::model::AccountProfileSummary, BackendError> {
     if let Ok(session) = load_active_session(state, token).await {
@@ -656,9 +661,23 @@ async fn authenticate_bearer(
             return Err(inactive_account_error(session.status));
         }
         let profile = load_profile_by_account_id(&state.pool, session.account_id).await?;
+        observe_authenticated_actor(
+            req,
+            &state.abuse_hasher,
+            profile.account_id,
+            profile.subject_id,
+            BackendAuthKind::Session.as_str(),
+        )?;
         return Ok(profile.summary(true, None));
     }
     if let Some(ticket) = load_active_ticket(state, token, AuthAudience::FunBackend).await? {
+        observe_authenticated_actor(
+            req,
+            &state.abuse_hasher,
+            ticket.profile.account_id,
+            ticket.profile.subject_id,
+            BackendAuthKind::FunBackendTicket.as_str(),
+        )?;
         return Ok(ticket.profile.summary(true, None));
     }
     Err(BackendError::unauthorized(
@@ -670,11 +689,21 @@ async fn authenticate_bearer(
 async fn profile_capabilities_inner(
     state: &AppState,
     token: &SecretString,
+    mut req: Option<&mut Request>,
 ) -> Result<CapabilityDiscoveryResponse, BackendError> {
     match load_active_session(state, token).await {
         Ok(session) => {
             if session.status != AccountStatus::Active {
                 return Err(inactive_account_error(session.status));
+            }
+            if let Some(req) = req.as_mut() {
+                observe_authenticated_actor(
+                    req,
+                    &state.abuse_hasher,
+                    session.profile.account_id,
+                    session.profile.subject_id,
+                    BackendAuthKind::Session.as_str(),
+                )?;
             }
             let roles = load_account_role_names(&state.pool, session.account_id).await?;
             let capabilities = load_account_capabilities(&state.pool, session.account_id).await?;
@@ -689,6 +718,15 @@ async fn profile_capabilities_inner(
     }
 
     if let Some(ticket) = load_active_ticket(state, token, AuthAudience::FunBackend).await? {
+        if let Some(req) = req.as_mut() {
+            observe_authenticated_actor(
+                req,
+                &state.abuse_hasher,
+                ticket.profile.account_id,
+                ticket.profile.subject_id,
+                BackendAuthKind::FunBackendTicket.as_str(),
+            )?;
+        }
         let capabilities = load_ticket_capabilities(state, ticket.ticket_id).await?;
         return Ok(capability_discovery_response(
             ticket.profile.subject_id,
@@ -884,7 +922,7 @@ mod tests {
                 .await?;
         tx.commit().await?;
 
-        let discovery = profile_capabilities_inner(&state, &session_token).await?;
+        let discovery = profile_capabilities_inner(&state, &session_token, None).await?;
         let backend_capabilities = discovered_capabilities(&discovery, AuthAudience::FunBackend);
         let editor_capabilities = discovered_capabilities(&discovery, AuthAudience::FunEditor);
 
@@ -934,9 +972,12 @@ mod tests {
         .await?;
         tx.commit().await?;
 
-        let discovery =
-            profile_capabilities_inner(&state, &SecretString::from(ticket.ticket_token.clone()))
-                .await?;
+        let discovery = profile_capabilities_inner(
+            &state,
+            &SecretString::from(ticket.ticket_token.clone()),
+            None,
+        )
+        .await?;
         let backend_capabilities = discovered_capabilities(&discovery, AuthAudience::FunBackend);
 
         assert_eq!(discovery.actor_id, profile.subject_id.to_string());

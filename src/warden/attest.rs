@@ -515,6 +515,7 @@ pub async fn submit_attestation(depot: &Depot, req: &mut Request, res: &mut Resp
             .await?;
         }
         tx.commit().await?;
+        state.metrics.record_warden_attestation_decision(decision);
 
         let allowed_until = OffsetDateTime::now_utc() + Duration::minutes(5);
         let admission_ticket = if decision == "allow" {

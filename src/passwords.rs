@@ -262,7 +262,6 @@ struct PasswordWorkMetrics {
     max_in_flight: AtomicUsize,
 }
 
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PasswordWorkMetricsSnapshot {
     pub queue_wait_micros_total: u64,
@@ -306,7 +305,6 @@ impl PasswordWorkMetrics {
         }
     }
 
-    #[cfg(test)]
     fn snapshot(&self) -> PasswordWorkMetricsSnapshot {
         PasswordWorkMetricsSnapshot {
             queue_wait_micros_total: self.queue_wait_micros_total.load(Ordering::Relaxed),
@@ -383,7 +381,6 @@ impl PasswordWorkQueue {
         self.metrics.hash_count.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
     #[must_use]
     pub fn metrics_snapshot(&self) -> PasswordWorkMetricsSnapshot {
         self.metrics.snapshot()

@@ -181,6 +181,7 @@ async fn upload_artifact_inner(
         },
     )
     .await?;
+    state.metrics.record_artifact_upload(byte_len);
     Ok(ArtifactUploadResponse {
         artifact_id,
         byte_len,

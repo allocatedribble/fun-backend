@@ -136,6 +136,7 @@ pub async fn issue_challenge(depot: &Depot, req: &mut Request, res: &mut Respons
         )
         .execute(&state.pool)
         .await?;
+        state.metrics.record_warden_challenge_issued();
 
         Ok(WardenChallengeResponseBody {
             schema_version: 1,

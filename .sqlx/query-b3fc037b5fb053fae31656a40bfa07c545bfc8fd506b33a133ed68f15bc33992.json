@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO warden_admin_audit_events (\n          actor_account_id,\n          action,\n          target_account_id,\n          request_id,\n          metadata\n        )\n        VALUES ($1, 'denied_backend_capability', $1, $2, $3)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b3fc037b5fb053fae31656a40bfa07c545bfc8fd506b33a133ed68f15bc33992"
+}

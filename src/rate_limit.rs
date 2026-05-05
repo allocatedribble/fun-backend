@@ -569,13 +569,14 @@ struct RateLimitMetrics {
     )]
     redis_errors_total: AtomicU64,
     fallback_mode_active: AtomicU64,
+    bucket_totals: Mutex<HashMap<RateLimitBucketMetricKey, u64>>,
 }
 
 #[allow(
     dead_code,
     reason = "metrics snapshot is an operator/test surface until a metrics exporter is wired"
 )]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateLimitMetricsSnapshot {
     pub allowed_total: u64,
     pub denied_total: u64,
@@ -583,6 +584,79 @@ pub struct RateLimitMetricsSnapshot {
     pub backend_calls: u64,
     pub redis_errors_total: u64,
     pub fallback_mode_active: u64,
+    pub bucket_totals: Vec<RateLimitBucketMetricSnapshot>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitBucketMetricSnapshot {
+    pub endpoint: &'static str,
+    pub bucket_type: &'static str,
+    pub decision: &'static str,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RateLimitBucketMetricKey {
+    endpoint: AbuseBucket,
+    dimension: AbuseDimensionKind,
+    decision: RateLimitDecision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RateLimitDecision {
+    Allowed,
+    Denied,
+}
+
+impl RateLimitDecision {
+    #[must_use]
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::Denied => "denied",
+        }
+    }
+}
+
+impl RateLimitMetrics {
+    fn record_bucket(
+        &self,
+        endpoint: AbuseBucket,
+        dimension: AbuseDimensionKind,
+        decision: RateLimitDecision,
+    ) {
+        if let Ok(mut totals) = self.bucket_totals.try_lock() {
+            let key = RateLimitBucketMetricKey {
+                endpoint,
+                dimension,
+                decision,
+            };
+            let total = totals.entry(key).or_insert(0);
+            *total = total.saturating_add(1);
+        }
+    }
+
+    fn bucket_snapshot(&self) -> Vec<RateLimitBucketMetricSnapshot> {
+        let Ok(totals) = self.bucket_totals.lock() else {
+            return Vec::new();
+        };
+        let mut snapshot = totals
+            .iter()
+            .map(|(key, total)| RateLimitBucketMetricSnapshot {
+                endpoint: key.endpoint.as_str(),
+                bucket_type: key.dimension.as_str(),
+                decision: key.decision.as_str(),
+                total: *total,
+            })
+            .collect::<Vec<_>>();
+        snapshot.sort_by(|left, right| {
+            left.endpoint
+                .cmp(right.endpoint)
+                .then_with(|| left.bucket_type.cmp(right.bucket_type))
+                .then_with(|| left.decision.cmp(right.decision))
+        });
+        snapshot
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -638,6 +712,11 @@ impl AbuseRateLimiter {
             } = result
             {
                 self.record_backend_latency(started, check);
+                self.metrics.record_bucket(
+                    check.endpoint,
+                    check.dimension,
+                    RateLimitDecision::Denied,
+                );
                 let denied_total = self
                     .metrics
                     .denied_total
@@ -656,6 +735,8 @@ impl AbuseRateLimiter {
                 );
                 return Err(BackendError::rate_limited(retry_after_seconds));
             }
+            self.metrics
+                .record_bucket(check.endpoint, check.dimension, RateLimitDecision::Allowed);
         }
         self.record_backend_latency(started, &checks[0]);
         let allowed_total = self
@@ -686,6 +767,7 @@ impl AbuseRateLimiter {
             backend_calls: self.metrics.backend_calls.load(Ordering::Relaxed),
             redis_errors_total: self.metrics.redis_errors_total.load(Ordering::Relaxed),
             fallback_mode_active: self.metrics.fallback_mode_active.load(Ordering::Relaxed),
+            bucket_totals: self.metrics.bucket_snapshot(),
         }
     }
 
@@ -1262,6 +1344,38 @@ mod tests {
         assert_eq!(snapshot.denied_total, 0);
         assert_eq!(snapshot.redis_errors_total, 0);
         assert_eq!(snapshot.fallback_mode_active, 1);
+    }
+
+    #[tokio::test]
+    async fn metrics_break_down_rate_limits_by_bucket_type() {
+        let limiter = test_limiter();
+        let pool = PgPool::connect_lazy("postgres://unused").unwrap();
+        limiter
+            .check_many(
+                &pool,
+                &[
+                    AbuseCheck::subject(AbuseBucket::LoginEmail, [1_u8; 32], TEST_LIMIT),
+                    AbuseCheck::client_subnet(AbuseBucket::LoginEmail, [2_u8; 32], TEST_LIMIT),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+
+        let snapshot = limiter.metrics_snapshot();
+
+        assert!(snapshot.bucket_totals.iter().any(|bucket| {
+            bucket.endpoint == "login_email"
+                && bucket.bucket_type == "subject"
+                && bucket.decision == "allowed"
+                && bucket.total == 1
+        }));
+        assert!(snapshot.bucket_totals.iter().any(|bucket| {
+            bucket.endpoint == "login_email"
+                && bucket.bucket_type == "client_subnet"
+                && bucket.decision == "allowed"
+                && bucket.total == 1
+        }));
     }
 
     #[test]

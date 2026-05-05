@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::{
     error::BackendError,
     model::{AccountStatus, AuthAudience, AuthCapability},
+    observability::{observe_authenticated_actor, request_id, request_origin},
     state::AppState,
 };
 
@@ -72,6 +73,16 @@ impl AssignableRole {
 pub enum BackendAuthKind {
     Session,
     FunBackendTicket,
+}
+
+impl BackendAuthKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::FunBackendTicket => "fun_backend_ticket",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -416,13 +427,27 @@ pub const fn capability_allowed_for_audience(
 
 pub async fn require_backend_actor(
     state: &AppState,
-    req: &Request,
+    req: &mut Request,
 ) -> Result<AuthorizedBackendActor, BackendError> {
     let token = bearer_token(req)?;
     if let Some(actor) = load_backend_actor_from_session(state, &token).await? {
+        observe_authenticated_actor(
+            req,
+            &state.abuse_hasher,
+            actor.account_id,
+            actor.subject_id,
+            actor.auth_kind.as_str(),
+        )?;
         return Ok(actor);
     }
     if let Some(actor) = load_backend_actor_from_ticket(state, &token).await? {
+        observe_authenticated_actor(
+            req,
+            &state.abuse_hasher,
+            actor.account_id,
+            actor.subject_id,
+            actor.auth_kind.as_str(),
+        )?;
         return Ok(actor);
     }
     Err(BackendError::unauthorized(
@@ -433,7 +458,7 @@ pub async fn require_backend_actor(
 
 pub async fn require_backend_capability(
     state: &AppState,
-    req: &Request,
+    req: &mut Request,
     capability: AuthCapability,
 ) -> Result<AuthorizedBackendActor, BackendError> {
     if !capability_allowed_for_audience(AuthAudience::FunBackend, capability) {
@@ -446,7 +471,7 @@ pub async fn require_backend_capability(
     if actor.capabilities.contains(&capability) {
         return Ok(actor);
     }
-    audit_denied_backend_capability(state, &actor, capability).await?;
+    audit_denied_backend_capability(state, req, &actor, capability).await?;
     Err(BackendError::forbidden(
         "capability_denied",
         "Requested capability is not authorized.",
@@ -563,13 +588,23 @@ fn backend_allowed_capabilities(capabilities: Vec<AuthCapability>) -> Vec<AuthCa
 
 async fn audit_denied_backend_capability(
     state: &AppState,
+    req: &Request,
     actor: &AuthorizedBackendActor,
     capability: AuthCapability,
 ) -> Result<(), BackendError> {
+    let route = req.uri().path();
+    let request_id = request_id(req);
     let metadata = serde_json::json!({
         "schema_version": 1,
+        "requested_audience": AuthAudience::FunBackend.as_str(),
+        "requested_capability": capability.as_str(),
         "capability": capability.as_str(),
         "auth_kind": actor.auth_kind,
+        "reason_code": "capability_missing",
+        "route": route,
+        "method": req.method().as_str(),
+        "origin": request_origin(req, route),
+        "request_id": request_id.map(|id| id.to_string()),
     });
     sqlx::query!(
         r#"
@@ -577,11 +612,13 @@ async fn audit_denied_backend_capability(
           actor_account_id,
           action,
           target_account_id,
+          request_id,
           metadata
         )
-        VALUES ($1, 'denied_backend_capability', $1, $2)
+        VALUES ($1, 'denied_backend_capability', $1, $2, $3)
         "#,
         actor.account_id,
+        request_id.map(|id| id.as_uuid()),
         metadata
     )
     .execute(&state.pool)
@@ -612,10 +649,19 @@ fn bearer_token(req: &Request) -> Result<SecretString, BackendError> {
 
 #[cfg(test)]
 mod tests {
-    use crate::model::{AuthAudience, AuthCapability};
+    use salvo::test::TestClient;
+    use uuid::Uuid;
+
+    use crate::{
+        config::RegistrationDefaultRole,
+        model::{AuthAudience, AuthCapability},
+        observability::ensure_request_id,
+        test_support,
+    };
 
     use super::{
-        audience_allows_profile_only, capability_allowed_for_audience,
+        AuthorizedBackendActor, BackendAuthKind, audience_allows_profile_only,
+        audit_denied_backend_capability, capability_allowed_for_audience,
         resolve_ticket_capabilities_from_grants,
     };
 
@@ -717,5 +763,83 @@ mod tests {
         .expect_err("moderator must not receive Warden backend caps");
 
         assert_eq!(error.code(), "capability_denied");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn denied_capability_audit_includes_request_context(pool: sqlx::PgPool) {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false)
+            .await
+            .unwrap();
+        let account_id = Uuid::new_v4();
+        let subject_id = Uuid::new_v4();
+        sqlx::query(
+            r#"
+            INSERT INTO accounts (
+              id,
+              subject_id,
+              status,
+              email_lookup_hash,
+              email_ciphertext,
+              email_nonce,
+              email_key_id,
+              email_verified_at
+            )
+            VALUES ($1, $2, 'active', $3, $4, $5, 'v1', now())
+            "#,
+        )
+        .bind(account_id)
+        .bind(subject_id)
+        .bind([7_u8; 32].as_slice())
+        .bind([8_u8; 16].as_slice())
+        .bind([9_u8; 12].as_slice())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+        let actor = AuthorizedBackendActor {
+            account_id,
+            subject_id,
+            display_name: "Denied Capability".to_owned(),
+            handle: "denied_capability".to_owned(),
+            auth_kind: BackendAuthKind::FunBackendTicket,
+            capabilities: vec![AuthCapability::WardenRead],
+        };
+        let expected_request_id = Uuid::new_v4();
+        let mut req = TestClient::post(
+            "http://127.0.0.1/api/admin/warden/devices/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa/block",
+        )
+        .add_header("x-request-id", expected_request_id.to_string(), true)
+        .add_header("x-fun-request-origin", "frontend_probe", true)
+        .build();
+        let _ = ensure_request_id(&mut req);
+
+        audit_denied_backend_capability(&state, &req, &actor, AuthCapability::WardenBlock)
+            .await
+            .unwrap();
+
+        let row = sqlx::query!(
+            r#"
+            SELECT request_id, metadata
+            FROM warden_admin_audit_events
+            WHERE actor_account_id = $1
+              AND action = 'denied_backend_capability'
+            ORDER BY created_at DESC
+            LIMIT 1
+            "#,
+            account_id
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+
+        assert_eq!(row.request_id, Some(expected_request_id));
+        assert_eq!(row.metadata["reason_code"], "capability_missing");
+        assert_eq!(row.metadata["origin"], "frontend_probe");
+        assert_eq!(row.metadata["request_id"], expected_request_id.to_string());
+        assert_eq!(row.metadata["requested_audience"], "fun_backend");
+        assert_eq!(row.metadata["requested_capability"], "warden_block");
+        assert_eq!(
+            row.metadata["route"],
+            "/api/admin/warden/devices/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa/block"
+        );
     }
 }
