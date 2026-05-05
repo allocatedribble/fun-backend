@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration as StdDuration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use salvo::prelude::*;
@@ -9,6 +9,7 @@ use time::{Duration, OffsetDateTime};
 use crate::{
     error::{BackendError, render_result},
     http::state_from_depot,
+    rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, labeled_discriminator},
     warden::{
         decode_digest_hex, digest_prefix, encode_hex,
         policy::require_backend_actor,
@@ -27,6 +28,14 @@ const MAX_ATTESTATION_SIGNALS: usize = 64;
 const MAX_RAW_SIGNAL_B64_BYTES: usize = 8192;
 const HIGH_CONFIDENCE_TAMPER_SCORE: u16 = 850;
 const AUTOMATIC_BLOCK_CONFIDENCE_SCORE: u16 = 950;
+const WARDEN_ATTESTATION_CHALLENGE_LIMIT: AbuseLimit =
+    AbuseLimit::new(3, StdDuration::from_secs(60));
+const WARDEN_ATTESTATION_CLIENT_LIMIT: AbuseLimit =
+    AbuseLimit::new(600, StdDuration::from_secs(60));
+const WARDEN_ATTESTATION_ACCOUNT_LIMIT: AbuseLimit =
+    AbuseLimit::new(120, StdDuration::from_secs(60));
+const WARDEN_ATTESTATION_GLOBAL_LIMIT: AbuseLimit =
+    AbuseLimit::new(10_000, StdDuration::from_secs(60));
 
 #[derive(Debug, Deserialize)]
 struct WardenAttestationBody {
@@ -131,6 +140,7 @@ enum TamperPolicyAction {
 pub async fn submit_attestation(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
+        let client = state.rate_limiter.client_identity(req);
         let actor = require_backend_actor(state, req).await?;
         let body = req
             .parse_json::<WardenAttestationBody>()
@@ -153,6 +163,40 @@ pub async fn submit_attestation(depot: &Depot, req: &mut Request, res: &mut Resp
         let executable_digest = decode_digest_hex(&body.executable_digest)?;
         let challenge_id_hash = state.warden_lookup_hasher.hash_bytes(&challenge_id)?;
         let challenge_nonce_hash = state.warden_lookup_hasher.hash_bytes(&challenge_nonce)?;
+        let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+        let account_hash = labeled_discriminator(
+            &state.warden_lookup_hasher,
+            "account",
+            actor.account_id.as_bytes(),
+        )?;
+        state
+            .rate_limiter
+            .check_many(
+                &state.pool,
+                &[
+                    AbuseCheck::challenge(
+                        AbuseBucket::WardenAttestation,
+                        challenge_id_hash,
+                        WARDEN_ATTESTATION_CHALLENGE_LIMIT,
+                    ),
+                    AbuseCheck::client_subnet(
+                        AbuseBucket::WardenAttestation,
+                        client_subnet_hash,
+                        WARDEN_ATTESTATION_CLIENT_LIMIT,
+                    ),
+                    AbuseCheck::account(
+                        AbuseBucket::WardenAttestation,
+                        account_hash,
+                        WARDEN_ATTESTATION_ACCOUNT_LIMIT,
+                    ),
+                    AbuseCheck::global(
+                        AbuseBucket::WardenAttestation,
+                        WARDEN_ATTESTATION_GLOBAL_LIMIT,
+                    ),
+                ],
+                Some(&client),
+            )
+            .await?;
 
         let challenge = sqlx::query!(
             r#"

@@ -17,7 +17,7 @@ use crate::{
         TicketVerificationResponse,
     },
     profile::{ProfileRecord, load_profile_by_account_id},
-    rate_limit::{AbuseBucket, AbuseLimit},
+    rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, ClientIdentity, labeled_discriminator},
     state::AppState,
     tokens::generate_secret_token,
     validation::{validate_audience, validate_capabilities},
@@ -26,7 +26,9 @@ use crate::{
 const REQUEST_TICKET_LIMIT: AbuseLimit = AbuseLimit::new(60, StdDuration::from_secs(60));
 const VERIFY_TICKET_LIMIT: AbuseLimit = AbuseLimit::new(120, StdDuration::from_secs(60));
 const REVOKE_TICKET_LIMIT: AbuseLimit = AbuseLimit::new(20, StdDuration::from_secs(60));
-const AUTH_COARSE_LIMIT: AbuseLimit = AbuseLimit::new(600, StdDuration::from_secs(60));
+const AUTH_ACCOUNT_LIMIT: AbuseLimit = AbuseLimit::new(120, StdDuration::from_secs(60));
+const AUTH_CLIENT_LIMIT: AbuseLimit = AbuseLimit::new(600, StdDuration::from_secs(60));
+const AUTH_GLOBAL_LIMIT: AbuseLimit = AbuseLimit::new(10_000, StdDuration::from_secs(60));
 
 #[derive(Deserialize)]
 struct TicketRequest {
@@ -68,10 +70,11 @@ struct ActiveTicket {
 pub async fn request_ticket(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
+        let client = state.rate_limiter.client_identity(req);
         let payload = req.parse_json::<TicketRequest>().await.map_err(|_| {
             BackendError::bad_request("invalid_ticket_request", "Could not parse ticket request.")
         })?;
-        request_ticket_inner(state, payload).await
+        request_ticket_inner(state, &client, payload).await
     }
     .await;
     render_result(res, result);
@@ -81,6 +84,7 @@ pub async fn request_ticket(depot: &Depot, req: &mut Request, res: &mut Response
 pub async fn verify_ticket(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
+        let client = state.rate_limiter.client_identity(req);
         let payload = req.parse_json::<TicketVerifyRequest>().await.map_err(|_| {
             BackendError::bad_request(
                 "invalid_ticket_request",
@@ -97,7 +101,7 @@ pub async fn verify_ticket(depot: &Depot, req: &mut Request, res: &mut Response)
             .map_err(|_| {
                 BackendError::bad_request("invalid_audience", "Audience is not supported.")
             })?;
-        verify_ticket_inner(state, &ticket, audience).await
+        verify_ticket_inner(state, &client, &ticket, audience).await
     }
     .await;
     render_result(res, result);
@@ -107,13 +111,14 @@ pub async fn verify_ticket(depot: &Depot, req: &mut Request, res: &mut Response)
 pub async fn revoke_ticket(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
+        let client = state.rate_limiter.client_identity(req);
         let payload = req.parse_json::<TicketRevokeRequest>().await.map_err(|_| {
             BackendError::bad_request(
                 "invalid_ticket_request",
                 "Could not parse ticket revoke request.",
             )
         })?;
-        revoke_ticket_inner(state, SecretString::from(payload.ticket)).await
+        revoke_ticket_inner(state, &client, SecretString::from(payload.ticket)).await
     }
     .await;
     render_result(res, result);
@@ -182,19 +187,52 @@ pub async fn create_session_and_ticket(
 
 async fn request_ticket_inner(
     state: &AppState,
+    client: &ClientIdentity,
     payload: TicketRequest,
 ) -> Result<BackendAuthTicket, BackendError> {
     let session_token = SecretString::from(payload.session_token);
     let session_hash = state.token_hasher.hash_secret(&session_token)?;
-    state.rate_limiter.check_endpoint(
-        AbuseBucket::RequestTicketSession,
-        &session_hash,
-        REQUEST_TICKET_LIMIT,
-        AUTH_COARSE_LIMIT,
-    )?;
+    let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+    state
+        .rate_limiter
+        .check_many(
+            &state.pool,
+            &[
+                AbuseCheck::session(
+                    AbuseBucket::RequestTicketSession,
+                    session_hash,
+                    REQUEST_TICKET_LIMIT,
+                ),
+                AbuseCheck::client_subnet(
+                    AbuseBucket::RequestTicketSession,
+                    client_subnet_hash,
+                    AUTH_CLIENT_LIMIT,
+                ),
+                AbuseCheck::global(AbuseBucket::RequestTicketSession, AUTH_GLOBAL_LIMIT),
+            ],
+            Some(client),
+        )
+        .await?;
     let audience = validate_audience(payload.audience)?;
     let requested_capabilities = validate_capabilities(payload.requested_capabilities)?;
     let session = load_active_session(state, &session_token).await?;
+    let account_discriminator = labeled_discriminator(
+        &state.warden_lookup_hasher,
+        "account",
+        session.account_id.as_bytes(),
+    )?;
+    state
+        .rate_limiter
+        .check_many(
+            &state.pool,
+            &[AbuseCheck::account(
+                AbuseBucket::RequestTicketSession,
+                account_discriminator,
+                AUTH_ACCOUNT_LIMIT,
+            )],
+            Some(client),
+        )
+        .await?;
     if session.status != AccountStatus::Active {
         return Err(inactive_account_error(session.status));
     }
@@ -356,16 +394,32 @@ async fn load_active_session(
 
 async fn verify_ticket_inner(
     state: &AppState,
+    client: &ClientIdentity,
     ticket: &SecretString,
     expected_audience: AuthAudience,
 ) -> Result<TicketVerificationResponse, BackendError> {
     let ticket_hash = state.token_hasher.hash_secret(ticket)?;
-    state.rate_limiter.check_endpoint(
-        AbuseBucket::VerifyTicketToken,
-        &ticket_hash,
-        VERIFY_TICKET_LIMIT,
-        AUTH_COARSE_LIMIT,
-    )?;
+    let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+    state
+        .rate_limiter
+        .check_many(
+            &state.pool,
+            &[
+                AbuseCheck::ticket(
+                    AbuseBucket::VerifyTicketToken,
+                    ticket_hash,
+                    VERIFY_TICKET_LIMIT,
+                ),
+                AbuseCheck::client_subnet(
+                    AbuseBucket::VerifyTicketToken,
+                    client_subnet_hash,
+                    AUTH_CLIENT_LIMIT,
+                ),
+                AbuseCheck::global(AbuseBucket::VerifyTicketToken, AUTH_GLOBAL_LIMIT),
+            ],
+            Some(client),
+        )
+        .await?;
     let Some(active) = load_active_ticket(state, ticket, expected_audience).await? else {
         return Ok(TicketVerificationResponse {
             active: false,
@@ -449,15 +503,31 @@ async fn load_ticket_capabilities(
 
 async fn revoke_ticket_inner(
     state: &AppState,
+    client: &ClientIdentity,
     ticket: SecretString,
 ) -> Result<serde_json::Value, BackendError> {
     let ticket_hash = state.token_hasher.hash_secret(&ticket)?;
-    state.rate_limiter.check_endpoint(
-        AbuseBucket::RevokeTicketToken,
-        &ticket_hash,
-        REVOKE_TICKET_LIMIT,
-        AUTH_COARSE_LIMIT,
-    )?;
+    let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+    state
+        .rate_limiter
+        .check_many(
+            &state.pool,
+            &[
+                AbuseCheck::ticket(
+                    AbuseBucket::RevokeTicketToken,
+                    ticket_hash,
+                    REVOKE_TICKET_LIMIT,
+                ),
+                AbuseCheck::client_subnet(
+                    AbuseBucket::RevokeTicketToken,
+                    client_subnet_hash,
+                    AUTH_CLIENT_LIMIT,
+                ),
+                AbuseCheck::global(AbuseBucket::RevokeTicketToken, AUTH_GLOBAL_LIMIT),
+            ],
+            Some(client),
+        )
+        .await?;
     let row = sqlx::query!(
         r#"
         SELECT

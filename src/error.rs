@@ -8,6 +8,7 @@ pub enum BackendError {
         status: StatusCode,
         code: &'static str,
         message: &'static str,
+        retry_after_seconds: Option<u64>,
     },
     #[error("configuration error: {0}")]
     Config(String),
@@ -28,6 +29,7 @@ impl BackendError {
             status: StatusCode::BAD_REQUEST,
             code,
             message,
+            retry_after_seconds: None,
         }
     }
 
@@ -37,6 +39,7 @@ impl BackendError {
             status: StatusCode::UNAUTHORIZED,
             code,
             message,
+            retry_after_seconds: None,
         }
     }
 
@@ -46,6 +49,7 @@ impl BackendError {
             status: StatusCode::FORBIDDEN,
             code,
             message,
+            retry_after_seconds: None,
         }
     }
 
@@ -55,15 +59,17 @@ impl BackendError {
             status: StatusCode::CONFLICT,
             code,
             message,
+            retry_after_seconds: None,
         }
     }
 
     #[must_use]
-    pub const fn too_many_requests(code: &'static str, message: &'static str) -> Self {
+    pub const fn rate_limited(retry_after_seconds: u64) -> Self {
         Self::Api {
             status: StatusCode::TOO_MANY_REQUESTS,
-            code,
-            message,
+            code: "rate_limited",
+            message: "Too many attempts. Try again later.",
+            retry_after_seconds: Some(retry_after_seconds),
         }
     }
 
@@ -73,6 +79,7 @@ impl BackendError {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code,
             message,
+            retry_after_seconds: None,
         }
     }
 
@@ -106,19 +113,41 @@ impl BackendError {
             Self::Password => "Could not prepare the password verifier.",
         }
     }
+
+    #[must_use]
+    pub const fn retry_after_seconds(&self) -> Option<u64> {
+        match self {
+            Self::Api {
+                retry_after_seconds,
+                ..
+            } => *retry_after_seconds,
+            Self::Config(_)
+            | Self::Database(_)
+            | Self::Migration(_)
+            | Self::Crypto
+            | Self::Password => None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
 struct ErrorResponse {
     error: &'static str,
     message: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_seconds: Option<u64>,
 }
 
 pub fn render_error(res: &mut Response, error: BackendError) {
+    let retry_after_seconds = error.retry_after_seconds();
+    if let Some(retry_after_seconds) = retry_after_seconds {
+        let _ = res.add_header("Retry-After", retry_after_seconds.to_string(), true);
+    }
     res.status_code(error.status());
     res.render(Json(ErrorResponse {
         error: error.code(),
         message: error.safe_message(),
+        retry_after_seconds,
     }));
 }
 
@@ -129,5 +158,37 @@ where
     match result {
         Ok(payload) => res.render(Json(payload)),
         Err(error) => render_error(res, error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use salvo::prelude::Response;
+
+    use super::{BackendError, render_error};
+
+    #[test]
+    fn rate_limited_error_carries_retry_after() {
+        let error = BackendError::rate_limited(42);
+
+        assert_eq!(error.code(), "rate_limited");
+        assert_eq!(error.retry_after_seconds(), Some(42));
+    }
+
+    #[test]
+    fn retry_after_header_is_present_on_rate_limit_response() {
+        let mut response = Response::default();
+
+        render_error(&mut response, BackendError::rate_limited(17));
+
+        assert_eq!(
+            response
+                .headers()
+                .get("retry-after")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "17"
+        );
     }
 }

@@ -1,3 +1,5 @@
+use std::time::Duration as StdDuration;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -10,6 +12,7 @@ use crate::{
     error::{BackendError, render_result},
     http::state_from_depot,
     model::AuthCapability,
+    rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, labeled_discriminator},
     warden::{
         audit::{AdminAuditEventInput, insert_admin_audit_event},
         clamp_limit, digest_prefix, path_uuid,
@@ -20,6 +23,13 @@ use crate::{
         },
     },
 };
+
+const ARTIFACT_UPLOAD_ACCOUNT_LIMIT: AbuseLimit = AbuseLimit::new(20, StdDuration::from_secs(60));
+const ARTIFACT_UPLOAD_CLIENT_LIMIT: AbuseLimit = AbuseLimit::new(100, StdDuration::from_secs(60));
+const ARTIFACT_UPLOAD_BYTE_LIMIT: AbuseLimit = AbuseLimit::new(
+    (MAX_WARDEN_CODE_ARTIFACT_BYTES as u64) * 10,
+    StdDuration::from_secs(60),
+);
 
 #[derive(Debug, Deserialize)]
 struct ArtifactUploadBody {
@@ -67,6 +77,7 @@ struct ArtifactListResponse {
 pub async fn upload_artifact(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
+        let client = state.rate_limiter.client_identity(req);
         let actor =
             require_backend_capability(state, req, AuthCapability::WardenArtifactUpload).await?;
         let body = req.parse_json::<ArtifactUploadBody>().await.map_err(|_| {
@@ -86,6 +97,37 @@ pub async fn upload_artifact(depot: &Depot, req: &mut Request, res: &mut Respons
             BackendError::bad_request("invalid_warden_artifact", "Artifact bytes must be base64.")
         })?;
         let byte_len = bytes.len();
+        let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+        let account_hash = labeled_discriminator(
+            &state.warden_lookup_hasher,
+            "account",
+            actor.account_id.as_bytes(),
+        )?;
+        state
+            .rate_limiter
+            .check_many(
+                &state.pool,
+                &[
+                    AbuseCheck::account(
+                        AbuseBucket::WardenArtifactUpload,
+                        account_hash,
+                        ARTIFACT_UPLOAD_ACCOUNT_LIMIT,
+                    ),
+                    AbuseCheck::client_subnet(
+                        AbuseBucket::WardenArtifactUpload,
+                        client_subnet_hash,
+                        ARTIFACT_UPLOAD_CLIENT_LIMIT,
+                    ),
+                    AbuseCheck::byte_budget(
+                        AbuseBucket::WardenArtifactUpload,
+                        account_hash,
+                        ARTIFACT_UPLOAD_BYTE_LIMIT,
+                        byte_len as u64,
+                    ),
+                ],
+                Some(&client),
+            )
+            .await?;
         let blake3_digest: [u8; 32] = *blake3::hash(&bytes).as_bytes();
         let sha256_digest: [u8; 32] = Sha256::digest(&bytes).into();
         let static_metadata = static_metadata(&body, &bytes);

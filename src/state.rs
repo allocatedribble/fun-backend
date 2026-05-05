@@ -30,7 +30,7 @@ impl AppState {
             email_lookup_hasher: LookupHasher::new(config.email_lookup_key),
             warden_lookup_hasher: LookupHasher::new(config.warden_lookup_key),
             password_work_queue: Arc::new(PasswordWorkQueue::new(config.password_work)),
-            rate_limiter: AbuseRateLimiter::default(),
+            rate_limiter: AbuseRateLimiter::with_config(config.rate_limiter.clone()),
             config,
             started_at: Instant::now(),
         }

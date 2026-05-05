@@ -7,6 +7,7 @@ use crate::{
     config::{Config, RegistrationDefaultRole},
     error::BackendError,
     passwords::PasswordWorkConfig,
+    rate_limit::AbuseRateLimiterConfig,
     state::AppState,
 };
 
@@ -43,5 +44,6 @@ fn config(
         dev_return_verification_token,
         registration_default_role,
         password_work: PasswordWorkConfig::test_fast(),
+        rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
     }
 }

@@ -1,7 +1,7 @@
 # Fun Backend Data Manifest
 
 status: active
-scope: account_identity, authentication, authorization, encrypted_account_state, warden_device_subjects
+scope: account_identity, authentication, authorization, encrypted_account_state, warden_device_subjects, abuse_controls
 
 ## Stored Sensitive Data
 
@@ -35,12 +35,14 @@ scope: account_identity, authentication, authorization, encrypted_account_state,
 | `warden_account_blocks.lifted_by_account_id` | operational_security_data | Audit which privileged backend actor lifted a propagated Warden account block. | Admin unblock endpoint after backend capability authorization. | PostgreSQL `warden_account_blocks.lifted_by_account_id`, `lifted_at`. | Security audit retention cleanup or account deletion. | Backend Warden policy service and admin security tooling only. | Account deletion or audit retention cleanup. | redacted | metadata_only |
 | `warden_code_artifact.encrypted_ciphertext` | restricted_security_evidence | Store developer/admin uploaded suspicious machine-code artifact for static investigation. | Developer/admin upload endpoint after size and filename redaction checks. | Encrypted PostgreSQL `warden_code_artifacts.encrypted_ciphertext` or encrypted object store. | Short investigation window. | Developer/Admin only. | Delete artifact row/object or cryptoshred by key retirement. | never_log | never_send |
 | `warden_device_restricted_evidence.ciphertext` | secret_data | Store explicitly authorized, short-retention restricted Warden evidence after redaction. | Explicit security incident or developer/admin authorization only. | PostgreSQL `warden_device_restricted_evidence.ciphertext`, encrypted with AEAD. | Until `expires_at` or incident close, whichever is earlier by policy. | Security owner and automated verifier only. | Expiry cleanup or subject deletion; cryptoshred by key retirement. | never_log | never_send |
+| `abuse_rate_counters.discriminator` | pseudonymous/derived operational data | Distributed rate limiting by endpoint, subject lookup hash, client subnet hash, account/session/ticket/challenge/deployment label, byte budget, or global pressure. | Public account/auth and Warden boundaries after input shape validation and keyed discriminator derivation. | PostgreSQL `abuse_rate_counters.discriminator` with endpoint and dimension labels. | Short operational window plus cleanup policy; counters are not account history. | Backend abuse-control service only. | Expiry cleanup by `updated_at` and incident retention policy. | hashed | never_send |
 
 ## Explicit Non-Storage Rules
 
 - No raw passwords are stored in PostgreSQL, logs, diagnostics, frontend state, or editor AI context.
 - No raw session tokens or raw tickets are stored in PostgreSQL; only keyed HMAC lookup hashes are stored.
 - No raw email is stored in plaintext database columns or logs.
+- No raw IP address is stored for abuse-control counters; client dimensions use normalized, server-keyed subnet hashes.
 - Role-assignment audit metadata stores role wire names, action classes, and changed/no-op status only; it must not store raw emails, session tokens, tickets, or operator notes.
 - No raw stable hardware IDs, reusable device fingerprints, IP addresses, usernames, raw account identifiers, or hardware-identity fields are stored in public Warden evidence.
 - No raw Warden device keys, local install secrets, firmware values, platform values, storage values, GPU values, adapter values, or OS install values are stored; backend tables store only server-keyed digests and broad signal categories.

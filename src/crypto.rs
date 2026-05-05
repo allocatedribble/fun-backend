@@ -144,6 +144,7 @@ mod tests {
         config::{Config, RegistrationDefaultRole},
         crypto::CryptoRegistry,
         passwords::PasswordWorkConfig,
+        rate_limit::AbuseRateLimiterConfig,
     };
 
     #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +167,7 @@ mod tests {
             dev_return_verification_token: false,
             registration_default_role: RegistrationDefaultRole::None,
             password_work: PasswordWorkConfig::test_fast(),
+            rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
         })
     }
 

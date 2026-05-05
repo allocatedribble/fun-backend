@@ -26,7 +26,7 @@ use crate::{
         VerificationResponse,
     },
     profile::{ProfileRecord, generate_unique_handle, load_profile_by_account_id},
-    rate_limit::{AbuseBucket, AbuseLimit},
+    rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, ClientIdentity, labeled_discriminator},
     state::AppState,
     tokens::generate_secret_token,
     validation::{
@@ -38,8 +38,10 @@ use crate::{
 const REGISTER_EMAIL_LIMIT: AbuseLimit = AbuseLimit::new(5, StdDuration::from_secs(10 * 60));
 const REGISTER_RESEND_EMAIL_LIMIT: AbuseLimit = AbuseLimit::new(2, StdDuration::from_secs(10 * 60));
 const LOGIN_EMAIL_LIMIT: AbuseLimit = AbuseLimit::new(10, StdDuration::from_secs(5 * 60));
+const LOGIN_ACCOUNT_LIMIT: AbuseLimit = AbuseLimit::new(20, StdDuration::from_secs(5 * 60));
 const VERIFY_EMAIL_LIMIT: AbuseLimit = AbuseLimit::new(8, StdDuration::from_secs(10 * 60));
-const ACCOUNT_COARSE_LIMIT: AbuseLimit = AbuseLimit::new(300, StdDuration::from_secs(60));
+const ACCOUNT_CLIENT_LIMIT: AbuseLimit = AbuseLimit::new(300, StdDuration::from_secs(60));
+const ACCOUNT_GLOBAL_LIMIT: AbuseLimit = AbuseLimit::new(5_000, StdDuration::from_secs(60));
 const REGISTRATION_STATUS: &str = "registration_pending";
 const REGISTRATION_MESSAGE: &str =
     "If the address is eligible, verification instructions will be sent.";
@@ -74,8 +76,9 @@ struct RegistrationResponse {
 pub async fn register_account(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
+        let client = state.rate_limiter.client_identity(req);
         let payload = parse_account_request(req).await?;
-        register_account_inner(state, payload).await
+        register_account_inner(state, &client, payload).await
     }
     .await;
     render_result(res, result);
@@ -85,8 +88,9 @@ pub async fn register_account(depot: &Depot, req: &mut Request, res: &mut Respon
 pub async fn login_account(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
+        let client = state.rate_limiter.client_identity(req);
         let payload = parse_account_request(req).await?;
-        login_account_inner(state, payload).await
+        login_account_inner(state, &client, payload).await
     }
     .await;
     render_result(res, result);
@@ -96,13 +100,14 @@ pub async fn login_account(depot: &Depot, req: &mut Request, res: &mut Response)
 pub async fn verify_email(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
+        let client = state.rate_limiter.client_identity(req);
         let payload = req.parse_json::<VerifyEmailRequest>().await.map_err(|_| {
             BackendError::bad_request(
                 "invalid_account_request",
                 "Could not parse account request.",
             )
         })?;
-        verify_email_inner(state, payload).await
+        verify_email_inner(state, &client, payload).await
     }
     .await;
     render_result(res, result);
@@ -119,6 +124,7 @@ async fn parse_account_request(req: &mut Request) -> Result<AccountRequest, Back
 
 async fn register_account_inner(
     state: &AppState,
+    client: &ClientIdentity,
     payload: AccountRequest,
 ) -> Result<RegistrationResponse, BackendError> {
     let email = validate_email(&payload.email)?;
@@ -127,12 +133,27 @@ async fn register_account_inner(
     let email_lookup_hash = state
         .email_lookup_hasher
         .hash_bytes(email.canonical().as_bytes())?;
-    state.rate_limiter.check_endpoint(
-        AbuseBucket::RegisterEmail,
-        &email_lookup_hash,
-        REGISTER_EMAIL_LIMIT,
-        ACCOUNT_COARSE_LIMIT,
-    )?;
+    let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+    state
+        .rate_limiter
+        .check_many(
+            &state.pool,
+            &[
+                AbuseCheck::subject(
+                    AbuseBucket::RegisterEmail,
+                    email_lookup_hash,
+                    REGISTER_EMAIL_LIMIT,
+                ),
+                AbuseCheck::client_subnet(
+                    AbuseBucket::RegisterEmail,
+                    client_subnet_hash,
+                    ACCOUNT_CLIENT_LIMIT,
+                ),
+                AbuseCheck::global(AbuseBucket::RegisterEmail, ACCOUNT_GLOBAL_LIMIT),
+            ],
+            Some(client),
+        )
+        .await?;
     let mut tx = state.pool.begin().await?;
 
     let existing_account = sqlx::query!(
@@ -153,6 +174,7 @@ async fn register_account_inner(
         let resend_token = maybe_resend_verification_token(
             &mut tx,
             state,
+            client,
             row.account_id,
             row.status,
             &email_lookup_hash,
@@ -271,6 +293,7 @@ async fn register_account_inner(
 async fn maybe_resend_verification_token(
     tx: &mut Transaction<'_, Postgres>,
     state: &AppState,
+    client: &ClientIdentity,
     account_id: Uuid,
     status: AccountStatus,
     email_lookup_hash: &[u8; 32],
@@ -279,12 +302,28 @@ async fn maybe_resend_verification_token(
         return Ok(None);
     }
 
-    if let Err(error) = state.rate_limiter.check_endpoint(
-        AbuseBucket::RegisterResendEmail,
-        email_lookup_hash,
-        REGISTER_RESEND_EMAIL_LIMIT,
-        ACCOUNT_COARSE_LIMIT,
-    ) {
+    let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+    if let Err(error) = state
+        .rate_limiter
+        .check_many(
+            &state.pool,
+            &[
+                AbuseCheck::subject(
+                    AbuseBucket::RegisterResendEmail,
+                    *email_lookup_hash,
+                    REGISTER_RESEND_EMAIL_LIMIT,
+                ),
+                AbuseCheck::client_subnet(
+                    AbuseBucket::RegisterResendEmail,
+                    client_subnet_hash,
+                    ACCOUNT_CLIENT_LIMIT,
+                ),
+                AbuseCheck::global(AbuseBucket::RegisterResendEmail, ACCOUNT_GLOBAL_LIMIT),
+            ],
+            Some(client),
+        )
+        .await
+    {
         if error.code() == "rate_limited" {
             return Ok(None);
         }
@@ -378,6 +417,7 @@ fn record_duplicate_registration(
 
 async fn login_account_inner(
     state: &AppState,
+    client: &ClientIdentity,
     payload: AccountRequest,
 ) -> Result<AuthResponse, BackendError> {
     let email = validate_email(&payload.email)?;
@@ -387,12 +427,27 @@ async fn login_account_inner(
     let email_lookup_hash = state
         .email_lookup_hasher
         .hash_bytes(email.canonical().as_bytes())?;
-    state.rate_limiter.check_endpoint(
-        AbuseBucket::LoginEmail,
-        &email_lookup_hash,
-        LOGIN_EMAIL_LIMIT,
-        ACCOUNT_COARSE_LIMIT,
-    )?;
+    let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+    state
+        .rate_limiter
+        .check_many(
+            &state.pool,
+            &[
+                AbuseCheck::subject(
+                    AbuseBucket::LoginEmail,
+                    email_lookup_hash,
+                    LOGIN_EMAIL_LIMIT,
+                ),
+                AbuseCheck::client_subnet(
+                    AbuseBucket::LoginEmail,
+                    client_subnet_hash,
+                    ACCOUNT_CLIENT_LIMIT,
+                ),
+                AbuseCheck::global(AbuseBucket::LoginEmail, ACCOUNT_GLOBAL_LIMIT),
+            ],
+            Some(client),
+        )
+        .await?;
 
     let row = sqlx::query!(
         r#"
@@ -419,6 +474,23 @@ async fn login_account_inner(
     let Some(row) = row else {
         return Err(login_failed());
     };
+    let account_discriminator = labeled_discriminator(
+        &state.warden_lookup_hasher,
+        "account",
+        row.account_id.as_bytes(),
+    )?;
+    state
+        .rate_limiter
+        .check_many(
+            &state.pool,
+            &[AbuseCheck::account(
+                AbuseBucket::LoginEmail,
+                account_discriminator,
+                LOGIN_ACCOUNT_LIMIT,
+            )],
+            Some(client),
+        )
+        .await?;
 
     let needs_rehash = state
         .password_work_queue
@@ -497,16 +569,32 @@ async fn login_account_inner(
 
 async fn verify_email_inner(
     state: &AppState,
+    client: &ClientIdentity,
     payload: VerifyEmailRequest,
 ) -> Result<VerificationResponse, BackendError> {
     let token = SecretString::from(payload.token);
     let token_hash = state.token_hasher.hash_secret(&token)?;
-    state.rate_limiter.check_endpoint(
-        AbuseBucket::VerifyEmailToken,
-        &token_hash,
-        VERIFY_EMAIL_LIMIT,
-        ACCOUNT_COARSE_LIMIT,
-    )?;
+    let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+    state
+        .rate_limiter
+        .check_many(
+            &state.pool,
+            &[
+                AbuseCheck::subject(
+                    AbuseBucket::VerifyEmailToken,
+                    token_hash,
+                    VERIFY_EMAIL_LIMIT,
+                ),
+                AbuseCheck::client_subnet(
+                    AbuseBucket::VerifyEmailToken,
+                    client_subnet_hash,
+                    ACCOUNT_CLIENT_LIMIT,
+                ),
+                AbuseCheck::global(AbuseBucket::VerifyEmailToken, ACCOUNT_GLOBAL_LIMIT),
+            ],
+            Some(client),
+        )
+        .await?;
     let mut tx = state.pool.begin().await?;
     let row = sqlx::query!(
         r#"
@@ -630,15 +718,42 @@ mod tests {
         config::RegistrationDefaultRole,
         error::BackendError,
         model::{AccountStatus, AuthCapability},
+        rate_limit::ClientIdentity,
         state::AppState,
         test_support,
         validation::validate_email,
     };
 
     use super::{
-        AccountRequest, VerifyEmailRequest, login_account_inner, register_account_inner,
-        verify_email_inner,
+        AccountRequest, RegistrationResponse, VerifyEmailRequest,
+        login_account_inner as login_account_inner_impl,
+        register_account_inner as register_account_inner_impl,
+        verify_email_inner as verify_email_inner_impl,
     };
+
+    async fn register_account_inner(
+        state: &AppState,
+        payload: AccountRequest,
+    ) -> Result<RegistrationResponse, BackendError> {
+        let client = ClientIdentity::loopback();
+        register_account_inner_impl(state, &client, payload).await
+    }
+
+    async fn login_account_inner(
+        state: &AppState,
+        payload: AccountRequest,
+    ) -> Result<crate::model::AuthResponse, BackendError> {
+        let client = ClientIdentity::loopback();
+        login_account_inner_impl(state, &client, payload).await
+    }
+
+    async fn verify_email_inner(
+        state: &AppState,
+        payload: VerifyEmailRequest,
+    ) -> Result<crate::model::VerificationResponse, BackendError> {
+        let client = ClientIdentity::loopback();
+        verify_email_inner_impl(state, &client, payload).await
+    }
 
     #[sqlx::test(migrations = "./migrations")]
     async fn self_registration_persists_core_rows_without_local_operator(

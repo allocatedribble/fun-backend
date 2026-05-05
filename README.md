@@ -108,6 +108,18 @@ explicitly configured with `FUN_BACKEND_ARGON2_MEMORY_KIB`,
 `FUN_BACKEND_ARGON2_TIME_COST`, and `FUN_BACKEND_ARGON2_PARALLELISM`; invalid
 or extreme values fail startup.
 
+Abuse controls use a shared PostgreSQL fixed-window backend by default:
+`FUN_BACKEND_RATE_LIMITER_BACKEND=postgres`. The limiter checks explicit
+endpoint dimensions such as subject lookup hash, client subnet hash, account,
+session, ticket, deployment, byte budget, and global pressure. In-memory mode is
+only for tests or explicit local development and requires
+`FUN_BACKEND_ALLOW_IN_MEMORY_RATE_LIMITER=true`.
+
+Client identity defaults to the socket peer address. `FUN_BACKEND_TRUSTED_PROXIES`
+accepts comma-separated trusted proxy IPs or CIDRs; only requests from those
+proxies may use `FUN_BACKEND_CLIENT_IP_HEADER` such as `x-forwarded-for`.
+Limiter keys never use raw emails, raw tokens, or raw IP strings.
+
 PostgreSQL 18+ images store data under a major-versioned subdirectory, so the
 compose volume mounts `/var/lib/postgresql` instead of the older
 `/var/lib/postgresql/data` path.

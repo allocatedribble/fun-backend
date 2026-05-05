@@ -6,6 +6,9 @@ use url::{Host, Url};
 use crate::{
     error::BackendError,
     passwords::{Argon2PasswordConfig, PasswordWorkConfig},
+    rate_limit::{
+        AbuseRateLimiterConfig, ClientIdentityConfig, RateLimiterBackend, parse_trusted_proxies,
+    },
 };
 
 const KEY_BYTES: usize = 32;
@@ -17,6 +20,10 @@ const PASSWORD_QUEUE_TIMEOUT_MS_ENV: &str = "FUN_BACKEND_PASSWORD_QUEUE_TIMEOUT_
 const ARGON2_MEMORY_KIB_ENV: &str = "FUN_BACKEND_ARGON2_MEMORY_KIB";
 const ARGON2_TIME_COST_ENV: &str = "FUN_BACKEND_ARGON2_TIME_COST";
 const ARGON2_PARALLELISM_ENV: &str = "FUN_BACKEND_ARGON2_PARALLELISM";
+const RATE_LIMITER_BACKEND_ENV: &str = "FUN_BACKEND_RATE_LIMITER_BACKEND";
+const ALLOW_IN_MEMORY_RATE_LIMITER_ENV: &str = "FUN_BACKEND_ALLOW_IN_MEMORY_RATE_LIMITER";
+const TRUSTED_PROXIES_ENV: &str = "FUN_BACKEND_TRUSTED_PROXIES";
+const CLIENT_IP_HEADER_ENV: &str = "FUN_BACKEND_CLIENT_IP_HEADER";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationDefaultRole {
@@ -38,6 +45,7 @@ pub struct Config {
     pub dev_return_verification_token: bool,
     pub registration_default_role: RegistrationDefaultRole,
     pub password_work: PasswordWorkConfig,
+    pub rate_limiter: AbuseRateLimiterConfig,
 }
 
 impl Config {
@@ -68,6 +76,8 @@ impl Config {
             auto_grant_local_operator,
         )?;
         let password_work = password_work_config_from_env()?;
+        let rate_limiter = rate_limiter_config_from_env()?;
+        rate_limiter.validate()?;
 
         validate_production_guards(
             bind_addr,
@@ -89,6 +99,7 @@ impl Config {
             dev_return_verification_token,
             registration_default_role,
             password_work,
+            rate_limiter,
         })
     }
 }
@@ -123,6 +134,55 @@ fn password_work_config_from_env() -> Result<PasswordWorkConfig, BackendError> {
         env_u32(ARGON2_PARALLELISM_ENV, default_argon2.parallelism())?,
     )?;
     PasswordWorkConfig::new(workers, queue_timeout, argon2)
+}
+
+fn rate_limiter_config_from_env() -> Result<AbuseRateLimiterConfig, BackendError> {
+    let default = AbuseRateLimiterConfig::default();
+    let backend = match env::var(RATE_LIMITER_BACKEND_ENV) {
+        Ok(value) => RateLimiterBackend::parse(&value)?,
+        Err(env::VarError::NotPresent) => default.backend(),
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(BackendError::Config(format!(
+                "{RATE_LIMITER_BACKEND_ENV} must be valid Unicode."
+            )));
+        }
+    };
+    let allow_in_memory = env_bool(ALLOW_IN_MEMORY_RATE_LIMITER_ENV)?;
+    let trusted_proxies = match env::var(TRUSTED_PROXIES_ENV) {
+        Ok(value) => parse_trusted_proxies(Some(&value))?,
+        Err(env::VarError::NotPresent) => default.client_identity().trusted_proxies().to_vec(),
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(BackendError::Config(format!(
+                "{TRUSTED_PROXIES_ENV} must be valid Unicode."
+            )));
+        }
+    };
+    let client_ip_header = match env::var(CLIENT_IP_HEADER_ENV) {
+        Ok(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_ascii_lowercase())
+            }
+        }
+        Err(env::VarError::NotPresent) => default
+            .client_identity()
+            .client_ip_header()
+            .map(ToOwned::to_owned),
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(BackendError::Config(format!(
+                "{CLIENT_IP_HEADER_ENV} must be valid Unicode."
+            )));
+        }
+    };
+    Ok(AbuseRateLimiterConfig::new(
+        backend,
+        allow_in_memory,
+        ClientIdentityConfig::new(trusted_proxies, client_ip_header),
+        default.max_keys_per_bucket(),
+        default.idle_eviction(),
+    ))
 }
 
 fn registration_default_role_from_env(
@@ -267,8 +327,9 @@ mod tests {
     use crate::passwords::{Argon2PasswordConfig, PasswordWorkConfig};
 
     use super::{
-        RegistrationDefaultRole, duration_millis, public_url_is_loopback,
-        registration_default_role_from_env, validate_production_guards,
+        AbuseRateLimiterConfig, ClientIdentityConfig, RateLimiterBackend, RegistrationDefaultRole,
+        duration_millis, public_url_is_loopback, registration_default_role_from_env,
+        validate_production_guards,
     };
 
     #[test]
@@ -448,5 +509,31 @@ mod tests {
         assert!(Argon2PasswordConfig::new(8, 0, 1).is_err());
         assert!(Argon2PasswordConfig::new(8, 1, 0).is_err());
         assert!(Argon2PasswordConfig::new(8, 1, 9).is_err());
+    }
+
+    #[test]
+    fn production_rate_limiter_rejects_in_memory_without_explicit_allow() {
+        assert!(
+            AbuseRateLimiterConfig::new(
+                RateLimiterBackend::InMemory,
+                false,
+                ClientIdentityConfig::default(),
+                128,
+                std::time::Duration::from_secs(60),
+            )
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AbuseRateLimiterConfig::new(
+                RateLimiterBackend::InMemory,
+                true,
+                ClientIdentityConfig::default(),
+                128,
+                std::time::Duration::from_secs(60),
+            )
+            .validate()
+            .is_ok()
+        );
     }
 }

@@ -1,3 +1,5 @@
+use std::time::Duration as StdDuration;
+
 use rand_core::{OsRng, RngCore};
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -6,11 +8,17 @@ use time::{Duration, OffsetDateTime};
 use crate::{
     error::{BackendError, render_result},
     http::state_from_depot,
+    rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, labeled_discriminator},
     warden::{decode_digest_hex, encode_hex, policy::require_backend_actor},
 };
 
 const WARDEN_CHALLENGE_TTL_SECONDS: i64 = 60;
 const MAX_DEPLOYMENT_ID_BYTES: usize = 64;
+const WARDEN_CHALLENGE_DEPLOYMENT_LIMIT: AbuseLimit =
+    AbuseLimit::new(120, StdDuration::from_secs(60));
+const WARDEN_CHALLENGE_CLIENT_LIMIT: AbuseLimit = AbuseLimit::new(600, StdDuration::from_secs(60));
+const WARDEN_CHALLENGE_GLOBAL_LIMIT: AbuseLimit =
+    AbuseLimit::new(10_000, StdDuration::from_secs(60));
 
 #[derive(Debug, Deserialize)]
 struct WardenChallengeBody {
@@ -45,6 +53,7 @@ struct WardenChallengeResponseBody {
 pub async fn issue_challenge(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
+        let client = state.rate_limiter.client_identity(req);
         let actor = require_backend_actor(state, req).await?;
         let body = req.parse_json::<WardenChallengeBody>().await.map_err(|_| {
             BackendError::bad_request(
@@ -56,6 +65,32 @@ pub async fn issue_challenge(depot: &Depot, req: &mut Request, res: &mut Respons
         validate_deployment_id(&body.deployment_id)?;
         let package_digest = decode_digest_hex(&body.package_digest)?;
         let executable_digest = decode_digest_hex(&body.executable_digest)?;
+        let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+        let deployment_hash = labeled_discriminator(
+            &state.warden_lookup_hasher,
+            "deployment",
+            body.deployment_id.as_bytes(),
+        )?;
+        state
+            .rate_limiter
+            .check_many(
+                &state.pool,
+                &[
+                    AbuseCheck::deployment(
+                        AbuseBucket::WardenChallenge,
+                        deployment_hash,
+                        WARDEN_CHALLENGE_DEPLOYMENT_LIMIT,
+                    ),
+                    AbuseCheck::client_subnet(
+                        AbuseBucket::WardenChallenge,
+                        client_subnet_hash,
+                        WARDEN_CHALLENGE_CLIENT_LIMIT,
+                    ),
+                    AbuseCheck::global(AbuseBucket::WardenChallenge, WARDEN_CHALLENGE_GLOBAL_LIMIT),
+                ],
+                Some(&client),
+            )
+            .await?;
         let mut challenge_id = [0_u8; 32];
         let mut nonce = [0_u8; 32];
         OsRng.fill_bytes(&mut challenge_id);
