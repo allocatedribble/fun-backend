@@ -4,6 +4,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use url::{Host, Url};
 
 use crate::{
+    db::DbPoolConfig,
     error::BackendError,
     passwords::{Argon2PasswordConfig, PasswordWorkConfig},
     rate_limit::{
@@ -24,6 +25,12 @@ const RATE_LIMITER_BACKEND_ENV: &str = "FUN_BACKEND_RATE_LIMITER_BACKEND";
 const ALLOW_IN_MEMORY_RATE_LIMITER_ENV: &str = "FUN_BACKEND_ALLOW_IN_MEMORY_RATE_LIMITER";
 const TRUSTED_PROXIES_ENV: &str = "FUN_BACKEND_TRUSTED_PROXIES";
 const CLIENT_IP_HEADER_ENV: &str = "FUN_BACKEND_CLIENT_IP_HEADER";
+const DB_MAX_CONNECTIONS_ENV: &str = "FUN_BACKEND_DB_MAX_CONNECTIONS";
+const DB_MIN_CONNECTIONS_ENV: &str = "FUN_BACKEND_DB_MIN_CONNECTIONS";
+const DB_CONNECT_TIMEOUT_SECONDS_ENV: &str = "FUN_BACKEND_DB_CONNECT_TIMEOUT_SECONDS";
+const DB_ACQUIRE_TIMEOUT_SECONDS_ENV: &str = "FUN_BACKEND_DB_ACQUIRE_TIMEOUT_SECONDS";
+const DB_IDLE_TIMEOUT_SECONDS_ENV: &str = "FUN_BACKEND_DB_IDLE_TIMEOUT_SECONDS";
+const DB_MAX_LIFETIME_SECONDS_ENV: &str = "FUN_BACKEND_DB_MAX_LIFETIME_SECONDS";
 const ACTIVE_DATA_KEY_ID_ENV: &str = "FUN_BACKEND_ACTIVE_DATA_KEY_ID";
 const DATA_KEY_ENV_PREFIX: &str = "FUN_BACKEND_DATA_KEY_";
 const DATA_KEY_ENV_SUFFIX: &str = "_BASE64";
@@ -47,6 +54,7 @@ pub struct Config {
     pub active_data_key_id: String,
     pub dev_return_verification_token: bool,
     pub registration_default_role: RegistrationDefaultRole,
+    pub db_pool: DbPoolConfig,
     pub password_work: PasswordWorkConfig,
     pub rate_limiter: AbuseRateLimiterConfig,
 }
@@ -68,6 +76,7 @@ impl fmt::Debug for Config {
                 &self.dev_return_verification_token,
             )
             .field("registration_default_role", &self.registration_default_role)
+            .field("db_pool", &self.db_pool)
             .field("password_work", &self.password_work)
             .field("rate_limiter", &self.rate_limiter)
             .finish()
@@ -98,6 +107,7 @@ impl Config {
             env::var(REGISTRATION_DEFAULT_ROLE_ENV).ok().as_deref(),
             auto_grant_local_operator,
         )?;
+        let db_pool = db_pool_config_from_env_iter(env::vars())?;
         let password_work = password_work_config_from_env()?;
         let rate_limiter = rate_limiter_config_from_env()?;
         rate_limiter.validate()?;
@@ -121,6 +131,7 @@ impl Config {
             active_data_key_id,
             dev_return_verification_token,
             registration_default_role,
+            db_pool,
             password_work,
             rate_limiter,
         })
@@ -206,6 +217,69 @@ fn rate_limiter_config_from_env() -> Result<AbuseRateLimiterConfig, BackendError
         default.max_keys_per_bucket(),
         default.idle_eviction(),
     ))
+}
+
+fn db_pool_config_from_env_iter<I>(vars: I) -> Result<DbPoolConfig, BackendError>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let values: BTreeMap<String, String> = vars.into_iter().collect();
+    let default = DbPoolConfig::production_default()?;
+    DbPoolConfig::new(
+        env_u32_from_map(&values, DB_MAX_CONNECTIONS_ENV, default.max_connections())?,
+        env_u32_from_map(&values, DB_MIN_CONNECTIONS_ENV, default.min_connections())?,
+        Duration::from_secs(env_u64_from_map(
+            &values,
+            DB_CONNECT_TIMEOUT_SECONDS_ENV,
+            default.connect_timeout().as_secs(),
+        )?),
+        Duration::from_secs(env_u64_from_map(
+            &values,
+            DB_ACQUIRE_TIMEOUT_SECONDS_ENV,
+            default.acquire_timeout().as_secs(),
+        )?),
+        Duration::from_secs(env_u64_from_map(
+            &values,
+            DB_IDLE_TIMEOUT_SECONDS_ENV,
+            default.idle_timeout().as_secs(),
+        )?),
+        Duration::from_secs(env_u64_from_map(
+            &values,
+            DB_MAX_LIFETIME_SECONDS_ENV,
+            default.max_lifetime().as_secs(),
+        )?),
+    )
+}
+
+fn env_u32_from_map(
+    values: &BTreeMap<String, String>,
+    name: &'static str,
+    default: u32,
+) -> Result<u32, BackendError> {
+    env_parse_from_map(values, name, default)
+}
+
+fn env_u64_from_map(
+    values: &BTreeMap<String, String>,
+    name: &'static str,
+    default: u64,
+) -> Result<u64, BackendError> {
+    env_parse_from_map(values, name, default)
+}
+
+fn env_parse_from_map<T>(
+    values: &BTreeMap<String, String>,
+    name: &'static str,
+    default: T,
+) -> Result<T, BackendError>
+where
+    T: std::str::FromStr,
+{
+    values.get(name).map_or(Ok(default), |value| {
+        value
+            .parse::<T>()
+            .map_err(|_| BackendError::Config(format!("{name} must be a positive integer.")))
+    })
 }
 
 fn registration_default_role_from_env(
@@ -421,10 +495,10 @@ mod tests {
     use crate::passwords::{Argon2PasswordConfig, PasswordWorkConfig};
 
     use super::{
-        AbuseRateLimiterConfig, ClientIdentityConfig, RateLimiterBackend, RegistrationDefaultRole,
-        duration_millis, load_data_keys_from_env_iter, normalize_data_key_id,
-        public_url_is_loopback, registration_default_role_from_env, validate_data_keys,
-        validate_production_guards,
+        AbuseRateLimiterConfig, ClientIdentityConfig, DbPoolConfig, RateLimiterBackend,
+        RegistrationDefaultRole, db_pool_config_from_env_iter, duration_millis,
+        load_data_keys_from_env_iter, normalize_data_key_id, public_url_is_loopback,
+        registration_default_role_from_env, validate_data_keys, validate_production_guards,
     };
 
     #[test]
@@ -455,6 +529,7 @@ mod tests {
             active_data_key_id: "v1".to_owned(),
             dev_return_verification_token: false,
             registration_default_role: RegistrationDefaultRole::None,
+            db_pool: DbPoolConfig::test_fast(),
             password_work: PasswordWorkConfig::test_fast(),
             rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
         };
@@ -625,6 +700,63 @@ mod tests {
         assert_eq!(argon2.memory_kib(), 19 * 1024);
         assert_eq!(argon2.time_cost(), 2);
         assert_eq!(argon2.parallelism(), 1);
+    }
+
+    #[test]
+    fn database_pool_config_parses_env_values() {
+        let config = db_pool_config_from_env_iter([
+            (super::DB_MAX_CONNECTIONS_ENV.to_owned(), "16".to_owned()),
+            (super::DB_MIN_CONNECTIONS_ENV.to_owned(), "4".to_owned()),
+            (
+                super::DB_CONNECT_TIMEOUT_SECONDS_ENV.to_owned(),
+                "11".to_owned(),
+            ),
+            (
+                super::DB_ACQUIRE_TIMEOUT_SECONDS_ENV.to_owned(),
+                "7".to_owned(),
+            ),
+            (
+                super::DB_IDLE_TIMEOUT_SECONDS_ENV.to_owned(),
+                "120".to_owned(),
+            ),
+            (
+                super::DB_MAX_LIFETIME_SECONDS_ENV.to_owned(),
+                "600".to_owned(),
+            ),
+        ])
+        .unwrap();
+
+        assert_eq!(config.max_connections(), 16);
+        assert_eq!(config.min_connections(), 4);
+        assert_eq!(config.connect_timeout().as_secs(), 11);
+        assert_eq!(config.acquire_timeout().as_secs(), 7);
+        assert_eq!(config.idle_timeout().as_secs(), 120);
+        assert_eq!(config.max_lifetime().as_secs(), 600);
+    }
+
+    #[test]
+    fn invalid_database_pool_config_fails_startup() {
+        assert!(
+            db_pool_config_from_env_iter([
+                (super::DB_MAX_CONNECTIONS_ENV.to_owned(), "2".to_owned()),
+                (super::DB_MIN_CONNECTIONS_ENV.to_owned(), "3".to_owned()),
+            ])
+            .is_err()
+        );
+        assert!(
+            db_pool_config_from_env_iter([(
+                super::DB_ACQUIRE_TIMEOUT_SECONDS_ENV.to_owned(),
+                "0".to_owned(),
+            )])
+            .is_err()
+        );
+        assert!(
+            db_pool_config_from_env_iter([(
+                super::DB_MAX_CONNECTIONS_ENV.to_owned(),
+                "10000".to_owned(),
+            )])
+            .is_err()
+        );
     }
 
     #[test]

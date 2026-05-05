@@ -44,6 +44,10 @@ contract.
 ## Services
 
 - `GET /api/health`
+- `GET /api/health/live`
+- `GET /api/health/ready`
+- `GET /metrics`
+- `GET /api/metrics`
 - `POST /api/account/register`
 - `POST /api/account/verify-email`
 - `POST /api/account/login`
@@ -88,20 +92,24 @@ it memory-only, send it only as an `Authorization: Bearer ...` value, and treat
 both field names as secrets in logs and diagnostics.
 
 The Warden variant endpoints are policy and catalog control-plane APIs. The
-backend refuses VM program unlocks unless the protected function has a stored
+backend refuses VM-equivalent unlocks unless the protected function has a stored
 equivalence certification, the variant strategy was issued through a signed
 catalog, the hardware proof is fresh, and the unlock material expires before
-the Warden ticket. Bundle and evidence APIs reject public fields shaped like raw
-bytecode, raw hardware proof, raw key material, selected variant seeds, raw
-memory, usernames, IP addresses, or hardware identifiers.
+the Warden ticket. Native-region and process-measured variants can be selected
+only when backend policy explicitly allows that lower coverage class; they must
+not carry function-contract or equivalence claims. Bundle and evidence APIs
+reject public fields shaped like raw bytecode, raw hardware proof, raw key
+material, selected variant seeds, raw memory, usernames, IP addresses, or
+hardware identifiers.
 
 Variant catalog issuance is the server-side code menu. Clients may provide
 bounded request context, but the backend selects the code variant, signs the
 catalog and ticket, binds the selection receipt to the selected sealed program,
 and returns only a sealed bundle reference plus a redacted unlock policy
-summary. Variant entries bind package/runtime/VM ABI, function contract,
-sealed-program, handler-island, inflation, opcode-numbering, register-remap,
-block-layout, and superinstruction strategy digests. Runtime-policy JIT
+summary. Variant entries bind package/runtime/VM ABI, protection coverage,
+optional function contract, sealed-program, handler-island, inflation,
+opcode-numbering, register-remap, block-layout, and superinstruction strategy
+digests. Runtime-policy JIT
 variants are selectable only when the signed backend policy and platform gates
 permit them; otherwise the service demotes to interpreter, quickened,
 superinstruction, AOT, cathedral-inflated, or observation-only families.
@@ -180,6 +188,22 @@ key and write compact rows to `data_key_rotation_audit`.
 PostgreSQL 18+ images store data under a major-versioned subdirectory, so the
 compose volume mounts `/var/lib/postgresql` instead of the older
 `/var/lib/postgresql/data` path.
+
+PostgreSQL pool sizing and timeouts are explicit runtime configuration:
+`FUN_BACKEND_DB_MAX_CONNECTIONS`, `FUN_BACKEND_DB_MIN_CONNECTIONS`,
+`FUN_BACKEND_DB_CONNECT_TIMEOUT_SECONDS`,
+`FUN_BACKEND_DB_ACQUIRE_TIMEOUT_SECONDS`,
+`FUN_BACKEND_DB_IDLE_TIMEOUT_SECONDS`, and
+`FUN_BACKEND_DB_MAX_LIFETIME_SECONDS`. Defaults keep local development at
+eight max connections with a five-second acquire timeout. Startup rejects zero
+or excessive values and `min_connections > max_connections`.
+
+Health endpoints are split by dependency depth. `/api/health/live` reports only
+process liveness. `/api/health/ready` and the compatibility `/api/health`
+check DB acquisition, DB reachability, applied migrations, loaded crypto
+configuration, and the production rate-limiter backend. `/metrics` and
+`/api/metrics` expose compact Prometheus-compatible pool and abuse-control
+counters without account, email, token, or IP labels.
 
 ```powershell
 $env:DATABASE_URL="postgres://fun_backend:fun_backend_dev_password@127.0.0.1:5432/fun_backend"

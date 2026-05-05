@@ -162,6 +162,7 @@ mod tests {
     use crate::{
         config::{Config, RegistrationDefaultRole},
         crypto::CryptoRegistry,
+        db::DbPoolConfig,
         passwords::PasswordWorkConfig,
         rate_limit::AbuseRateLimiterConfig,
     };
@@ -187,6 +188,7 @@ mod tests {
             active_data_key_id: active_key_id.to_owned(),
             dev_return_verification_token: false,
             registration_default_role: RegistrationDefaultRole::None,
+            db_pool: DbPoolConfig::test_fast(),
             password_work: PasswordWorkConfig::test_fast(),
             rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
         })

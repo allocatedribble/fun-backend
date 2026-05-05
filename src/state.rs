@@ -5,6 +5,7 @@ use sqlx::PgPool;
 use crate::{
     config::Config,
     crypto::CryptoRegistry,
+    db::DbPoolMetrics,
     passwords::PasswordWorkQueue,
     rate_limit::AbuseRateLimiter,
     tokens::{LookupHasher, WardenHmacKeys},
@@ -23,6 +24,7 @@ pub struct AppState {
     pub warden_variants: Arc<WardenVariantServiceState>,
     pub password_work_queue: Arc<PasswordWorkQueue>,
     pub rate_limiter: AbuseRateLimiter,
+    pub db_pool_metrics: DbPoolMetrics,
     started_at: Instant,
 }
 
@@ -43,6 +45,7 @@ impl AppState {
             warden_variants: Arc::new(WardenVariantServiceState::default()),
             password_work_queue: Arc::new(PasswordWorkQueue::new(config.password_work)),
             rate_limiter: AbuseRateLimiter::with_config(config.rate_limiter.clone()),
+            db_pool_metrics: DbPoolMetrics::default(),
             config,
             started_at: Instant::now(),
         }

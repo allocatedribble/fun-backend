@@ -57,7 +57,10 @@ pub async fn serve() -> Result<(), error::BackendError> {
 
 fn router(state: Arc<AppState>) -> Router {
     let api = Router::with_path("api")
-        .push(Router::with_path("health").get(http::health))
+        .push(Router::with_path("health").get(http::ready))
+        .push(Router::with_path("health/live").get(http::live))
+        .push(Router::with_path("health/ready").get(http::ready))
+        .push(Router::with_path("metrics").get(http::metrics))
         .push(Router::with_path("account/register").post(accounts::register_account))
         .push(Router::with_path("account/verify-email").post(accounts::verify_email))
         .push(Router::with_path("account/login").post(accounts::login_account))
@@ -143,6 +146,7 @@ fn router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .hoop(affix_state::inject(state))
+        .push(Router::with_path("metrics").get(http::metrics))
         .push(api)
         .push(frontend::router())
 }

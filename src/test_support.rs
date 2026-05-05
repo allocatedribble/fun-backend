@@ -5,6 +5,7 @@ use sqlx::PgPool;
 use crate::{
     authorization,
     config::{Config, RegistrationDefaultRole},
+    db::DbPoolConfig,
     error::BackendError,
     passwords::PasswordWorkConfig,
     rate_limit::AbuseRateLimiterConfig,
@@ -43,6 +44,7 @@ fn config(
         active_data_key_id: "v1".to_owned(),
         dev_return_verification_token,
         registration_default_role,
+        db_pool: DbPoolConfig::test_fast(),
         password_work: PasswordWorkConfig::test_fast(),
         rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
     }
