@@ -12,8 +12,8 @@ use fun_warden_core::{
     DeviceVariantFallbackPolicy, DeviceVariantPolicyMode, DeviceVariantStrategyBinding,
     DeviceVariantSuperinstructionStrategyDigest, ExecutionMode, PackageValidationStatus,
     PolicyDecision, ProtectedFunctionId, ProtectedPackageId, SignedVariantSelectionReceipt,
-    ValidatedDeviceSubject, WardenRuntimeBinaryDigest, WardenVmProgramUnlockCachePolicy,
-    WardenVmProgramUnlockClass,
+    ValidatedDeviceSubject, WardenProtectionCoverage, WardenProtectionCoverageRequirement,
+    WardenRuntimeBinaryDigest, WardenVmProgramUnlockCachePolicy, WardenVmProgramUnlockClass,
 };
 use fun_warden_protocol::Digest32;
 use fun_warden_variant_authority::{
@@ -131,7 +131,8 @@ struct StoredCodeVariantEntry {
     variant_id: u16,
     family: WardenServerSelectedVariantFamily,
     function_id: ProtectedFunctionId,
-    function_contract_digest: [u8; 32],
+    coverage: WardenProtectionCoverage,
+    function_contract_digest: Option<[u8; 32]>,
     sealed_program_digest: [u8; 32],
     handler_island_digest: [u8; 32],
     inflation_digest: [u8; 32],
@@ -196,7 +197,8 @@ pub struct WardenCodeVariantCatalogEntry {
     pub runtime_binary_digest: WardenRuntimeBinaryDigest,
     pub vm_abi_version: u32,
     pub function_id: ProtectedFunctionId,
-    pub function_contract_digest: String,
+    pub coverage: WardenProtectionCoverage,
+    pub function_contract_digest: Option<String>,
     pub sealed_program_digest: String,
     pub handler_island_digest: String,
     pub inflation_digest: String,
@@ -224,6 +226,7 @@ pub struct WardenCodeVariantSelectionInput {
     pub package_version_epoch: u64,
     pub risk_score: u16,
     pub backend_policy_epoch: u64,
+    pub minimum_required_coverage: WardenProtectionCoverageRequirement,
     pub requested_families: Option<Vec<WardenServerSelectedVariantFamily>>,
 }
 
@@ -234,6 +237,7 @@ pub struct WardenServerSelectedCodeVariant {
     pub family: WardenServerSelectedVariantFamily,
     pub profile: WardenCodeVariantProfile,
     pub function_id: ProtectedFunctionId,
+    pub coverage: WardenProtectionCoverage,
     pub sealed_bundle_ref: Option<String>,
     pub unlock_class: WardenVmProgramUnlockClass,
     pub sealed_program_digest_prefix: String,
@@ -587,6 +591,7 @@ impl StoredCodeVariantEntry {
             family: self.family,
             profile: self.profile,
             function_id: self.function_id,
+            coverage: self.coverage,
             sealed_bundle_ref: self.sealed_bundle_ref.clone(),
             unlock_class: self.unlock_class,
             sealed_program_digest_prefix: digest_prefix(&self.sealed_program_digest),
@@ -632,7 +637,12 @@ impl StoredCodeVariantEntry {
         hasher.update(&self.variant_id.to_le_bytes());
         hasher.update(&self.function_id.get().to_le_bytes());
         hasher.update(&self.sealed_program_digest);
-        hasher.update(&self.function_contract_digest);
+        hasher.update(self.coverage.label().as_bytes());
+        if let Some(function_contract_digest) = self.function_contract_digest {
+            hasher.update(&function_contract_digest);
+        } else {
+            hasher.update(&[0]);
+        }
         hasher.update(&self.handler_island_digest);
         hasher.update(&self.inflation_digest);
         hasher.update(&self.opcode_numbering_digest);
@@ -646,6 +656,7 @@ impl StoredCodeVariantEntry {
         hasher.update(&selection.risk_score.to_le_bytes());
         hasher.update(selection.region.as_bytes());
         hasher.update(selection.cohort.as_bytes());
+        hasher.update(selection.minimum_required_coverage.label().as_bytes());
         *hasher.finalize().as_bytes()
     }
 
@@ -655,6 +666,7 @@ impl StoredCodeVariantEntry {
             && selected.family == self.family
             && selected.profile == self.profile
             && selected.function_id == self.function_id
+            && selected.coverage == self.coverage
             && selected.unlock_class == self.unlock_class
             && selected.sealed_program_digest_prefix == digest_prefix(&self.sealed_program_digest)
             && selected.strategy_digest_prefix == digest_prefix(&self.strategy_digest)
@@ -734,7 +746,7 @@ fn validate_code_variant_entry(
     }
 
     let function_contract_digest =
-        decode_nonzero_digest_field(&entry.function_contract_digest, "function_contract_digest")?;
+        validate_code_variant_coverage(entry.coverage, entry.function_contract_digest.as_deref())?;
     let sealed_program_digest =
         decode_nonzero_digest_field(&entry.sealed_program_digest, "sealed_program_digest")?;
     let handler_island_digest =
@@ -781,6 +793,7 @@ fn validate_code_variant_entry(
         variant_id: entry.variant_id,
         family: entry.family,
         function_id: entry.function_id,
+        coverage: entry.coverage,
         function_contract_digest,
         sealed_program_digest,
         handler_island_digest,
@@ -796,6 +809,29 @@ fn validate_code_variant_entry(
         sealed_bundle_ref: entry.sealed_bundle_ref.clone(),
         revoked: false,
     })
+}
+
+fn validate_code_variant_coverage(
+    coverage: WardenProtectionCoverage,
+    function_contract_digest: Option<&str>,
+) -> Result<Option<[u8; 32]>, BackendError> {
+    if coverage.requires_function_contract() {
+        let Some(function_contract_digest) = function_contract_digest else {
+            return Err(BackendError::bad_request(
+                "warden_code_variant_coverage_invalid",
+                "VM-equivalent Warden variants require a function contract digest.",
+            ));
+        };
+        return decode_nonzero_digest_field(function_contract_digest, "function_contract_digest")
+            .map(Some);
+    }
+    if function_contract_digest.is_some() {
+        return Err(BackendError::bad_request(
+            "warden_code_variant_coverage_invalid",
+            "Native or process-level Warden coverage must not claim a function contract digest.",
+        ));
+    }
+    Ok(None)
 }
 
 fn select_server_code_variant<'a>(
@@ -820,6 +856,7 @@ fn select_server_code_variant<'a>(
             )
             || !variant_family_allowed_by_platform(entry.family, selection.platform_capability)
             || !variant_profile_allowed_for_session(entry.profile, selection.session_class)
+            || !variant_coverage_allowed_for_selection(entry, selection)
         {
             continue;
         }
@@ -841,6 +878,13 @@ fn select_server_code_variant<'a>(
             "Backend policy could not select an authorized Warden code variant.",
         )
     })
+}
+
+fn variant_coverage_allowed_for_selection(
+    entry: &StoredCodeVariantEntry,
+    selection: &WardenCodeVariantSelectionInput,
+) -> bool {
+    selection.minimum_required_coverage.accepts(entry.coverage)
 }
 
 fn validate_selection_input(
@@ -1017,6 +1061,7 @@ fn variant_selection_score(
 ) -> u32 {
     let mut score = 1_000_u32
         + family_priority(entry.family)
+        + coverage_priority(entry.coverage)
         + confidence_priority(selection.device_subject_confidence);
     score += match (entry.profile, selection.session_class) {
         (WardenCodeVariantProfile::Ranked, WardenSessionClass::Ranked) => 700,
@@ -1049,6 +1094,16 @@ fn family_priority(family: WardenServerSelectedVariantFamily) -> u32 {
         WardenServerSelectedVariantFamily::QuickenedInterpreter => 400,
         WardenServerSelectedVariantFamily::InterpreterPortable => 300,
         WardenServerSelectedVariantFamily::ObservationHidden => 200,
+    }
+}
+
+fn coverage_priority(coverage: WardenProtectionCoverage) -> u32 {
+    match coverage {
+        WardenProtectionCoverage::VirtualizedEquivalent => 500,
+        WardenProtectionCoverage::VirtualizedObservationOnly => 300,
+        WardenProtectionCoverage::NativeCallsiteGuarded => 220,
+        WardenProtectionCoverage::NativeRegionIntegrityOnly => 180,
+        WardenProtectionCoverage::ProcessMeasuredOnly => 80,
     }
 }
 
@@ -1326,9 +1381,6 @@ async fn issue_vm_program_unlock_inner(
     let package_digest = body.run_gate.package_status.package_id.as_bytes();
     let strategy_digest = body.run_gate.variant_strategy_digest.as_bytes();
     service
-        .ensure_equivalence_certified(package_digest, body.function_id, function_descriptor_digest)
-        .await?;
-    service
         .ensure_catalog_known(
             strategy_digest,
             package_digest,
@@ -1339,7 +1391,7 @@ async fn issue_vm_program_unlock_inner(
     service
         .ensure_catalog_revocation_current(strategy_digest, body.run_gate.ticket.revocation_epoch)
         .await?;
-    service
+    let selected_entry = service
         .ensure_selected_variant_unlock(
             strategy_digest,
             &body.selected_code_variant,
@@ -1348,6 +1400,15 @@ async fn issue_vm_program_unlock_inner(
             body.unlock_class,
         )
         .await?;
+    if selected_entry.coverage.requires_equivalence_evidence() {
+        service
+            .ensure_equivalence_certified(
+                package_digest,
+                body.function_id,
+                function_descriptor_digest,
+            )
+            .await?;
+    }
     ensure_hardware_proof_fresh(&body.hardware_run_proof, body.run_gate.now_epoch_ms)?;
     let unlock_ttl_ms = body
         .unlock_ttl_ms
@@ -1493,7 +1554,7 @@ impl WardenVariantServiceState {
         function_id: ProtectedFunctionId,
         sealed_program_digest: [u8; 32],
         unlock_class: WardenVmProgramUnlockClass,
-    ) -> Result<(), BackendError> {
+    ) -> Result<StoredCodeVariantEntry, BackendError> {
         self.ensure_selected_variant_matches(strategy_digest, selected)
             .await?;
         self.ensure_code_variant_available(
@@ -1513,7 +1574,7 @@ impl WardenVariantServiceState {
         variant_id: u16,
         sealed_program_digest: [u8; 32],
         unlock_class: WardenVmProgramUnlockClass,
-    ) -> Result<(), BackendError> {
+    ) -> Result<StoredCodeVariantEntry, BackendError> {
         let catalogs = self.catalogs.read().await;
         let Some(catalog) = catalogs.get(&strategy_digest) else {
             return Err(BackendError::forbidden(
@@ -1545,7 +1606,7 @@ impl WardenVariantServiceState {
                 "Warden code variant unlock does not match the selected sealed program.",
             ));
         }
-        Ok(())
+        Ok(entry.clone())
     }
 
     #[allow(
@@ -2047,14 +2108,15 @@ mod tests {
         WardenServerRunSecretShareHandle, WardenServerSelectedCodeVariant,
         WardenServerSelectedVariantFamily, WardenVariantServiceState, ensure_hardware_proof_fresh,
         ensure_unlock_material_ttl_fits_ticket, json_contains_forbidden_field,
+        validate_code_variant_coverage, variant_coverage_allowed_for_selection,
         variant_family_allowed_by_authority, variant_family_allowed_by_platform,
         variant_selection_score,
     };
     use fun_warden_core::{
         ChallengeNonceDigest, DeviceSubjectConfidenceClass, DeviceVariantAotArtifactDigests,
         DeviceVariantExecutionModes, DeviceVariantStrategyDigest, PairwiseDeviceSubjectDigest,
-        PolicyDecision, ProtectedFunctionId, ProtectedPackageId, WardenRuntimeBinaryDigest,
-        WardenVmProgramUnlockClass,
+        PolicyDecision, ProtectedFunctionId, ProtectedPackageId, WardenProtectionCoverage,
+        WardenProtectionCoverageRequirement, WardenRuntimeBinaryDigest, WardenVmProgramUnlockClass,
     };
     use fun_warden_vm::{WARDEN_VM_PROGRAM_GATE_SCHEMA_VERSION, WardenHardwareRunProof};
 
@@ -2069,7 +2131,8 @@ mod tests {
             variant_id,
             family: WardenServerSelectedVariantFamily::SuperinstructionHeavy,
             function_id,
-            function_contract_digest: [21; 32],
+            coverage: WardenProtectionCoverage::VirtualizedEquivalent,
+            function_contract_digest: Some([21; 32]),
             sealed_program_digest,
             handler_island_digest: [22; 32],
             inflation_digest: [23; 32],
@@ -2097,6 +2160,7 @@ mod tests {
             family: entry.family,
             profile: entry.profile,
             function_id: entry.function_id,
+            coverage: entry.coverage,
             sealed_bundle_ref: entry.sealed_bundle_ref.clone(),
             unlock_class: entry.unlock_class,
             sealed_program_digest_prefix: super::digest_prefix(&entry.sealed_program_digest),
@@ -2104,6 +2168,25 @@ mod tests {
             strategy_digest_prefix: super::digest_prefix(&entry.strategy_digest),
             revocation_epoch: entry.revocation_epoch,
             selected_by_backend_policy_epoch: policy_epoch,
+        }
+    }
+
+    fn selection_with_minimum_coverage(
+        minimum_required_coverage: WardenProtectionCoverageRequirement,
+    ) -> WardenCodeVariantSelectionInput {
+        WardenCodeVariantSelectionInput {
+            account_policy: PolicyDecision::Allow,
+            session_class: super::WardenSessionClass::Trusted,
+            device_subject_confidence: DeviceSubjectConfidenceClass::Strong,
+            platform_capability: WardenPlatformCapabilityClass::Portable,
+            region: "us-east".to_owned(),
+            cohort: "cohort-a".to_owned(),
+            challenge_nonce_digest: ChallengeNonceDigest::new([39; 32]).expect("challenge"),
+            package_version_epoch: 1,
+            risk_score: 100,
+            backend_policy_epoch: 2,
+            minimum_required_coverage,
+            requested_families: None,
         }
     }
 
@@ -2380,12 +2463,79 @@ mod tests {
             package_version_epoch: 1,
             risk_score: 900,
             backend_policy_epoch: 2,
+            minimum_required_coverage: WardenProtectionCoverageRequirement::AnyProtected,
             requested_families: None,
         };
 
         assert!(
             variant_selection_score(&observation, &selection)
                 > variant_selection_score(&protected, &selection)
+        );
+    }
+
+    #[test]
+    fn backend_requires_virtualized_equivalent_for_high_value_routine() {
+        let function_id = ProtectedFunctionId::new(23).expect("function");
+        let mut native_region = stored_entry(function_id, 20, [11; 32], [40; 32], 60);
+        native_region.coverage = WardenProtectionCoverage::NativeRegionIntegrityOnly;
+        native_region.function_contract_digest = None;
+        let virtualized = stored_entry(function_id, 21, [11; 32], [41; 32], 60);
+        let selection = selection_with_minimum_coverage(
+            WardenProtectionCoverageRequirement::VirtualizedEquivalent,
+        );
+
+        assert!(!variant_coverage_allowed_for_selection(
+            &native_region,
+            &selection
+        ));
+        assert!(variant_coverage_allowed_for_selection(
+            &virtualized,
+            &selection
+        ));
+    }
+
+    #[test]
+    fn backend_allows_native_region_integrity_for_low_value_routine() {
+        let function_id = ProtectedFunctionId::new(24).expect("function");
+        let mut native_region = stored_entry(function_id, 22, [12; 32], [42; 32], 70);
+        native_region.coverage = WardenProtectionCoverage::NativeRegionIntegrityOnly;
+        native_region.function_contract_digest = None;
+        let selection = selection_with_minimum_coverage(
+            WardenProtectionCoverageRequirement::NativeRegionIntegrityOrBetter,
+        );
+
+        assert!(variant_coverage_allowed_for_selection(
+            &native_region,
+            &selection
+        ));
+    }
+
+    #[test]
+    fn native_region_catalog_entry_rejects_function_contract_digest() {
+        let digest = "11".repeat(32);
+        let error = validate_code_variant_coverage(
+            WardenProtectionCoverage::NativeRegionIntegrityOnly,
+            Some(&digest),
+        )
+        .expect_err("native region coverage must not claim semantic contract");
+
+        assert_eq!(error.code(), "warden_code_variant_coverage_invalid");
+
+        assert_eq!(
+            validate_code_variant_coverage(
+                WardenProtectionCoverage::NativeRegionIntegrityOnly,
+                None
+            )
+            .expect("native region needs no function contract"),
+            None
+        );
+        assert!(
+            validate_code_variant_coverage(
+                WardenProtectionCoverage::VirtualizedEquivalent,
+                Some(&digest)
+            )
+            .expect("VM-equivalent coverage accepts contract")
+            .is_some()
         );
     }
 
