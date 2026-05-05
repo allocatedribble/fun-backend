@@ -5,11 +5,12 @@
     type WardenArtifactListItem
   } from '../api';
   import type { BackendAuthTicket } from '../auth';
+  import type { BackendTicketPurpose } from '../capabilities';
   import { onMount } from 'svelte';
 
   const MAX_ARTIFACT_BYTES = 16_777_216;
 
-  export let ticket: BackendAuthTicket;
+  export let getTicket: (purpose: BackendTicketPurpose) => Promise<BackendAuthTicket>;
 
   let artifactType = 'pe';
   let notes = '';
@@ -26,6 +27,7 @@
 
   async function refresh(): Promise<void> {
     try {
+      const ticket = await getTicket('warden_artifact_upload');
       artifacts = (await listWardenArtifacts(ticket)).artifacts;
     } catch (caught) {
       error = caught instanceof Error ? caught.message : String(caught);
@@ -49,6 +51,7 @@
     error = '';
     notice = '';
     try {
+      const ticket = await getTicket('warden_artifact_upload');
       const bytesBase64 = await readFileBase64(selectedFile);
       const result = await uploadWardenArtifact(ticket, {
         artifact_type: artifactType,

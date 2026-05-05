@@ -1,8 +1,9 @@
 <script lang="ts">
   import { resolveWardenFlag, type WardenFlag } from '../api';
   import type { BackendAuthTicket } from '../auth';
+  import type { BackendTicketPurpose } from '../capabilities';
 
-  export let ticket: BackendAuthTicket;
+  export let getTicket: (purpose: BackendTicketPurpose) => Promise<BackendAuthTicket>;
   export let flags: WardenFlag[] = [];
   export let canInvestigate = false;
   export let onChanged: () => void = () => {};
@@ -14,6 +15,7 @@
     busyFlagId = flagId;
     error = '';
     try {
+      const ticket = await getTicket('warden_investigate');
       await resolveWardenFlag(ticket, flagId, status);
       onChanged();
     } catch (caught) {

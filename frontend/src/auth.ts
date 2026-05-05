@@ -16,6 +16,13 @@ export type AuthCapability =
   | 'admin_users_read'
   | 'admin_users_write';
 
+export type AuthAudience =
+  | 'fun_backend'
+  | 'fun_editor'
+  | 'game_launcher'
+  | 'game_server'
+  | 'cdn';
+
 export type AccountProfileSummary = {
   subject: string;
   display_name: string;
@@ -58,6 +65,22 @@ export type VerificationResponse = {
   profile: AccountProfileSummary;
 };
 
+export type ActorRoleSummary = {
+  role: string;
+  label: string;
+};
+
+export type CapabilityDisplaySummary = {
+  capability: AuthCapability;
+  label: string;
+};
+
+export type CapabilityDiscoveryResponse = {
+  actor_id: string;
+  roles: ActorRoleSummary[];
+  effective_capabilities_by_audience: Partial<Record<AuthAudience, CapabilityDisplaySummary[]>>;
+};
+
 export const editorCapabilities: AuthCapability[] = [
   'read_entities',
   'read_components',
@@ -67,27 +90,6 @@ export const editorCapabilities: AuthCapability[] = [
   'mutate_entities',
   'apply_scene_patch'
 ];
-
-export const wardenBackendCapabilities: AuthCapability[] = [
-  'warden_read',
-  'warden_investigate',
-  'warden_artifact_upload',
-  'warden_block',
-  'admin_users_read',
-  'admin_users_write'
-];
-
-export const wardenDeveloperCapabilities: AuthCapability[] = [
-  'warden_read',
-  'warden_investigate',
-  'warden_artifact_upload'
-];
-
-export const wardenInvestigateCapabilities: AuthCapability[] = ['warden_read', 'warden_investigate'];
-
-export const wardenBlockCapabilities: AuthCapability[] = ['warden_read', 'warden_block'];
-
-export const wardenArtifactCapabilities: AuthCapability[] = ['warden_read', 'warden_artifact_upload'];
 
 export function hasCapability(ticket: BackendAuthTicket | null, capability: AuthCapability): boolean {
   return ticket?.capabilities.includes(capability) ?? false;

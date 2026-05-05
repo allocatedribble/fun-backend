@@ -1,4 +1,9 @@
-import { bearerHeaders, type AuthCapability, type BackendAuthTicket } from './auth';
+import {
+  bearerHeaders,
+  type AuthCapability,
+  type BackendAuthTicket,
+  type CapabilityDiscoveryResponse
+} from './auth';
 
 export type ApiFailure = {
   error?: string;
@@ -161,17 +166,20 @@ export type WardenArtifactUploadResponse = {
 
 export async function apiJson<T>(
   path: string,
-  init: RequestInit & { ticket?: BackendAuthTicket } = {}
+  init: RequestInit & { bearerToken?: string; ticket?: BackendAuthTicket } = {}
 ): Promise<T> {
-  const headers = new Headers(init.headers);
-  if (init.body && !headers.has('content-type')) {
+  const { bearerToken, ticket, ...requestInit } = init;
+  const headers = new Headers(requestInit.headers);
+  if (requestInit.body && !headers.has('content-type')) {
     headers.set('content-type', 'application/json');
   }
-  if (init.ticket) {
-    Object.entries(bearerHeaders(init.ticket)).forEach(([key, value]) => headers.set(key, value));
+  if (ticket) {
+    Object.entries(bearerHeaders(ticket)).forEach(([key, value]) => headers.set(key, value));
+  } else if (bearerToken) {
+    headers.set('authorization', `Bearer ${bearerToken}`);
   }
   const response = await fetch(path, {
-    ...init,
+    ...requestInit,
     headers
   });
   const payload = (await response.json().catch(() => ({}))) as T & ApiFailure;
@@ -179,6 +187,14 @@ export async function apiJson<T>(
     throw new Error(payload.message ?? payload.error ?? 'Backend request failed.');
   }
   return payload;
+}
+
+export async function getCapabilityDiscovery(
+  sessionToken: string
+): Promise<CapabilityDiscoveryResponse> {
+  return apiJson<CapabilityDiscoveryResponse>('/api/profile/capabilities', {
+    bearerToken: sessionToken
+  });
 }
 
 export async function requestBackendTicket(

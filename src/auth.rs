@@ -1,4 +1,4 @@
-use std::time::Duration as StdDuration;
+use std::{collections::BTreeMap, time::Duration as StdDuration};
 
 use salvo::prelude::*;
 use secrecy::{ExposeSecret, SecretString};
@@ -8,12 +8,16 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::{
-    authorization::resolve_ticket_capabilities,
+    authorization::{
+        DISCOVERABLE_AUDIENCES, effective_capabilities_for_audience, load_account_capabilities,
+        load_account_role_names, resolve_ticket_capabilities, role_display_label,
+    },
     error::{BackendError, render_result},
     history::{SessionRevokedV1, TicketIssuedV1, TicketRevokedV1, append_account_history},
     http::state_from_depot,
     model::{
-        AccountEventKind, AccountStatus, AuthAudience, AuthCapability, BackendAuthTicket,
+        AccountEventKind, AccountStatus, ActorRoleSummary, AuthAudience, AuthCapability,
+        BackendAuthTicket, CapabilityDiscoveryResponse, CapabilityDisplaySummary,
         TicketVerificationResponse,
     },
     profile::{ProfileRecord, load_profile_by_account_id},
@@ -145,6 +149,17 @@ pub async fn profile_me(depot: &Depot, req: &mut Request, res: &mut Response) {
         let state = state_from_depot(depot)?;
         let token = bearer_token(req)?;
         authenticate_bearer(state, &token).await
+    }
+    .await;
+    render_result(res, result);
+}
+
+#[handler]
+pub async fn profile_capabilities(depot: &Depot, req: &mut Request, res: &mut Response) {
+    let result = async {
+        let state = state_from_depot(depot)?;
+        let token = bearer_token(req)?;
+        profile_capabilities_inner(state, &token).await
     }
     .await;
     render_result(res, result);
@@ -641,6 +656,75 @@ async fn authenticate_bearer(
     ))
 }
 
+async fn profile_capabilities_inner(
+    state: &AppState,
+    token: &SecretString,
+) -> Result<CapabilityDiscoveryResponse, BackendError> {
+    match load_active_session(state, token).await {
+        Ok(session) => {
+            if session.status != AccountStatus::Active {
+                return Err(inactive_account_error(session.status));
+            }
+            let roles = load_account_role_names(&state.pool, session.account_id).await?;
+            let capabilities = load_account_capabilities(&state.pool, session.account_id).await?;
+            return Ok(capability_discovery_response(
+                session.profile.subject_id,
+                roles,
+                &capabilities,
+            ));
+        }
+        Err(error) if error.code() == "session_required" => {}
+        Err(error) => return Err(error),
+    }
+
+    if let Some(ticket) = load_active_ticket(state, token, AuthAudience::FunBackend).await? {
+        let capabilities = load_ticket_capabilities(state, ticket.ticket_id).await?;
+        return Ok(capability_discovery_response(
+            ticket.profile.subject_id,
+            Vec::new(),
+            &capabilities,
+        ));
+    }
+
+    Err(BackendError::unauthorized(
+        "session_required",
+        "A valid bearer session or fun_backend ticket is required.",
+    ))
+}
+
+fn capability_discovery_response(
+    subject_id: Uuid,
+    role_names: Vec<String>,
+    capabilities: &[AuthCapability],
+) -> CapabilityDiscoveryResponse {
+    let roles = role_names
+        .into_iter()
+        .map(|role| {
+            let label = role_display_label(role.as_str());
+            ActorRoleSummary { role, label }
+        })
+        .collect();
+    let effective_capabilities_by_audience = DISCOVERABLE_AUDIENCES
+        .into_iter()
+        .map(|audience| {
+            let capability_summaries = effective_capabilities_for_audience(capabilities, audience)
+                .into_iter()
+                .map(|capability| CapabilityDisplaySummary {
+                    capability,
+                    label: capability.display_label(),
+                })
+                .collect();
+            (audience.as_str(), capability_summaries)
+        })
+        .collect::<BTreeMap<_, _>>();
+
+    CapabilityDiscoveryResponse {
+        actor_id: subject_id.to_string(),
+        roles,
+        effective_capabilities_by_audience,
+    }
+}
+
 fn bearer_token(req: &Request) -> Result<SecretString, BackendError> {
     let value = req
         .headers()
@@ -686,16 +770,19 @@ mod tests {
     use uuid::Uuid;
 
     use crate::{
+        authorization::{ADMIN_ROLE, DEVELOPER_ROLE, LOCAL_OPERATOR_ROLE, grant_role},
         config::RegistrationDefaultRole,
         error::BackendError,
-        model::{AccountStatus, AuthAudience, BackendAuthTicket},
+        model::{AccountStatus, AuthAudience, AuthCapability, BackendAuthTicket},
         profile::ProfileRecord,
         rate_limit::ClientIdentity,
         test_support,
         tokens::TICKET_TOKEN_PREFIX,
     };
 
-    use super::{create_session_and_ticket, logout_inner, verify_ticket_inner};
+    use super::{
+        create_session_and_ticket, logout_inner, profile_capabilities_inner, verify_ticket_inner,
+    };
 
     #[sqlx::test(migrations = "./migrations")]
     async fn issued_ticket_response_includes_prefixed_ticket_token(
@@ -769,6 +856,81 @@ mod tests {
         let verification = verify_ticket(&state, &ticket, AuthAudience::FunBackend).await?;
 
         assert!(!verification.active);
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn capability_discovery_returns_session_effective_capabilities(
+        pool: PgPool,
+    ) -> Result<(), BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let profile = insert_active_profile(&state, "capability_discovery_session").await?;
+        let mut tx = state.pool.begin().await?;
+        grant_role(&mut tx, profile.account_id, LOCAL_OPERATOR_ROLE).await?;
+        grant_role(&mut tx, profile.account_id, DEVELOPER_ROLE).await?;
+        let (_session_id, session_token, _ticket) =
+            create_session_and_ticket(&mut tx, &state, &profile, AuthAudience::FunBackend, &[])
+                .await?;
+        tx.commit().await?;
+
+        let discovery = profile_capabilities_inner(&state, &session_token).await?;
+        let backend_capabilities = discovered_capabilities(&discovery, AuthAudience::FunBackend);
+        let editor_capabilities = discovered_capabilities(&discovery, AuthAudience::FunEditor);
+
+        assert_eq!(discovery.actor_id, profile.subject_id.to_string());
+        assert!(
+            discovery
+                .roles
+                .iter()
+                .any(|role| role.role == DEVELOPER_ROLE)
+        );
+        assert!(
+            discovery
+                .roles
+                .iter()
+                .any(|role| role.role == LOCAL_OPERATOR_ROLE)
+        );
+        assert_eq!(
+            backend_capabilities,
+            vec![
+                AuthCapability::WardenArtifactUpload,
+                AuthCapability::WardenInvestigate,
+                AuthCapability::WardenRead,
+            ]
+        );
+        assert_eq!(editor_capabilities, sorted_editor_defaults());
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn capability_discovery_with_ticket_is_limited_to_ticket_scope(
+        pool: PgPool,
+    ) -> Result<(), BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let profile = insert_active_profile(&state, "capability_discovery_ticket").await?;
+        let mut tx = state.pool.begin().await?;
+        grant_role(&mut tx, profile.account_id, ADMIN_ROLE).await?;
+        tx.commit().await?;
+
+        let mut tx = state.pool.begin().await?;
+        let (_session_id, _session_token, ticket) = create_session_and_ticket(
+            &mut tx,
+            &state,
+            &profile,
+            AuthAudience::FunBackend,
+            &[AuthCapability::WardenRead],
+        )
+        .await?;
+        tx.commit().await?;
+
+        let discovery =
+            profile_capabilities_inner(&state, &SecretString::from(ticket.ticket_token.clone()))
+                .await?;
+        let backend_capabilities = discovered_capabilities(&discovery, AuthAudience::FunBackend);
+
+        assert_eq!(discovery.actor_id, profile.subject_id.to_string());
+        assert!(discovery.roles.is_empty());
+        assert_eq!(backend_capabilities, vec![AuthCapability::WardenRead]);
         Ok(())
     }
 
@@ -857,5 +1019,24 @@ mod tests {
             avatar_seed: "TO".to_owned(),
             email_verified: true,
         })
+    }
+
+    fn discovered_capabilities(
+        discovery: &crate::model::CapabilityDiscoveryResponse,
+        audience: AuthAudience,
+    ) -> Vec<AuthCapability> {
+        discovery
+            .effective_capabilities_by_audience
+            .get(audience.as_str())
+            .unwrap()
+            .iter()
+            .map(|summary| summary.capability)
+            .collect()
+    }
+
+    fn sorted_editor_defaults() -> Vec<AuthCapability> {
+        let mut capabilities = AuthCapability::EDITOR_DEFAULT_CAPABILITIES.to_vec();
+        capabilities.sort_by_key(|capability| capability.as_str());
+        capabilities
     }
 }

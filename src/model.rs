@@ -222,6 +222,28 @@ impl AuthCapability {
                 | Self::AdminUsersWrite
         )
     }
+
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::ReadEntities => "Read entities",
+            Self::ReadComponents => "Read components",
+            Self::ReadResources => "Read resources",
+            Self::ReadDiagnostics => "Read diagnostics",
+            Self::ControlRuntime => "Control runtime",
+            Self::MutateEntities => "Mutate entities",
+            Self::ApplyScenePatch => "Apply scene patches",
+            Self::ExecuteServerCode => "Execute server code",
+            Self::ExecuteClientCode => "Execute client code",
+            Self::PersistIteration => "Persist iterations",
+            Self::WardenRead => "Read Warden users",
+            Self::WardenInvestigate => "Investigate Warden cases",
+            Self::WardenBlock => "Block Warden devices",
+            Self::WardenArtifactUpload => "Upload Warden artifacts",
+            Self::AdminUsersRead => "Read admin users",
+            Self::AdminUsersWrite => "Edit admin users",
+        }
+    }
 }
 
 postgres_enum!(
@@ -255,6 +277,26 @@ pub struct AccountProfileSummary {
     pub email_redacted: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email_verified: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActorRoleSummary {
+    pub role: String,
+    pub label: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CapabilityDisplaySummary {
+    pub capability: AuthCapability,
+    pub label: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CapabilityDiscoveryResponse {
+    pub actor_id: String,
+    pub roles: Vec<ActorRoleSummary>,
+    pub effective_capabilities_by_audience:
+        std::collections::BTreeMap<&'static str, Vec<CapabilityDisplaySummary>>,
 }
 
 #[derive(Clone)]

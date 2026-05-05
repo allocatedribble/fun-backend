@@ -1,9 +1,7 @@
 <script lang="ts">
   import { getWardenUser, blockWardenAccount, type WardenUserDetail } from '../api';
-  import {
-    hasCapability,
-    type BackendAuthTicket
-  } from '../auth';
+  import { hasDiscoveredCapability, type BackendTicketPurpose } from '../capabilities';
+  import type { BackendAuthTicket, CapabilityDiscoveryResponse } from '../auth';
   import WardenBlockDialog from './WardenBlockDialog.svelte';
   import WardenFlagsTable from './WardenFlagsTable.svelte';
 
@@ -14,6 +12,8 @@
   };
 
   export let ticket: BackendAuthTicket;
+  export let capabilities: CapabilityDiscoveryResponse | null = null;
+  export let getTicket: (purpose: BackendTicketPurpose) => Promise<BackendAuthTicket>;
   export let subjectId = '';
   export let onDeviceSelect: (deviceSubjectId: string) => void = () => {};
 
@@ -25,8 +25,8 @@
   let notice = '';
   let blockDialogOpen = false;
 
-  $: canInvestigate = hasCapability(ticket, 'warden_investigate');
-  $: canBlockAccount = hasCapability(ticket, 'admin_users_write');
+  $: canInvestigate = hasDiscoveredCapability(capabilities, 'warden_investigate');
+  $: canBlockAccount = hasDiscoveredCapability(capabilities, 'admin_users_write');
   $: if (subjectId && subjectId !== loadedSubjectId && !busy) {
     void load();
   }
@@ -50,7 +50,8 @@
     actionBusy = true;
     error = '';
     try {
-      const result = await blockWardenAccount(ticket, detail.subject_id, payload.reasonClass);
+      const actionTicket = await getTicket('admin_users_write');
+      const result = await blockWardenAccount(actionTicket, detail.subject_id, payload.reasonClass);
       notice = `${result.sessions_revoked} sessions and ${result.tickets_revoked} tickets revoked.`;
       blockDialogOpen = false;
       await load();
@@ -123,7 +124,7 @@
     </section>
 
     <WardenFlagsTable
-      {ticket}
+      {getTicket}
       flags={detail.flags}
       {canInvestigate}
       onChanged={load}

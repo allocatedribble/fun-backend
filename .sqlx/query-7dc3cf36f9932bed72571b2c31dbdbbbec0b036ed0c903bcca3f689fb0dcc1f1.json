@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT r.name AS \"name!\"\n        FROM account_roles ar\n        JOIN roles r ON r.id = ar.role_id\n        WHERE ar.account_id = $1\n        ORDER BY r.name\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7dc3cf36f9932bed72571b2c31dbdbbbec0b036ed0c903bcca3f689fb0dcc1f1"
+}

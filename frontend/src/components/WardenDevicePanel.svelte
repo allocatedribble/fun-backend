@@ -6,7 +6,8 @@
     unblockWardenDevice,
     type WardenDeviceDetail
   } from '../api';
-  import { hasCapability, type BackendAuthTicket } from '../auth';
+  import { hasDiscoveredCapability, type BackendTicketPurpose } from '../capabilities';
+  import type { BackendAuthTicket, CapabilityDiscoveryResponse } from '../auth';
   import WardenBlockDialog from './WardenBlockDialog.svelte';
   import WardenFlagsTable from './WardenFlagsTable.svelte';
 
@@ -17,6 +18,8 @@
   };
 
   export let ticket: BackendAuthTicket;
+  export let capabilities: CapabilityDiscoveryResponse | null = null;
+  export let getTicket: (purpose: BackendTicketPurpose) => Promise<BackendAuthTicket>;
   export let deviceSubjectId = '';
   export let onAccountSelect: (subjectId: string) => void = () => {};
 
@@ -28,9 +31,9 @@
   let notice = '';
   let dialog: 'block' | 'unblock' | 'request_unblock' | null = null;
 
-  $: canInvestigate = hasCapability(ticket, 'warden_investigate');
-  $: canBlock = hasCapability(ticket, 'warden_block');
-  $: canAdminUnblock = hasCapability(ticket, 'admin_users_write');
+  $: canInvestigate = hasDiscoveredCapability(capabilities, 'warden_investigate');
+  $: canBlock = hasDiscoveredCapability(capabilities, 'warden_block');
+  $: canAdminUnblock = hasDiscoveredCapability(capabilities, 'admin_users_write');
   $: if (deviceSubjectId && deviceSubjectId !== loadedDeviceSubjectId && !busy) {
     void load();
   }
@@ -55,18 +58,26 @@
     error = '';
     try {
       if (dialog === 'block') {
-        const result = await blockWardenDevice(ticket, detail.id, payload.reasonClass);
+        const actionTicket = await getTicket('warden_block');
+        const result = await blockWardenDevice(actionTicket, detail.id, payload.reasonClass);
         notice = `${result.linked_account_count} linked accounts, ${result.sessions_revoked} sessions, ${result.tickets_revoked} tickets.`;
       } else if (dialog === 'unblock') {
+        const actionTicket = await getTicket('admin_users_write');
         const result = await unblockWardenDevice(
-          ticket,
+          actionTicket,
           detail.id,
           payload.reasonClass,
           payload.clearAccountFlags
         );
         notice = `${result.linked_account_count} linked accounts, ${result.account_statuses_restored} account statuses restored.`;
       } else {
-        await requestWardenDeviceUnblock(ticket, detail.id, payload.reasonClass, payload.notes);
+        const actionTicket = await getTicket('warden_investigate');
+        await requestWardenDeviceUnblock(
+          actionTicket,
+          detail.id,
+          payload.reasonClass,
+          payload.notes
+        );
         notice = 'Unblock request recorded.';
       }
       dialog = null;
@@ -193,7 +204,7 @@
     </section>
 
     <WardenFlagsTable
-      {ticket}
+      {getTicket}
       flags={detail.flags}
       {canInvestigate}
       onChanged={load}

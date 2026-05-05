@@ -19,6 +19,14 @@ pub const MODERATOR_ROLE: &str = "moderator";
 pub const DEVELOPER_ROLE: &str = "developer";
 pub const ADMIN_ROLE: &str = "admin";
 
+pub const DISCOVERABLE_AUDIENCES: [AuthAudience; 5] = [
+    AuthAudience::FunBackend,
+    AuthAudience::FunEditor,
+    AuthAudience::GameLauncher,
+    AuthAudience::GameServer,
+    AuthAudience::Cdn,
+];
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssignableRole {
@@ -251,6 +259,53 @@ pub async fn load_account_capabilities(
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(|row| row.capability).collect())
+}
+
+pub async fn load_account_role_names(
+    pool: &PgPool,
+    account_id: Uuid,
+) -> Result<Vec<String>, BackendError> {
+    let rows = sqlx::query!(
+        r#"
+        SELECT r.name AS "name!"
+        FROM account_roles ar
+        JOIN roles r ON r.id = ar.role_id
+        WHERE ar.account_id = $1
+        ORDER BY r.name
+        "#,
+        account_id
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|row| row.name).collect())
+}
+
+#[must_use]
+pub fn effective_capabilities_for_audience(
+    grants: &[AuthCapability],
+    audience: AuthAudience,
+) -> Vec<AuthCapability> {
+    let mut capabilities: Vec<AuthCapability> = grants
+        .iter()
+        .copied()
+        .filter(|capability| capability_allowed_for_audience(audience, *capability))
+        .collect();
+    capabilities.sort_by_key(|capability| capability.as_str());
+    capabilities.dedup();
+    capabilities
+}
+
+#[must_use]
+pub fn role_display_label(role_name: &str) -> &'static str {
+    match role_name {
+        VIEWER_ROLE => "Viewer",
+        LOCAL_OPERATOR_ROLE => "Local operator",
+        LOCAL_OPERATOR_ELEVATED_ROLE => "Elevated local operator",
+        MODERATOR_ROLE => "Moderator",
+        DEVELOPER_ROLE => "Developer",
+        ADMIN_ROLE => "Admin",
+        _ => "Custom role",
+    }
 }
 
 pub async fn resolve_ticket_capabilities(
@@ -503,13 +558,7 @@ async fn load_ticket_capabilities(
 }
 
 fn backend_allowed_capabilities(capabilities: Vec<AuthCapability>) -> Vec<AuthCapability> {
-    let mut filtered: Vec<AuthCapability> = capabilities
-        .into_iter()
-        .filter(|capability| capability_allowed_for_audience(AuthAudience::FunBackend, *capability))
-        .collect();
-    filtered.sort_by_key(|capability| capability.as_str());
-    filtered.dedup();
-    filtered
+    effective_capabilities_for_audience(&capabilities, AuthAudience::FunBackend)
 }
 
 async fn audit_denied_backend_capability(

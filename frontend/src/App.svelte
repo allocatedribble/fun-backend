@@ -1,16 +1,19 @@
 <script lang="ts">
-  import { requestBackendTicket } from './api';
+  import { getCapabilityDiscovery, requestBackendTicket } from './api';
+  import {
+    assertDiscoveredCapabilities,
+    hasDiscoveredCapability,
+    ticketCacheKey,
+    ticketCapabilitiesForPurpose,
+    type BackendTicketPurpose
+  } from './capabilities';
   import {
     editorCapabilities,
-    hasWardenAdminAccess,
-    wardenArtifactCapabilities,
-    wardenBackendCapabilities,
-    wardenBlockCapabilities,
-    wardenDeveloperCapabilities,
-    wardenInvestigateCapabilities,
     type AccountProfileSummary,
     type AuthResponse,
+    type AuthCapability,
     type BackendAuthTicket,
+    type CapabilityDiscoveryResponse,
     type RegistrationResponse,
     type VerificationResponse
   } from './auth';
@@ -28,13 +31,16 @@
   let profile: AccountProfileSummary | null = null;
   let ticket: BackendAuthTicket | null = null;
   let backendTicket: BackendAuthTicket | null = null;
+  let backendTicketCache: Record<string, BackendAuthTicket> = {};
+  let capabilityDiscovery: CapabilityDiscoveryResponse | null = null;
   let backendTicketNotice = '';
 
   $: ticketExpiry = ticket ? new Date(ticket.expires_unix_ms).toLocaleTimeString() : '';
   $: backendTicketExpiry = backendTicket
     ? new Date(backendTicket.expires_unix_ms).toLocaleTimeString()
     : '';
-  $: showAdminWarden = hasWardenAdminAccess(backendTicket);
+  $: showAdminWarden =
+    hasDiscoveredCapability(capabilityDiscovery, 'warden_read') && backendTicket !== null;
 
   async function submit(): Promise<void> {
     if (mode === 'verify') {
@@ -68,6 +74,8 @@
         sessionToken = null;
         ticket = null;
         backendTicket = null;
+        backendTicketCache = {};
+        capabilityDiscovery = null;
         if (registration.dev_only_verification_token) {
           verificationToken = registration.dev_only_verification_token;
         }
@@ -83,6 +91,8 @@
       sessionToken = auth.session_token ?? null;
       ticket = auth.ticket ?? null;
       backendTicket = null;
+      backendTicketCache = {};
+      capabilityDiscovery = null;
       if (auth.dev_only_verification_token) {
         verificationToken = auth.dev_only_verification_token;
       }
@@ -169,6 +179,8 @@
       sessionToken = null;
       ticket = null;
       backendTicket = null;
+      backendTicketCache = {};
+      capabilityDiscovery = null;
       notice = 'Session cleared from memory.';
       busy = false;
     }
@@ -182,7 +194,16 @@
     }
     backendTicketNotice = '';
     try {
-      backendTicket = await requestFirstBackendTicket(sessionToken);
+      capabilityDiscovery = await getCapabilityDiscovery(sessionToken);
+      if (!hasDiscoveredCapability(capabilityDiscovery, 'warden_read')) {
+        backendTicket = null;
+        backendTicketCache = {};
+        if (showErrors) {
+          error = 'Backend Warden access is not enabled for this account.';
+        }
+        return;
+      }
+      backendTicket = await requestScopedBackendTicket('warden_list');
       backendTicketNotice = 'Backend Warden ticket active.';
     } catch (caught) {
       backendTicket = null;
@@ -195,23 +216,29 @@
     }
   }
 
-  async function requestFirstBackendTicket(token: string): Promise<BackendAuthTicket> {
-    const candidates = [
-      wardenBackendCapabilities,
-      wardenDeveloperCapabilities,
-      wardenBlockCapabilities,
-      wardenInvestigateCapabilities,
-      wardenArtifactCapabilities
-    ];
-    let lastError: unknown;
-    for (const capabilities of candidates) {
-      try {
-        return await requestBackendTicket(token, capabilities);
-      } catch (caught) {
-        lastError = caught;
-      }
+  async function requestScopedBackendTicket(
+    purpose: BackendTicketPurpose
+  ): Promise<BackendAuthTicket> {
+    if (!sessionToken) {
+      throw new Error('Backend session is not active.');
     }
-    throw lastError instanceof Error ? lastError : new Error('Backend Warden ticket unavailable.');
+    const capabilities = ticketCapabilitiesForPurpose(purpose);
+    assertDiscoveredCapabilities(capabilityDiscovery, capabilities);
+    return requestBackendTicketForCapabilities(sessionToken, capabilities);
+  }
+
+  async function requestBackendTicketForCapabilities(
+    token: string,
+    capabilities: AuthCapability[]
+  ): Promise<BackendAuthTicket> {
+    const key = ticketCacheKey(capabilities);
+    const cached = backendTicketCache[key];
+    if (cached && cached.expires_unix_ms > Date.now() + 30_000) {
+      return cached;
+    }
+    const issued = await requestBackendTicket(token, capabilities);
+    backendTicketCache = { ...backendTicketCache, [key]: issued };
+    return issued;
   }
 </script>
 
@@ -322,6 +349,10 @@
   </section>
 
   {#if showAdminWarden}
-    <AdminWarden ticket={backendTicket} />
+    <AdminWarden
+      capabilities={capabilityDiscovery}
+      ticket={backendTicket}
+      getTicket={requestScopedBackendTicket}
+    />
   {/if}
 </main>

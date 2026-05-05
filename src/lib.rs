@@ -69,6 +69,7 @@ fn router(state: Arc<AppState>) -> Router {
         .push(Router::with_path("auth/ticket/revoke").post(auth::revoke_ticket))
         .push(Router::with_path("auth/logout").post(auth::logout))
         .push(Router::with_path("profile/me").get(auth::profile_me))
+        .push(Router::with_path("profile/capabilities").get(auth::profile_capabilities))
         .push(Router::with_path("warden/challenge").post(warden::challenge::issue_challenge))
         .push(Router::with_path("warden/attest").post(warden::attest::submit_attestation))
         .push(
