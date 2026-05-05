@@ -205,6 +205,13 @@ PostgreSQL pool sizing and timeouts are explicit runtime configuration:
 eight max connections with a five-second acquire timeout. Startup rejects zero
 or excessive values and `min_connections > max_connections`.
 
+HTTP request bodies are size bounded before JSON parsing. Normal API JSON is
+limited by `FUN_BACKEND_MAX_JSON_BODY_BYTES`, which defaults to 1 MiB. Warden
+code artifacts use `FUN_BACKEND_MAX_ARTIFACT_BYTES`, which defaults to 16 MiB
+of decoded artifact bytes; the JSON/base64 wire cap is derived from that value
+with a small metadata envelope allowance. Oversized bodies return a generic
+`413 payload_too_large` response and never echo submitted payload bytes.
+
 Health endpoints are split by dependency depth. `/api/health/live` reports only
 process liveness. `/api/health/ready` and the compatibility `/api/health`
 check DB acquisition, DB reachability, applied migrations, loaded crypto

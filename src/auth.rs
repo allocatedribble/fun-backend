@@ -22,6 +22,7 @@ use crate::{
     },
     profile::{ProfileRecord, load_profile_by_account_id},
     rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, ClientIdentity, labeled_discriminator},
+    request_body::{parse_json_limited, parse_optional_json_limited},
     state::AppState,
     tokens::{generate_secret_token, generate_ticket_token},
     validation::{validate_audience, validate_capabilities},
@@ -75,9 +76,13 @@ pub async fn request_ticket(depot: &Depot, req: &mut Request, res: &mut Response
     let result = async {
         let state = state_from_depot(depot)?;
         let client = state.rate_limiter.client_identity(req);
-        let payload = req.parse_json::<TicketRequest>().await.map_err(|_| {
-            BackendError::bad_request("invalid_ticket_request", "Could not parse ticket request.")
-        })?;
+        let payload = parse_json_limited::<TicketRequest>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+            "invalid_ticket_request",
+            "Could not parse ticket request.",
+        )
+        .await?;
         request_ticket_inner(state, &client, payload).await
     }
     .await;
@@ -89,12 +94,13 @@ pub async fn verify_ticket(depot: &Depot, req: &mut Request, res: &mut Response)
     let result = async {
         let state = state_from_depot(depot)?;
         let client = state.rate_limiter.client_identity(req);
-        let payload = req.parse_json::<TicketVerifyRequest>().await.map_err(|_| {
-            BackendError::bad_request(
-                "invalid_ticket_request",
-                "Could not parse ticket verification request.",
-            )
-        })?;
+        let payload = parse_json_limited::<TicketVerifyRequest>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+            "invalid_ticket_request",
+            "Could not parse ticket verification request.",
+        )
+        .await?;
         let ticket = match payload.ticket {
             Some(ticket) => SecretString::from(ticket),
             None => bearer_token(req)?,
@@ -116,12 +122,13 @@ pub async fn revoke_ticket(depot: &Depot, req: &mut Request, res: &mut Response)
     let result = async {
         let state = state_from_depot(depot)?;
         let client = state.rate_limiter.client_identity(req);
-        let payload = req.parse_json::<TicketRevokeRequest>().await.map_err(|_| {
-            BackendError::bad_request(
-                "invalid_ticket_request",
-                "Could not parse ticket revoke request.",
-            )
-        })?;
+        let payload = parse_json_limited::<TicketRevokeRequest>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+            "invalid_ticket_request",
+            "Could not parse ticket revoke request.",
+        )
+        .await?;
         revoke_ticket_inner(state, &client, SecretString::from(payload.ticket)).await
     }
     .await;
@@ -132,7 +139,11 @@ pub async fn revoke_ticket(depot: &Depot, req: &mut Request, res: &mut Response)
 pub async fn logout(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
-        let payload = req.parse_json::<LogoutRequest>().await.ok();
+        let payload = parse_optional_json_limited::<LogoutRequest>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+        )
+        .await?;
         let token = match payload.and_then(|payload| payload.session_token) {
             Some(token) => SecretString::from(token),
             None => bearer_token(req)?,

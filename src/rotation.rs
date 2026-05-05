@@ -635,7 +635,7 @@ mod tests {
 
     use super::{DataKeyRotationOptions, rotate_data_keys};
     use crate::{
-        config::{Config, RegistrationDefaultRole},
+        config::{Config, RegistrationDefaultRole, RequestBodyLimits},
         crypto::{CryptoRegistry, account_email_aad},
         db::DbPoolConfig,
         passwords::PasswordWorkConfig,
@@ -660,6 +660,7 @@ mod tests {
             db_pool: DbPoolConfig::test_fast(),
             password_work: PasswordWorkConfig::test_fast(),
             rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
+            request_body_limits: RequestBodyLimits::production_default().unwrap(),
         })
     }
 

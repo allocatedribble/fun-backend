@@ -11,6 +11,7 @@ use crate::{
     error::{BackendError, render_result},
     http::state_from_depot,
     model::AuthCapability,
+    request_body::parse_json_limited,
     state::AppState,
     warden::{
         audit::{AdminAuditEventInput, insert_admin_audit_event},
@@ -37,9 +38,13 @@ pub async fn grant_user_role(depot: &Depot, req: &mut Request, res: &mut Respons
         let state = state_from_depot(depot)?;
         let actor = require_backend_capability(state, req, AuthCapability::AdminUsersWrite).await?;
         let subject_id = path_uuid(req, "subject_id", "invalid_subject_id")?;
-        let payload = req.parse_json::<RoleGrantRequest>().await.map_err(|_| {
-            BackendError::bad_request("invalid_role_request", "Could not parse role request.")
-        })?;
+        let payload = parse_json_limited::<RoleGrantRequest>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+            "invalid_role_request",
+            "Could not parse role request.",
+        )
+        .await?;
         let role = AssignableRole::parse_wire(payload.role.as_str())?;
         grant_user_role_inner(state, &actor, subject_id, role).await
     }

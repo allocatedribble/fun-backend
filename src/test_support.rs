@@ -4,7 +4,7 @@ use sqlx::PgPool;
 
 use crate::{
     authorization,
-    config::{Config, RegistrationDefaultRole},
+    config::{Config, RegistrationDefaultRole, RequestBodyLimits},
     db::DbPoolConfig,
     error::BackendError,
     passwords::PasswordWorkConfig,
@@ -47,5 +47,6 @@ fn config(
         db_pool: DbPoolConfig::test_fast(),
         password_work: PasswordWorkConfig::test_fast(),
         rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
+        request_body_limits: RequestBodyLimits::production_default().unwrap(),
     }
 }

@@ -74,6 +74,16 @@ impl BackendError {
     }
 
     #[must_use]
+    pub const fn payload_too_large() -> Self {
+        Self::Api {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            code: "payload_too_large",
+            message: "Request body is too large.",
+            retry_after_seconds: None,
+        }
+    }
+
+    #[must_use]
     pub const fn service_unavailable(code: &'static str, message: &'static str) -> Self {
         Self::Api {
             status: StatusCode::SERVICE_UNAVAILABLE,

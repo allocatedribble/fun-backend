@@ -15,6 +15,7 @@ pub mod passwords;
 mod profile;
 pub mod rate_limit;
 pub mod redaction;
+mod request_body;
 pub mod rotation;
 pub mod state;
 #[cfg(test)]
@@ -25,7 +26,7 @@ mod warden;
 
 use std::sync::Arc;
 
-use salvo::{affix_state, prelude::*};
+use salvo::{affix_state, http::request::SecureMaxSize, prelude::*};
 use tracing_subscriber::EnvFilter;
 
 use crate::{config::Config, state::AppState};
@@ -56,7 +57,9 @@ pub async fn serve() -> Result<(), error::BackendError> {
 }
 
 fn router(state: Arc<AppState>) -> Router {
+    let body_limits = state.config.request_body_limits;
     let api = Router::with_path("api")
+        .hoop(SecureMaxSize::new(body_limits.max_json_body_bytes()))
         .push(Router::with_path("health").get(http::ready))
         .push(Router::with_path("health/live").get(http::live))
         .push(Router::with_path("health/ready").get(http::ready))
@@ -136,6 +139,9 @@ fn router(state: Arc<AppState>) -> Router {
                 )
                 .push(
                     Router::with_path("artifacts")
+                        .hoop(SecureMaxSize::new(
+                            body_limits.max_artifact_json_body_bytes(),
+                        ))
                         .post(warden::artifacts::upload_artifact)
                         .get(warden::artifacts::list_artifacts),
                 )

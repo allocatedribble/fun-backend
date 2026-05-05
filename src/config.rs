@@ -10,9 +10,13 @@ use crate::{
     rate_limit::{
         AbuseRateLimiterConfig, ClientIdentityConfig, RateLimiterBackend, parse_trusted_proxies,
     },
+    warden::repository::MAX_WARDEN_CODE_ARTIFACT_BYTES,
 };
 
 const KEY_BYTES: usize = 32;
+const DEFAULT_MAX_JSON_BODY_BYTES: usize = 1_048_576;
+const MAX_JSON_BODY_BYTES_HARD_LIMIT: usize = 16_777_216;
+const ARTIFACT_JSON_ENVELOPE_OVERHEAD_BYTES: usize = 16 * 1024;
 const REGISTRATION_DEFAULT_ROLE_ENV: &str = "FUN_BACKEND_REGISTRATION_DEFAULT_ROLE";
 const DEV_MODE_ENV: &str = "FUN_BACKEND_DEV_MODE";
 const AUTO_GRANT_LOCAL_OPERATOR_ENV: &str = "FUN_BACKEND_AUTO_GRANT_LOCAL_OPERATOR";
@@ -31,6 +35,8 @@ const DB_CONNECT_TIMEOUT_SECONDS_ENV: &str = "FUN_BACKEND_DB_CONNECT_TIMEOUT_SEC
 const DB_ACQUIRE_TIMEOUT_SECONDS_ENV: &str = "FUN_BACKEND_DB_ACQUIRE_TIMEOUT_SECONDS";
 const DB_IDLE_TIMEOUT_SECONDS_ENV: &str = "FUN_BACKEND_DB_IDLE_TIMEOUT_SECONDS";
 const DB_MAX_LIFETIME_SECONDS_ENV: &str = "FUN_BACKEND_DB_MAX_LIFETIME_SECONDS";
+const MAX_JSON_BODY_BYTES_ENV: &str = "FUN_BACKEND_MAX_JSON_BODY_BYTES";
+const MAX_ARTIFACT_BYTES_ENV: &str = "FUN_BACKEND_MAX_ARTIFACT_BYTES";
 const ACTIVE_DATA_KEY_ID_ENV: &str = "FUN_BACKEND_ACTIVE_DATA_KEY_ID";
 const DATA_KEY_ENV_PREFIX: &str = "FUN_BACKEND_DATA_KEY_";
 const DATA_KEY_ENV_SUFFIX: &str = "_BASE64";
@@ -40,6 +46,59 @@ pub enum RegistrationDefaultRole {
     None,
     Viewer,
     LocalOperatorDevOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestBodyLimits {
+    max_json_body_bytes: usize,
+    max_artifact_bytes: usize,
+}
+
+impl RequestBodyLimits {
+    pub fn production_default() -> Result<Self, BackendError> {
+        Self::new(DEFAULT_MAX_JSON_BODY_BYTES, MAX_WARDEN_CODE_ARTIFACT_BYTES)
+    }
+
+    pub fn new(
+        max_json_body_bytes: usize,
+        max_artifact_bytes: usize,
+    ) -> Result<Self, BackendError> {
+        if max_json_body_bytes == 0 || max_json_body_bytes > MAX_JSON_BODY_BYTES_HARD_LIMIT {
+            return Err(BackendError::Config(format!(
+                "{MAX_JSON_BODY_BYTES_ENV} must be between 1 and {MAX_JSON_BODY_BYTES_HARD_LIMIT} bytes."
+            )));
+        }
+        if max_artifact_bytes == 0 || max_artifact_bytes > MAX_WARDEN_CODE_ARTIFACT_BYTES {
+            return Err(BackendError::Config(format!(
+                "{MAX_ARTIFACT_BYTES_ENV} must be between 1 and {MAX_WARDEN_CODE_ARTIFACT_BYTES} bytes."
+            )));
+        }
+        Ok(Self {
+            max_json_body_bytes,
+            max_artifact_bytes,
+        })
+    }
+
+    #[must_use]
+    pub const fn max_json_body_bytes(self) -> usize {
+        self.max_json_body_bytes
+    }
+
+    #[must_use]
+    pub const fn max_artifact_bytes(self) -> usize {
+        self.max_artifact_bytes
+    }
+
+    #[must_use]
+    pub fn max_artifact_json_body_bytes(self) -> usize {
+        artifact_base64_wire_bytes(self.max_artifact_bytes)
+            .saturating_add(ARTIFACT_JSON_ENVELOPE_OVERHEAD_BYTES)
+    }
+}
+
+#[must_use]
+pub const fn artifact_base64_wire_bytes(decoded_bytes: usize) -> usize {
+    decoded_bytes.div_ceil(3) * 4
 }
 
 #[derive(Clone)]
@@ -57,6 +116,7 @@ pub struct Config {
     pub db_pool: DbPoolConfig,
     pub password_work: PasswordWorkConfig,
     pub rate_limiter: AbuseRateLimiterConfig,
+    pub request_body_limits: RequestBodyLimits,
 }
 
 impl fmt::Debug for Config {
@@ -79,6 +139,7 @@ impl fmt::Debug for Config {
             .field("db_pool", &self.db_pool)
             .field("password_work", &self.password_work)
             .field("rate_limiter", &self.rate_limiter)
+            .field("request_body_limits", &self.request_body_limits)
             .finish()
     }
 }
@@ -111,6 +172,7 @@ impl Config {
         let password_work = password_work_config_from_env()?;
         let rate_limiter = rate_limiter_config_from_env()?;
         rate_limiter.validate()?;
+        let request_body_limits = request_body_limits_from_env_iter(env::vars())?;
 
         validate_production_guards(
             bind_addr,
@@ -134,6 +196,7 @@ impl Config {
             db_pool,
             password_work,
             rate_limiter,
+            request_body_limits,
         })
     }
 }
@@ -251,11 +314,39 @@ where
     )
 }
 
+fn request_body_limits_from_env_iter<I>(vars: I) -> Result<RequestBodyLimits, BackendError>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let values: BTreeMap<String, String> = vars.into_iter().collect();
+    let default = RequestBodyLimits::production_default()?;
+    RequestBodyLimits::new(
+        env_usize_from_map(
+            &values,
+            MAX_JSON_BODY_BYTES_ENV,
+            default.max_json_body_bytes(),
+        )?,
+        env_usize_from_map(
+            &values,
+            MAX_ARTIFACT_BYTES_ENV,
+            default.max_artifact_bytes(),
+        )?,
+    )
+}
+
 fn env_u32_from_map(
     values: &BTreeMap<String, String>,
     name: &'static str,
     default: u32,
 ) -> Result<u32, BackendError> {
+    env_parse_from_map(values, name, default)
+}
+
+fn env_usize_from_map(
+    values: &BTreeMap<String, String>,
+    name: &'static str,
+    default: usize,
+) -> Result<usize, BackendError> {
     env_parse_from_map(values, name, default)
 }
 
@@ -496,9 +587,10 @@ mod tests {
 
     use super::{
         AbuseRateLimiterConfig, ClientIdentityConfig, DbPoolConfig, RateLimiterBackend,
-        RegistrationDefaultRole, db_pool_config_from_env_iter, duration_millis,
-        load_data_keys_from_env_iter, normalize_data_key_id, public_url_is_loopback,
-        registration_default_role_from_env, validate_data_keys, validate_production_guards,
+        RegistrationDefaultRole, RequestBodyLimits, artifact_base64_wire_bytes,
+        db_pool_config_from_env_iter, duration_millis, load_data_keys_from_env_iter,
+        normalize_data_key_id, public_url_is_loopback, registration_default_role_from_env,
+        request_body_limits_from_env_iter, validate_data_keys, validate_production_guards,
     };
 
     #[test]
@@ -532,6 +624,7 @@ mod tests {
             db_pool: DbPoolConfig::test_fast(),
             password_work: PasswordWorkConfig::test_fast(),
             rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
+            request_body_limits: RequestBodyLimits::production_default().unwrap(),
         };
 
         let debug = format!("{config:?}");
@@ -754,6 +847,60 @@ mod tests {
             db_pool_config_from_env_iter([(
                 super::DB_MAX_CONNECTIONS_ENV.to_owned(),
                 "10000".to_owned(),
+            )])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn request_body_limits_parse_env_values() {
+        let limits = request_body_limits_from_env_iter([
+            (
+                super::MAX_JSON_BODY_BYTES_ENV.to_owned(),
+                "65536".to_owned(),
+            ),
+            (
+                super::MAX_ARTIFACT_BYTES_ENV.to_owned(),
+                "1048576".to_owned(),
+            ),
+        ])
+        .unwrap();
+
+        assert_eq!(limits.max_json_body_bytes(), 65_536);
+        assert_eq!(limits.max_artifact_bytes(), 1_048_576);
+        assert_eq!(
+            limits.max_artifact_json_body_bytes(),
+            artifact_base64_wire_bytes(1_048_576) + super::ARTIFACT_JSON_ENVELOPE_OVERHEAD_BYTES
+        );
+    }
+
+    #[test]
+    fn invalid_request_body_limits_fail_startup() {
+        assert!(
+            request_body_limits_from_env_iter([(
+                super::MAX_JSON_BODY_BYTES_ENV.to_owned(),
+                "0".to_owned()
+            )])
+            .is_err()
+        );
+        assert!(
+            request_body_limits_from_env_iter([(
+                super::MAX_JSON_BODY_BYTES_ENV.to_owned(),
+                (super::MAX_JSON_BODY_BYTES_HARD_LIMIT + 1).to_string(),
+            )])
+            .is_err()
+        );
+        assert!(
+            request_body_limits_from_env_iter([(
+                super::MAX_ARTIFACT_BYTES_ENV.to_owned(),
+                "0".to_owned()
+            )])
+            .is_err()
+        );
+        assert!(
+            request_body_limits_from_env_iter([(
+                super::MAX_ARTIFACT_BYTES_ENV.to_owned(),
+                (crate::warden::repository::MAX_WARDEN_CODE_ARTIFACT_BYTES + 1).to_string(),
             )])
             .is_err()
         );

@@ -9,6 +9,7 @@ use crate::{
     error::{BackendError, render_result},
     http::state_from_depot,
     rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, labeled_discriminator},
+    request_body::parse_json_limited,
     tokens::WardenHmacDomain,
     warden::{decode_digest_hex, encode_hex, policy::require_backend_actor},
 };
@@ -56,12 +57,13 @@ pub async fn issue_challenge(depot: &Depot, req: &mut Request, res: &mut Respons
         let state = state_from_depot(depot)?;
         let client = state.rate_limiter.client_identity(req);
         let actor = require_backend_actor(state, req).await?;
-        let body = req.parse_json::<WardenChallengeBody>().await.map_err(|_| {
-            BackendError::bad_request(
-                "invalid_warden_challenge_request",
-                "Could not parse Warden challenge request.",
-            )
-        })?;
+        let body = parse_json_limited::<WardenChallengeBody>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+            "invalid_warden_challenge_request",
+            "Could not parse Warden challenge request.",
+        )
+        .await?;
         validate_policy_mode(&body.requested_policy_mode)?;
         validate_deployment_id(&body.deployment_id)?;
         let package_digest = decode_digest_hex(&body.package_digest)?;

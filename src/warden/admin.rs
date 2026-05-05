@@ -8,6 +8,7 @@ use crate::{
     error::{BackendError, render_result},
     http::state_from_depot,
     model::AuthCapability,
+    request_body::parse_json_limited,
     state::AppState,
     validation::validate_email,
     warden::{
@@ -595,9 +596,13 @@ pub async fn block_account(depot: &Depot, req: &mut Request, res: &mut Response)
         let state = state_from_depot(depot)?;
         let actor = require_backend_capability(state, req, AuthCapability::AdminUsersWrite).await?;
         let subject_id = path_uuid(req, "subject_id", "invalid_subject_id")?;
-        let body = req.parse_json::<BlockAccountBody>().await.map_err(|_| {
-            BackendError::bad_request("invalid_block_request", "Could not parse block request.")
-        })?;
+        let body = parse_json_limited::<BlockAccountBody>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+            "invalid_block_request",
+            "Could not parse block request.",
+        )
+        .await?;
         if body.confirmation != "block_account" {
             return Err(BackendError::bad_request(
                 "confirmation_required",
@@ -738,12 +743,13 @@ pub async fn resolve_flag(depot: &Depot, req: &mut Request, res: &mut Response) 
         let actor =
             require_backend_capability(state, req, AuthCapability::WardenInvestigate).await?;
         let flag_id = path_uuid(req, "flag_id", "invalid_flag_id")?;
-        let body = req.parse_json::<ResolveFlagBody>().await.map_err(|_| {
-            BackendError::bad_request(
-                "invalid_flag_resolution",
-                "Could not parse flag resolution.",
-            )
-        })?;
+        let body = parse_json_limited::<ResolveFlagBody>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+            "invalid_flag_resolution",
+            "Could not parse flag resolution.",
+        )
+        .await?;
         let status = match body.status.as_str() {
             "confirmed" | "cleared" | "expired" => body.status.as_str(),
             _ => {
@@ -821,9 +827,13 @@ pub async fn block_device(depot: &Depot, req: &mut Request, res: &mut Response) 
         let state = state_from_depot(depot)?;
         let actor = require_backend_capability(state, req, AuthCapability::WardenBlock).await?;
         let device_subject_id = path_uuid(req, "device_subject_id", "invalid_device_subject_id")?;
-        let body = req.parse_json::<BlockDeviceBody>().await.map_err(|_| {
-            BackendError::bad_request("invalid_block_request", "Could not parse block request.")
-        })?;
+        let body = parse_json_limited::<BlockDeviceBody>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+            "invalid_block_request",
+            "Could not parse block request.",
+        )
+        .await?;
         if body.confirmation != "block_device_subject" {
             return Err(BackendError::bad_request(
                 "confirmation_required",
@@ -857,12 +867,13 @@ pub async fn unblock_device(depot: &Depot, req: &mut Request, res: &mut Response
         let state = state_from_depot(depot)?;
         let actor = require_backend_capability(state, req, AuthCapability::AdminUsersWrite).await?;
         let device_subject_id = path_uuid(req, "device_subject_id", "invalid_device_subject_id")?;
-        let body = req.parse_json::<UnblockDeviceBody>().await.map_err(|_| {
-            BackendError::bad_request(
-                "invalid_unblock_request",
-                "Could not parse unblock request.",
-            )
-        })?;
+        let body = parse_json_limited::<UnblockDeviceBody>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+            "invalid_unblock_request",
+            "Could not parse unblock request.",
+        )
+        .await?;
         if body.confirmation != "unblock_device_subject" {
             return Err(BackendError::bad_request(
                 "confirmation_required",
@@ -891,12 +902,13 @@ pub async fn request_device_unblock(depot: &Depot, req: &mut Request, res: &mut 
         let actor =
             require_backend_capability(state, req, AuthCapability::WardenInvestigate).await?;
         let device_subject_id = path_uuid(req, "device_subject_id", "invalid_device_subject_id")?;
-        let body = req.parse_json::<UnblockRequestBody>().await.map_err(|_| {
-            BackendError::bad_request(
-                "invalid_unblock_request",
-                "Could not parse unblock request.",
-            )
-        })?;
+        let body = parse_json_limited::<UnblockRequestBody>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+            "invalid_unblock_request",
+            "Could not parse unblock request.",
+        )
+        .await?;
         validate_admin_reason(&body.reason_class)?;
         if let Some(notes) = body.notes.as_deref() {
             validate_optional_notes(notes)?;

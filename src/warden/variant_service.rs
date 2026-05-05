@@ -41,6 +41,7 @@ use crate::{
     error::{BackendError, render_result},
     http::state_from_depot,
     model::AuthCapability,
+    request_body::parse_json_limited,
     state::AppState,
     warden::{decode_digest_hex, digest_prefix, encode_hex},
 };
@@ -1136,6 +1137,7 @@ pub async fn issue_variant_catalog(depot: &Depot, req: &mut Request, res: &mut R
         let _actor = require_backend_capability(state, req, AuthCapability::WardenRead).await?;
         let body = parse_json::<WardenVariantCatalogRequest>(
             req,
+            state.config.request_body_limits.max_json_body_bytes(),
             "invalid_warden_variant_catalog_request",
         )
         .await?;
@@ -1151,9 +1153,12 @@ pub async fn issue_variant_ticket(depot: &Depot, req: &mut Request, res: &mut Re
     let result = async {
         let state = state_from_depot(depot)?;
         let _actor = require_backend_capability(state, req, AuthCapability::WardenRead).await?;
-        let body =
-            parse_json::<WardenVariantTicketRequest>(req, "invalid_warden_variant_ticket_request")
-                .await?;
+        let body = parse_json::<WardenVariantTicketRequest>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+            "invalid_warden_variant_ticket_request",
+        )
+        .await?;
         let response = issue_variant_ticket_inner(state, body).await?;
         Ok(response)
     }
@@ -1166,9 +1171,12 @@ pub async fn issue_vm_program_unlock(depot: &Depot, req: &mut Request, res: &mut
     let result = async {
         let state = state_from_depot(depot)?;
         let _actor = require_backend_capability(state, req, AuthCapability::WardenRead).await?;
-        let body =
-            parse_json::<WardenVmProgramUnlockRequest>(req, "invalid_vm_program_unlock_request")
-                .await?;
+        let body = parse_json::<WardenVmProgramUnlockRequest>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+            "invalid_vm_program_unlock_request",
+        )
+        .await?;
         let response =
             issue_vm_program_unlock_inner(Arc::clone(&state.warden_variants), state, body).await?;
         Ok(response)
@@ -1196,9 +1204,12 @@ pub async fn submit_equivalence_report(depot: &Depot, req: &mut Request, res: &m
         let state = state_from_depot(depot)?;
         let _actor =
             require_backend_capability(state, req, AuthCapability::WardenArtifactUpload).await?;
-        let body =
-            parse_json::<WardenEquivalenceReportRequest>(req, "invalid_warden_equivalence_report")
-                .await?;
+        let body = parse_json::<WardenEquivalenceReportRequest>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+            "invalid_warden_equivalence_report",
+        )
+        .await?;
         state.warden_variants.store_equivalence_report(body).await
     }
     .await;
@@ -1210,9 +1221,12 @@ pub async fn submit_runtime_evidence(depot: &Depot, req: &mut Request, res: &mut
     let result = async {
         let state = state_from_depot(depot)?;
         let _actor = require_backend_capability(state, req, AuthCapability::WardenRead).await?;
-        let body =
-            parse_json::<WardenRuntimeEvidenceRequest>(req, "invalid_warden_runtime_evidence")
-                .await?;
+        let body = parse_json::<WardenRuntimeEvidenceRequest>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+            "invalid_warden_runtime_evidence",
+        )
+        .await?;
         state.warden_variants.store_runtime_evidence(body).await
     }
     .await;
@@ -1910,13 +1924,21 @@ fn ensure_unlock_material_ttl_fits_ticket(
     Ok(())
 }
 
-async fn parse_json<T>(req: &mut Request, code: &'static str) -> Result<T, BackendError>
+async fn parse_json<T>(
+    req: &mut Request,
+    max_size: usize,
+    code: &'static str,
+) -> Result<T, BackendError>
 where
-    T: for<'de> Deserialize<'de>,
+    T: serde::de::DeserializeOwned,
 {
-    req.parse_json::<T>().await.map_err(|_| {
-        BackendError::bad_request(code, "Could not parse Warden variant service request.")
-    })
+    parse_json_limited::<T>(
+        req,
+        max_size,
+        code,
+        "Could not parse Warden variant service request.",
+    )
+    .await
 }
 
 fn path_digest(req: &Request, name: &'static str) -> Result<[u8; 32], BackendError> {

@@ -10,6 +10,7 @@ use crate::{
     error::{BackendError, render_result},
     http::state_from_depot,
     rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, labeled_discriminator},
+    request_body::parse_json_limited,
     tokens::WardenHmacDomain,
     warden::{
         decode_digest_hex, digest_prefix, encode_hex,
@@ -145,15 +146,13 @@ pub async fn submit_attestation(depot: &Depot, req: &mut Request, res: &mut Resp
         let state = state_from_depot(depot)?;
         let client = state.rate_limiter.client_identity(req);
         let actor = require_backend_actor(state, req).await?;
-        let body = req
-            .parse_json::<WardenAttestationBody>()
-            .await
-            .map_err(|_| {
-                BackendError::bad_request(
-                    "invalid_warden_attestation",
-                    "Could not parse Warden attestation request.",
-                )
-            })?;
+        let body = parse_json_limited::<WardenAttestationBody>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+            "invalid_warden_attestation",
+            "Could not parse Warden attestation request.",
+        )
+        .await?;
         if body.process_creation_time_ms == 0 || body.protected_pid == 0 {
             return Err(BackendError::bad_request(
                 "invalid_process_binding",

@@ -9,10 +9,14 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
+    authorization::AuthorizedBackendActor,
+    config::artifact_base64_wire_bytes,
     error::{BackendError, render_result},
     http::state_from_depot,
     model::AuthCapability,
-    rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, labeled_discriminator},
+    rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, ClientIdentity, labeled_discriminator},
+    request_body::parse_json_limited,
+    state::AppState,
     warden::{
         audit::{AdminAuditEventInput, insert_admin_audit_event},
         clamp_limit, digest_prefix, path_uuid,
@@ -80,104 +84,110 @@ pub async fn upload_artifact(depot: &Depot, req: &mut Request, res: &mut Respons
         let client = state.rate_limiter.client_identity(req);
         let actor =
             require_backend_capability(state, req, AuthCapability::WardenArtifactUpload).await?;
-        let body = req.parse_json::<ArtifactUploadBody>().await.map_err(|_| {
-            BackendError::bad_request(
-                "invalid_warden_artifact",
-                "Could not parse Warden artifact upload.",
-            )
-        })?;
-        validate_artifact_type(&body.artifact_type)?;
-        if body.bytes_base64.len() > MAX_WARDEN_CODE_ARTIFACT_BYTES * 2 {
-            return Err(BackendError::bad_request(
-                "invalid_warden_artifact",
-                "Warden artifact body is too large.",
-            ));
-        }
-        let bytes = STANDARD.decode(&body.bytes_base64).map_err(|_| {
-            BackendError::bad_request("invalid_warden_artifact", "Artifact bytes must be base64.")
-        })?;
-        let byte_len = bytes.len();
-        let client_subnet_hash = client.source_subnet_hash(&state.abuse_hasher)?;
-        let account_hash =
-            labeled_discriminator(&state.abuse_hasher, "account", actor.account_id.as_bytes())?;
-        state
-            .rate_limiter
-            .check_many(
-                &state.pool,
-                &[
-                    AbuseCheck::account(
-                        AbuseBucket::WardenArtifactUpload,
-                        account_hash,
-                        ARTIFACT_UPLOAD_ACCOUNT_LIMIT,
-                    ),
-                    AbuseCheck::client_subnet(
-                        AbuseBucket::WardenArtifactUpload,
-                        client_subnet_hash,
-                        ARTIFACT_UPLOAD_CLIENT_LIMIT,
-                    ),
-                    AbuseCheck::byte_budget(
-                        AbuseBucket::WardenArtifactUpload,
-                        account_hash,
-                        ARTIFACT_UPLOAD_BYTE_LIMIT,
-                        byte_len as u64,
-                    ),
-                ],
-                Some(&client),
-            )
-            .await?;
-        let blake3_digest: [u8; 32] = *blake3::hash(&bytes).as_bytes();
-        let sha256_digest: [u8; 32] = Sha256::digest(&bytes).into();
-        let static_metadata = static_metadata(&body, &bytes);
-        let analysis_summary = json!({
-            "schema_version": 1,
-            "stage": "static_metadata_only",
-            "execution": "never_executed",
-            "dynamic_loading": "disabled",
-            "external_disassemblers": "disabled"
-        });
-        let artifact_id = store_encrypted_warden_code_artifact(
-            state,
-            WardenCodeArtifactInput {
-                uploaded_by_account_id: actor.account_id,
-                original_filename_redacted: body
-                    .original_filename_redacted
-                    .unwrap_or_else(|| "artifact.redacted".to_owned()),
-                artifact_bytes: bytes,
-                blake3_digest,
-                sha256_digest,
-                static_metadata,
-                analysis_summary,
-            },
+        let body = parse_json_limited::<ArtifactUploadBody>(
+            req,
+            state
+                .config
+                .request_body_limits
+                .max_artifact_json_body_bytes(),
+            "invalid_warden_artifact",
+            "Could not parse Warden artifact upload.",
         )
         .await?;
-        insert_admin_audit_event(
-            state,
-            AdminAuditEventInput {
-                actor_account_id: actor.account_id,
-                action: "upload_warden_artifact",
-                target_account_id: None,
-                target_device_subject_id: None,
-                target_artifact_id: Some(artifact_id),
-                request_id: Some(artifact_id),
-                metadata: json!({
-                    "schema_version": 1,
-                    "artifact_type": body.artifact_type,
-                    "byte_len": byte_len,
-                    "raw_download_enabled": false
-                }),
-            },
-        )
-        .await?;
-        Ok(ArtifactUploadResponse {
-            artifact_id,
-            byte_len,
-            blake3_digest_prefix: digest_prefix(&blake3_digest),
-            sha256_digest_prefix: digest_prefix(&sha256_digest),
-            status: "uploaded",
-        })
+        upload_artifact_inner(state, &client, &actor, body).await
     }
     .await;
     render_result(res, result);
+}
+
+async fn upload_artifact_inner(
+    state: &AppState,
+    client: &ClientIdentity,
+    actor: &AuthorizedBackendActor,
+    body: ArtifactUploadBody,
+) -> Result<ArtifactUploadResponse, BackendError> {
+    validate_artifact_type(&body.artifact_type)?;
+    let bytes =
+        decode_artifact_bytes(&body, state.config.request_body_limits.max_artifact_bytes())?;
+    let byte_len = bytes.len();
+    let client_subnet_hash = client.source_subnet_hash(&state.abuse_hasher)?;
+    let account_hash =
+        labeled_discriminator(&state.abuse_hasher, "account", actor.account_id.as_bytes())?;
+    state
+        .rate_limiter
+        .check_many(
+            &state.pool,
+            &[
+                AbuseCheck::account(
+                    AbuseBucket::WardenArtifactUpload,
+                    account_hash,
+                    ARTIFACT_UPLOAD_ACCOUNT_LIMIT,
+                ),
+                AbuseCheck::client_subnet(
+                    AbuseBucket::WardenArtifactUpload,
+                    client_subnet_hash,
+                    ARTIFACT_UPLOAD_CLIENT_LIMIT,
+                ),
+                AbuseCheck::byte_budget(
+                    AbuseBucket::WardenArtifactUpload,
+                    account_hash,
+                    ARTIFACT_UPLOAD_BYTE_LIMIT,
+                    byte_len as u64,
+                ),
+            ],
+            Some(client),
+        )
+        .await?;
+    let blake3_digest: [u8; 32] = *blake3::hash(&bytes).as_bytes();
+    let sha256_digest: [u8; 32] = Sha256::digest(&bytes).into();
+    let static_metadata = static_metadata(&body, &bytes);
+    let analysis_summary = json!({
+        "schema_version": 1,
+        "stage": "static_metadata_only",
+        "execution": "never_executed",
+        "dynamic_loading": "disabled",
+        "external_disassemblers": "disabled"
+    });
+    let artifact_id = store_encrypted_warden_code_artifact(
+        state,
+        WardenCodeArtifactInput {
+            uploaded_by_account_id: actor.account_id,
+            original_filename_redacted: body
+                .original_filename_redacted
+                .unwrap_or_else(|| "artifact.redacted".to_owned()),
+            artifact_bytes: bytes,
+            blake3_digest,
+            sha256_digest,
+            static_metadata,
+            analysis_summary,
+        },
+    )
+    .await?;
+    insert_admin_audit_event(
+        state,
+        AdminAuditEventInput {
+            actor_account_id: actor.account_id,
+            action: "upload_warden_artifact",
+            target_account_id: None,
+            target_device_subject_id: None,
+            target_artifact_id: Some(artifact_id),
+            request_id: Some(artifact_id),
+            metadata: json!({
+                "schema_version": 1,
+                "artifact_type": body.artifact_type,
+                "byte_len": byte_len,
+                "raw_download_enabled": false
+            }),
+        },
+    )
+    .await?;
+    Ok(ArtifactUploadResponse {
+        artifact_id,
+        byte_len,
+        blake3_digest_prefix: digest_prefix(&blake3_digest),
+        sha256_digest_prefix: digest_prefix(&sha256_digest),
+        status: "uploaded",
+    })
 }
 
 #[handler]
@@ -289,6 +299,22 @@ fn validate_artifact_type(value: &str) -> Result<(), BackendError> {
     ))
 }
 
+fn decode_artifact_bytes(
+    body: &ArtifactUploadBody,
+    max_artifact_bytes: usize,
+) -> Result<Vec<u8>, BackendError> {
+    if body.bytes_base64.len() > artifact_base64_wire_bytes(max_artifact_bytes) {
+        return Err(BackendError::payload_too_large());
+    }
+    let bytes = STANDARD.decode(&body.bytes_base64).map_err(|_| {
+        BackendError::bad_request("invalid_warden_artifact", "Artifact bytes must be base64.")
+    })?;
+    if bytes.len() > max_artifact_bytes {
+        return Err(BackendError::payload_too_large());
+    }
+    Ok(bytes)
+}
+
 fn static_metadata(body: &ArtifactUploadBody, bytes: &[u8]) -> serde_json::Value {
     json!({
         "schema_version": 1,
@@ -335,5 +361,126 @@ fn entropy_bucket(bytes: &[u8]) -> &'static str {
         0..=32 => "low",
         33..=128 => "medium",
         _ => "high",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+    use salvo::http::StatusCode;
+    use sqlx::{PgPool, Row};
+    use uuid::Uuid;
+
+    use crate::{
+        authorization::{AuthorizedBackendActor, BackendAuthKind},
+        config::{RegistrationDefaultRole, artifact_base64_wire_bytes},
+        error::BackendError,
+        model::AuthCapability,
+        rate_limit::ClientIdentity,
+        test_support,
+    };
+
+    use super::{ArtifactUploadBody, STANDARD, decode_artifact_bytes, upload_artifact_inner};
+
+    fn artifact_body(bytes: &[u8]) -> ArtifactUploadBody {
+        ArtifactUploadBody {
+            artifact_type: "raw_binary".to_owned(),
+            bytes_base64: STANDARD.encode(bytes),
+            original_filename_redacted: Some("artifact.redacted".to_owned()),
+            notes: Some("local test artifact".to_owned()),
+        }
+    }
+
+    #[test]
+    fn artifact_decode_respects_configured_decoded_limit() {
+        let body = artifact_body(&[1, 2, 3, 4, 5]);
+
+        let error = decode_artifact_bytes(&body, 4).expect_err("decoded bytes should be capped");
+
+        assert_eq!(error.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error.code(), "payload_too_large");
+    }
+
+    #[test]
+    fn artifact_decode_rejects_oversized_base64_before_decode() {
+        let marker = "not_base64_payload_marker";
+        let body = ArtifactUploadBody {
+            artifact_type: "raw_binary".to_owned(),
+            bytes_base64: marker.repeat(artifact_base64_wire_bytes(4) + 1),
+            original_filename_redacted: None,
+            notes: None,
+        };
+
+        let error =
+            decode_artifact_bytes(&body, 4).expect_err("wire body should be capped before decode");
+
+        assert_eq!(error.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error.code(), "payload_too_large");
+        assert!(!error.safe_message().contains(marker));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn normal_artifact_upload_succeeds(pool: PgPool) -> Result<(), BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let email_lookup_hash = vec![1_u8; 32];
+        let email_ciphertext = vec![2_u8; 16];
+        let email_nonce = vec![3_u8; 12];
+        let account = sqlx::query(
+            r#"
+            INSERT INTO accounts (
+              status,
+              email_lookup_hash,
+              email_ciphertext,
+              email_nonce,
+              email_key_id,
+              email_verified_at
+            )
+            VALUES (
+              'active'::account_status,
+              $1,
+              $2,
+              $3,
+              'v1',
+              now()
+            )
+            RETURNING id, subject_id
+            "#,
+        )
+        .bind(&email_lookup_hash)
+        .bind(&email_ciphertext)
+        .bind(&email_nonce)
+        .fetch_one(&state.pool)
+        .await?;
+        let account_id: Uuid = account.get("id");
+        let subject_id: Uuid = account.get("subject_id");
+        let actor = AuthorizedBackendActor {
+            account_id,
+            subject_id,
+            display_name: "Artifact Admin".to_owned(),
+            handle: "artifact_admin".to_owned(),
+            capabilities: vec![AuthCapability::WardenArtifactUpload],
+            auth_kind: BackendAuthKind::Session,
+        };
+        let body = artifact_body(b"MZlocal");
+
+        let response =
+            upload_artifact_inner(&state, &ClientIdentity::loopback(), &actor, body).await?;
+
+        assert_eq!(response.byte_len, 7);
+        assert_eq!(response.status, "uploaded");
+        assert_ne!(response.artifact_id, Uuid::nil());
+        let row = sqlx::query(
+            r#"
+            SELECT byte_len
+            FROM warden_code_artifacts
+            WHERE id = $1
+            "#,
+        )
+        .bind(response.artifact_id)
+        .fetch_one(&state.pool)
+        .await?;
+        let byte_len: i64 = row.get("byte_len");
+        assert_eq!(byte_len, 7);
+        Ok(())
     }
 }

@@ -27,6 +27,7 @@ use crate::{
     },
     profile::{ProfileRecord, generate_unique_handle, load_profile_by_account_id},
     rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, ClientIdentity, labeled_discriminator},
+    request_body::parse_json_limited,
     state::AppState,
     tokens::generate_secret_token,
     validation::{
@@ -77,7 +78,9 @@ pub async fn register_account(depot: &Depot, req: &mut Request, res: &mut Respon
     let result = async {
         let state = state_from_depot(depot)?;
         let client = state.rate_limiter.client_identity(req);
-        let payload = parse_account_request(req).await?;
+        let payload =
+            parse_account_request(req, state.config.request_body_limits.max_json_body_bytes())
+                .await?;
         register_account_inner(state, &client, payload).await
     }
     .await;
@@ -89,7 +92,9 @@ pub async fn login_account(depot: &Depot, req: &mut Request, res: &mut Response)
     let result = async {
         let state = state_from_depot(depot)?;
         let client = state.rate_limiter.client_identity(req);
-        let payload = parse_account_request(req).await?;
+        let payload =
+            parse_account_request(req, state.config.request_body_limits.max_json_body_bytes())
+                .await?;
         login_account_inner(state, &client, payload).await
     }
     .await;
@@ -101,25 +106,30 @@ pub async fn verify_email(depot: &Depot, req: &mut Request, res: &mut Response) 
     let result = async {
         let state = state_from_depot(depot)?;
         let client = state.rate_limiter.client_identity(req);
-        let payload = req.parse_json::<VerifyEmailRequest>().await.map_err(|_| {
-            BackendError::bad_request(
-                "invalid_account_request",
-                "Could not parse account request.",
-            )
-        })?;
+        let payload = parse_json_limited::<VerifyEmailRequest>(
+            req,
+            state.config.request_body_limits.max_json_body_bytes(),
+            "invalid_account_request",
+            "Could not parse account request.",
+        )
+        .await?;
         verify_email_inner(state, &client, payload).await
     }
     .await;
     render_result(res, result);
 }
 
-async fn parse_account_request(req: &mut Request) -> Result<AccountRequest, BackendError> {
-    req.parse_json::<AccountRequest>().await.map_err(|_| {
-        BackendError::bad_request(
-            "invalid_account_request",
-            "Could not parse account request.",
-        )
-    })
+async fn parse_account_request(
+    req: &mut Request,
+    max_size: usize,
+) -> Result<AccountRequest, BackendError> {
+    parse_json_limited::<AccountRequest>(
+        req,
+        max_size,
+        "invalid_account_request",
+        "Could not parse account request.",
+    )
+    .await
 }
 
 async fn register_account_inner(
