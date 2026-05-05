@@ -1,6 +1,23 @@
 \set ON_ERROR_STOP on
 \timing on
 
+\if :{?PASS17_ACCOUNT_COUNT}
+\else
+\set PASS17_ACCOUNT_COUNT 1000
+\endif
+\if :{?PASS17_ATTESTATION_COUNT}
+\else
+\set PASS17_ATTESTATION_COUNT 10000
+\endif
+\if :{?PASS17_FLAG_COUNT}
+\else
+\set PASS17_FLAG_COUNT 25000
+\endif
+\if :{?PASS17_PROBE_ORDINAL}
+\else
+\set PASS17_PROBE_ORDINAL 500
+\endif
+
 BEGIN;
 SET LOCAL synchronous_commit = off;
 
@@ -9,14 +26,14 @@ SELECT
   gen_random_uuid() AS account_id,
   gen_random_uuid() AS subject_id,
   n AS ordinal
-FROM generate_series(1, 1000) AS n;
+FROM generate_series(1, :PASS17_ACCOUNT_COUNT) AS n;
 
 CREATE TEMP TABLE pass9_devices AS
 SELECT
   gen_random_uuid() AS device_subject_id,
-  ((n - 1) % 1000) + 1 AS account_ordinal,
+  ((n - 1) % :PASS17_ACCOUNT_COUNT) + 1 AS account_ordinal,
   n AS ordinal
-FROM generate_series(1, 1000) AS n;
+FROM generate_series(1, :PASS17_ACCOUNT_COUNT) AS n;
 
 INSERT INTO accounts (
   id,
@@ -125,9 +142,9 @@ SELECT
   '{}'::jsonb,
   '{}'::jsonb,
   now() - (n::text || ' seconds')::interval
-FROM generate_series(1, 10000) AS n
-JOIN pass9_accounts a ON a.ordinal = ((n - 1) % 1000) + 1
-JOIN pass9_devices d ON d.ordinal = ((n - 1) % 1000) + 1;
+FROM generate_series(1, :PASS17_ATTESTATION_COUNT) AS n
+JOIN pass9_accounts a ON a.ordinal = ((n - 1) % :PASS17_ACCOUNT_COUNT) + 1
+JOIN pass9_devices d ON d.ordinal = ((n - 1) % :PASS17_ACCOUNT_COUNT) + 1;
 
 INSERT INTO warden_flags (
   account_id,
@@ -148,9 +165,9 @@ SELECT
   'perf_smoke',
   'redacted performance smoke flag',
   now() - (n::text || ' seconds')::interval
-FROM generate_series(1, 25000) AS n
-JOIN pass9_accounts a ON a.ordinal = ((n - 1) % 1000) + 1
-JOIN pass9_devices d ON d.ordinal = ((n - 1) % 1000) + 1;
+FROM generate_series(1, :PASS17_FLAG_COUNT) AS n
+JOIN pass9_accounts a ON a.ordinal = ((n - 1) % :PASS17_ACCOUNT_COUNT) + 1
+JOIN pass9_devices d ON d.ordinal = ((n - 1) % :PASS17_ACCOUNT_COUNT) + 1;
 
 ANALYZE accounts;
 ANALYZE account_profiles;
@@ -246,7 +263,7 @@ SELECT
   reason_class,
   created_at
 FROM warden_attestations
-WHERE account_id = (SELECT account_id FROM pass9_accounts WHERE ordinal = 500)
+WHERE account_id = (SELECT account_id FROM pass9_accounts WHERE ordinal = :PASS17_PROBE_ORDINAL)
 ORDER BY created_at DESC
 LIMIT 25;
 

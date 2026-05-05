@@ -262,6 +262,11 @@ bodies, authorization headers, passwords, session tokens, ticket tokens,
 verification tokens, admission ticket secrets, encrypted blob bytes, or raw
 Warden evidence.
 
+Performance regression gates live in `load-tests/` and `scripts/`. Use k6 for
+auth burst, Warden admin search, and artifact upload smoke tests, and use the
+SQL explain scripts for indexed auth lookup and admin-search query plans. The
+current runbook and baseline table are in [`docs/performance.md`](docs/performance.md).
+
 ```powershell
 $env:DATABASE_URL="postgres://fun_backend:fun_backend_dev_password@127.0.0.1:5432/fun_backend"
 sqlx database create
