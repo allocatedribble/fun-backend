@@ -4,8 +4,11 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{
-    error::BackendError, history::append_account_history, model::AccountEventKind, state::AppState,
-    tokens::LookupHasher,
+    error::BackendError,
+    history::append_account_history,
+    model::AccountEventKind,
+    state::AppState,
+    tokens::{LookupHasher, WardenHmacDomain},
 };
 
 const DIGEST_BYTES: usize = 32;
@@ -14,7 +17,7 @@ const MAX_WARDEN_RAW_SIGNAL_BYTES: usize = 4096;
 const MAX_WARDEN_SIGNAL_SOURCE_BYTES: usize = 32;
 pub const MAX_WARDEN_CODE_ARTIFACT_BYTES: usize = 16_777_216;
 pub const WARDEN_DEVICE_SUBJECT_POLICY_VERSION: &str = "warden_device_subject_v2";
-pub const WARDEN_LOOKUP_DIGEST_KEY_ID: &str = "server_warden_lookup_key:v1";
+pub const WARDEN_DEVICE_LOOKUP_KEY_ID: &str = WardenHmacDomain::DeviceLookup.key_id();
 
 macro_rules! wire_enum {
     (
@@ -207,7 +210,7 @@ pub struct WardenCodeArtifactInput {
     pub analysis_summary: serde_json::Value,
 }
 
-pub fn digest_warden_lookup_value(
+pub fn digest_warden_device_lookup_value(
     hasher: &LookupHasher,
     value: &[u8],
 ) -> Result<[u8; DIGEST_BYTES], BackendError> {
@@ -234,16 +237,13 @@ pub async fn upsert_warden_device_subject(
     }
 
     let signal_counts = signal_confidence_counts(evidence.signals);
+    let device_lookup_hasher = state.warden_hmac.hasher(WardenHmacDomain::DeviceLookup);
     let subject_digest =
-        digest_warden_lookup_value(&state.warden_lookup_hasher, evidence.subject_material)?;
-    let device_key_public_digest = optional_digest(
-        &state.warden_lookup_hasher,
-        evidence.device_key_public_material,
-    )?;
-    let install_secret_digest = optional_digest(
-        &state.warden_lookup_hasher,
-        evidence.install_secret_material,
-    )?;
+        digest_warden_device_lookup_value(device_lookup_hasher, evidence.subject_material)?;
+    let device_key_public_digest =
+        optional_digest(device_lookup_hasher, evidence.device_key_public_material)?;
+    let install_secret_digest =
+        optional_digest(device_lookup_hasher, evidence.install_secret_material)?;
 
     let mut tx = state.pool.begin().await?;
     let device_subject_id = sqlx::query_scalar!(
@@ -308,7 +308,7 @@ pub async fn upsert_warden_device_subject(
     for signal in evidence.signals {
         validate_source_version(signal.source_version)?;
         let signal_digest =
-            digest_warden_lookup_value(&state.warden_lookup_hasher, signal.raw_signal_value)?;
+            digest_warden_device_lookup_value(device_lookup_hasher, signal.raw_signal_value)?;
         sqlx::query!(
             r#"
             INSERT INTO warden_device_signal_digests (
@@ -1267,7 +1267,7 @@ fn optional_digest(
     value: Option<&[u8]>,
 ) -> Result<Option<[u8; DIGEST_BYTES]>, BackendError> {
     value
-        .map(|value| digest_warden_lookup_value(hasher, value))
+        .map(|value| digest_warden_device_lookup_value(hasher, value))
         .transpose()
 }
 
@@ -1309,7 +1309,7 @@ fn validate_confidence(value: u16) -> Result<(), BackendError> {
 }
 
 fn validate_digest_key_id(value: &str) -> Result<(), BackendError> {
-    if value == WARDEN_LOOKUP_DIGEST_KEY_ID {
+    if value == WARDEN_DEVICE_LOOKUP_KEY_ID {
         return Ok(());
     }
     Err(BackendError::bad_request(
@@ -1374,24 +1374,30 @@ mod tests {
     use secrecy::{ExposeSecret, SecretString};
 
     use super::{
-        MAX_WARDEN_CODE_ARTIFACT_BYTES, MAX_WARDEN_RAW_SIGNAL_BYTES, WARDEN_LOOKUP_DIGEST_KEY_ID,
+        MAX_WARDEN_CODE_ARTIFACT_BYTES, MAX_WARDEN_RAW_SIGNAL_BYTES, WARDEN_DEVICE_LOOKUP_KEY_ID,
         WardenBlockReasonClass, WardenCodeArtifactInput, WardenDeviceAttestationKind,
         WardenDeviceAttestationStatus, WardenDeviceEvidenceInput, WardenDeviceSignalConfidence,
         WardenDeviceSignalInput, WardenDeviceSignalKind, WardenDeviceSignalStability,
-        digest_warden_lookup_value, validate_code_artifact_input, validate_confidence,
+        digest_warden_device_lookup_value, validate_code_artifact_input, validate_confidence,
         validate_raw_signal_value,
     };
-    use crate::tokens::LookupHasher;
+    use crate::tokens::{WardenHmacDomain, WardenHmacKeys};
 
     #[test]
-    fn warden_lookup_digest_is_keyed_and_not_raw() {
-        let first_key = LookupHasher::new(*b"fun-warden-dev-lookup-key-000001");
-        let second_key = LookupHasher::new(*b"fun-warden-dev-lookup-key-000002");
+    fn warden_device_lookup_digest_is_keyed_and_not_raw() {
+        let first_key = WardenHmacKeys::derive(*b"fun-warden-root-key-dev-00000001");
+        let second_key = WardenHmacKeys::derive(*b"fun-warden-root-key-dev-00000002");
         let raw = SecretString::from("transient-device-material");
-        let first =
-            digest_warden_lookup_value(&first_key, raw.expose_secret().as_bytes()).expect("digest");
-        let second = digest_warden_lookup_value(&second_key, raw.expose_secret().as_bytes())
-            .expect("digest");
+        let first = digest_warden_device_lookup_value(
+            first_key.hasher(WardenHmacDomain::DeviceLookup),
+            raw.expose_secret().as_bytes(),
+        )
+        .expect("digest");
+        let second = digest_warden_device_lookup_value(
+            second_key.hasher(WardenHmacDomain::DeviceLookup),
+            raw.expose_secret().as_bytes(),
+        )
+        .expect("digest");
 
         assert_ne!(first.as_slice(), raw.expose_secret().as_bytes());
         assert_ne!(first, second);
@@ -1415,7 +1421,7 @@ mod tests {
     fn wire_names_expose_categories_without_serializing_raw_values() {
         let evidence = WardenDeviceEvidenceInput {
             subject_material: b"subject",
-            subject_digest_key_id: WARDEN_LOOKUP_DIGEST_KEY_ID,
+            subject_digest_key_id: WARDEN_DEVICE_LOOKUP_KEY_ID,
             device_key_public_material: Some(b"public-key"),
             install_secret_material: Some(b"install-secret"),
             device_key_attestation_kind: WardenDeviceAttestationKind::TpmSealedDeviceKey,

@@ -3,8 +3,11 @@ use std::{sync::Arc, time::Instant};
 use sqlx::PgPool;
 
 use crate::{
-    config::Config, crypto::CryptoRegistry, passwords::PasswordWorkQueue,
-    rate_limit::AbuseRateLimiter, tokens::LookupHasher,
+    config::Config,
+    crypto::CryptoRegistry,
+    passwords::PasswordWorkQueue,
+    rate_limit::AbuseRateLimiter,
+    tokens::{LookupHasher, WardenHmacKeys},
 };
 
 #[derive(Debug, Clone)]
@@ -14,7 +17,8 @@ pub struct AppState {
     pub crypto: CryptoRegistry,
     pub token_hasher: LookupHasher,
     pub email_lookup_hasher: LookupHasher,
-    pub warden_lookup_hasher: LookupHasher,
+    pub abuse_hasher: LookupHasher,
+    pub warden_hmac: WardenHmacKeys,
     pub password_work_queue: Arc<PasswordWorkQueue>,
     pub rate_limiter: AbuseRateLimiter,
     started_at: Instant,
@@ -23,12 +27,17 @@ pub struct AppState {
 impl AppState {
     #[must_use]
     pub fn new(pool: PgPool, config: Arc<Config>) -> Self {
+        let warden_hmac = WardenHmacKeys::derive(config.warden_root_key);
+        let abuse_hasher = warden_hmac
+            .hasher(crate::tokens::WardenHmacDomain::AbuseDiscriminator)
+            .clone();
         Self {
             pool,
             crypto: CryptoRegistry::from_config(&config),
             token_hasher: LookupHasher::new(config.token_hash_key),
             email_lookup_hasher: LookupHasher::new(config.email_lookup_key),
-            warden_lookup_hasher: LookupHasher::new(config.warden_lookup_key),
+            abuse_hasher,
+            warden_hmac,
             password_work_queue: Arc::new(PasswordWorkQueue::new(config.password_work)),
             rate_limiter: AbuseRateLimiter::with_config(config.rate_limiter.clone()),
             config,

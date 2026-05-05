@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, env, net::SocketAddr, time::Duration};
+use std::{collections::BTreeMap, env, fmt, net::SocketAddr, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use url::{Host, Url};
@@ -35,20 +35,43 @@ pub enum RegistrationDefaultRole {
     LocalOperatorDevOnly,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub bind_addr: SocketAddr,
     pub public_base_url: String,
     pub database_url: String,
     pub token_hash_key: [u8; KEY_BYTES],
     pub email_lookup_key: [u8; KEY_BYTES],
-    pub warden_lookup_key: [u8; KEY_BYTES],
+    pub warden_root_key: [u8; KEY_BYTES],
     pub data_keys: BTreeMap<String, [u8; KEY_BYTES]>,
     pub active_data_key_id: String,
     pub dev_return_verification_token: bool,
     pub registration_default_role: RegistrationDefaultRole,
     pub password_work: PasswordWorkConfig,
     pub rate_limiter: AbuseRateLimiterConfig,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Config")
+            .field("bind_addr", &self.bind_addr)
+            .field("public_base_url", &self.public_base_url)
+            .field("database_url", &"<redacted>")
+            .field("token_hash_key", &"<redacted:32>")
+            .field("email_lookup_key", &"<redacted:32>")
+            .field("warden_root_key", &"<redacted:32>")
+            .field("data_key_ids", &self.data_keys.keys().collect::<Vec<_>>())
+            .field("active_data_key_id", &self.active_data_key_id)
+            .field(
+                "dev_return_verification_token",
+                &self.dev_return_verification_token,
+            )
+            .field("registration_default_role", &self.registration_default_role)
+            .field("password_work", &self.password_work)
+            .field("rate_limiter", &self.rate_limiter)
+            .finish()
+    }
 }
 
 impl Config {
@@ -62,7 +85,7 @@ impl Config {
         let database_url = required_env("DATABASE_URL")?;
         let token_hash_key = decode_key("FUN_BACKEND_TOKEN_HASH_KEY_BASE64")?;
         let email_lookup_key = decode_key("FUN_BACKEND_EMAIL_LOOKUP_KEY_BASE64")?;
-        let warden_lookup_key = decode_key("FUN_BACKEND_WARDEN_LOOKUP_KEY_BASE64")?;
+        let warden_root_key = decode_key("FUN_BACKEND_WARDEN_ROOT_KEY_BASE64")?;
         let active_data_key_id = normalize_data_key_id(
             &env::var(ACTIVE_DATA_KEY_ID_ENV).unwrap_or_else(|_| "v1".to_owned()),
         )?;
@@ -93,7 +116,7 @@ impl Config {
             database_url,
             token_hash_key,
             email_lookup_key,
-            warden_lookup_key,
+            warden_root_key,
             data_keys,
             active_data_key_id,
             dev_return_verification_token,
@@ -409,12 +432,40 @@ mod tests {
         for encoded in [
             "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
             "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=",
-            "ZnVuLXdhcmRlbi1kZXYtbG9va3VwLWtleS0wMDAwMDE=",
+            "ZnVuLXdhcmRlbi1yb290LWtleS1kZXYtMDAwMDAwMDE=",
             "ZnVuLWJhY2tlbmQtZGV2LWRhdGEta2V5LTAwMDAwMDE=",
             "ZnVuLWJhY2tlbmQtZGV2LWRhdGEta2V5LTAwMDAwMDI=",
         ] {
             assert_eq!(STANDARD.decode(encoded).unwrap().len(), 32);
         }
+    }
+
+    #[test]
+    fn config_debug_redacts_secret_material() {
+        let mut data_keys = std::collections::BTreeMap::new();
+        data_keys.insert("v1".to_owned(), *b"fun-backend-dev-data-key-0000001");
+        let config = super::Config {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            public_base_url: "http://127.0.0.1:0".to_owned(),
+            database_url: "postgres://user:password@example.test/db".to_owned(),
+            token_hash_key: *b"0123456789abcdef0123456789abcdef",
+            email_lookup_key: *b"fedcba9876543210fedcba9876543210",
+            warden_root_key: *b"fun-warden-root-key-dev-00000001",
+            data_keys,
+            active_data_key_id: "v1".to_owned(),
+            dev_return_verification_token: false,
+            registration_default_role: RegistrationDefaultRole::None,
+            password_work: PasswordWorkConfig::test_fast(),
+            rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
+        };
+
+        let debug = format!("{config:?}");
+
+        assert!(!debug.contains("password@example"));
+        assert!(!debug.contains("0123456789abcdef"));
+        assert!(!debug.contains("fun-warden-root-key-dev"));
+        assert!(!debug.contains("fun-backend-dev-data-key"));
+        assert!(debug.contains("data_key_ids"));
     }
 
     #[test]

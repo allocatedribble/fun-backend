@@ -9,6 +9,7 @@ use crate::{
     error::{BackendError, render_result},
     http::state_from_depot,
     rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, labeled_discriminator},
+    tokens::WardenHmacDomain,
     warden::{decode_digest_hex, encode_hex, policy::require_backend_actor},
 };
 
@@ -65,9 +66,9 @@ pub async fn issue_challenge(depot: &Depot, req: &mut Request, res: &mut Respons
         validate_deployment_id(&body.deployment_id)?;
         let package_digest = decode_digest_hex(&body.package_digest)?;
         let executable_digest = decode_digest_hex(&body.executable_digest)?;
-        let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+        let client_subnet_hash = client.source_subnet_hash(&state.abuse_hasher)?;
         let deployment_hash = labeled_discriminator(
-            &state.warden_lookup_hasher,
+            &state.abuse_hasher,
             "deployment",
             body.deployment_id.as_bytes(),
         )?;
@@ -95,8 +96,12 @@ pub async fn issue_challenge(depot: &Depot, req: &mut Request, res: &mut Respons
         let mut nonce = [0_u8; 32];
         OsRng.fill_bytes(&mut challenge_id);
         OsRng.fill_bytes(&mut nonce);
-        let challenge_id_hash = state.warden_lookup_hasher.hash_bytes(&challenge_id)?;
-        let challenge_nonce_hash = state.warden_lookup_hasher.hash_bytes(&nonce)?;
+        let challenge_id_hash = state
+            .warden_hmac
+            .hash_bytes(WardenHmacDomain::ChallengeId, &challenge_id)?;
+        let challenge_nonce_hash = state
+            .warden_hmac
+            .hash_bytes(WardenHmacDomain::ChallengeNonce, &nonce)?;
         let issued_at = OffsetDateTime::now_utc();
         let expires_at = issued_at + Duration::seconds(WARDEN_CHALLENGE_TTL_SECONDS);
 
@@ -107,18 +112,20 @@ pub async fn issue_challenge(depot: &Depot, req: &mut Request, res: &mut Respons
               challenge_id_hash,
               challenge_nonce_hash,
               challenge_hash_key_id,
+              challenge_nonce_hash_key_id,
               package_digest,
               executable_digest,
               requested_policy_mode,
               deployment_id,
               expires_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             "#,
             actor.account_id,
             challenge_id_hash.as_slice(),
             challenge_nonce_hash.as_slice(),
-            crate::warden::repository::WARDEN_LOOKUP_DIGEST_KEY_ID,
+            WardenHmacDomain::ChallengeId.key_id(),
+            WardenHmacDomain::ChallengeNonce.key_id(),
             package_digest.as_slice(),
             executable_digest.as_slice(),
             body.requested_policy_mode,

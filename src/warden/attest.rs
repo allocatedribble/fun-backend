@@ -10,11 +10,12 @@ use crate::{
     error::{BackendError, render_result},
     http::state_from_depot,
     rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, labeled_discriminator},
+    tokens::WardenHmacDomain,
     warden::{
         decode_digest_hex, digest_prefix, encode_hex,
         policy::require_backend_actor,
         repository::{
-            WARDEN_LOOKUP_DIGEST_KEY_ID, WardenBlockReasonClass, WardenDeviceAttestationKind,
+            WARDEN_DEVICE_LOOKUP_KEY_ID, WardenBlockReasonClass, WardenDeviceAttestationKind,
             WardenDeviceAttestationStatus, WardenDeviceEvidenceInput, WardenDeviceSignalConfidence,
             WardenDeviceSignalInput, WardenDeviceSignalKind, WardenDeviceSignalStability,
             block_device_subject_and_linked_accounts, flag_attestation_review_required,
@@ -28,6 +29,7 @@ const MAX_ATTESTATION_SIGNALS: usize = 64;
 const MAX_RAW_SIGNAL_B64_BYTES: usize = 8192;
 const HIGH_CONFIDENCE_TAMPER_SCORE: u16 = 850;
 const AUTOMATIC_BLOCK_CONFIDENCE_SCORE: u16 = 950;
+const WARDEN_ADMISSION_TICKET_SIGNATURE_VERSION: &str = "warden_admission_ticket:v1";
 const WARDEN_ATTESTATION_CHALLENGE_LIMIT: AbuseLimit =
     AbuseLimit::new(3, StdDuration::from_secs(60));
 const WARDEN_ATTESTATION_CLIENT_LIMIT: AbuseLimit =
@@ -97,6 +99,7 @@ struct DeviceEvidenceOwned {
 #[derive(Debug, Serialize)]
 struct AdmissionTicketResponse {
     schema_version: u8,
+    signature_version: &'static str,
     decision: String,
     reason_class: String,
     allowed_until_unix_ms: i128,
@@ -161,14 +164,15 @@ pub async fn submit_attestation(depot: &Depot, req: &mut Request, res: &mut Resp
         let challenge_nonce = decode_digest_hex(&body.challenge_nonce)?;
         let package_digest = decode_digest_hex(&body.package_digest)?;
         let executable_digest = decode_digest_hex(&body.executable_digest)?;
-        let challenge_id_hash = state.warden_lookup_hasher.hash_bytes(&challenge_id)?;
-        let challenge_nonce_hash = state.warden_lookup_hasher.hash_bytes(&challenge_nonce)?;
-        let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
-        let account_hash = labeled_discriminator(
-            &state.warden_lookup_hasher,
-            "account",
-            actor.account_id.as_bytes(),
-        )?;
+        let challenge_id_hash = state
+            .warden_hmac
+            .hash_bytes(WardenHmacDomain::ChallengeId, &challenge_id)?;
+        let challenge_nonce_hash = state
+            .warden_hmac
+            .hash_bytes(WardenHmacDomain::ChallengeNonce, &challenge_nonce)?;
+        let client_subnet_hash = client.source_subnet_hash(&state.abuse_hasher)?;
+        let account_hash =
+            labeled_discriminator(&state.abuse_hasher, "account", actor.account_id.as_bytes())?;
         state
             .rate_limiter
             .check_many(
@@ -211,10 +215,14 @@ pub async fn submit_attestation(depot: &Depot, req: &mut Request, res: &mut Resp
             WHERE challenge_id_hash = $1
               AND challenge_nonce_hash = $2
               AND account_id = $3
+              AND challenge_hash_key_id = $4
+              AND challenge_nonce_hash_key_id = $5
             "#,
             challenge_id_hash.as_slice(),
             challenge_nonce_hash.as_slice(),
-            actor.account_id
+            actor.account_id,
+            WardenHmacDomain::ChallengeId.key_id(),
+            WardenHmacDomain::ChallengeNonce.key_id()
         )
         .fetch_optional(&state.pool)
         .await?
@@ -282,7 +290,7 @@ pub async fn submit_attestation(depot: &Depot, req: &mut Request, res: &mut Resp
                     actor.account_id,
                     WardenDeviceEvidenceInput {
                         subject_material: &device.subject_material,
-                        subject_digest_key_id: WARDEN_LOOKUP_DIGEST_KEY_ID,
+                        subject_digest_key_id: WARDEN_DEVICE_LOOKUP_KEY_ID,
                         device_key_public_material: device.device_key_public_material.as_deref(),
                         install_secret_material: device.install_secret_material.as_deref(),
                         device_key_attestation_kind: device.device_key_attestation_kind,
@@ -373,7 +381,7 @@ pub async fn submit_attestation(depot: &Depot, req: &mut Request, res: &mut Resp
             actor.account_id,
             device_subject_id,
             challenge_id_hash.as_slice(),
-            WARDEN_LOOKUP_DIGEST_KEY_ID,
+            WardenHmacDomain::ChallengeId.key_id(),
             package_digest.as_slice(),
             executable_digest.as_slice(),
             body.policy_mode,
@@ -511,19 +519,23 @@ pub async fn submit_attestation(depot: &Depot, req: &mut Request, res: &mut Resp
 
         let allowed_until = OffsetDateTime::now_utc() + Duration::minutes(5);
         let admission_ticket = if decision == "allow" {
-            let signature_payload = format!(
-                "{attestation_id}:{decision}:{reason_class}:{}",
-                allowed_until.unix_timestamp_nanos()
+            let signature_payload = admission_ticket_signature_payload(
+                attestation_id,
+                decision,
+                reason_class,
+                allowed_until,
             );
-            let signature = state
-                .warden_lookup_hasher
-                .hash_bytes(signature_payload.as_bytes())?;
+            let signature = state.warden_hmac.hash_bytes(
+                WardenHmacDomain::AdmissionTicket,
+                signature_payload.as_bytes(),
+            )?;
             Some(AdmissionTicketResponse {
                 schema_version: 1,
+                signature_version: WARDEN_ADMISSION_TICKET_SIGNATURE_VERSION,
                 decision: decision.to_owned(),
                 reason_class: reason_class.to_owned(),
                 allowed_until_unix_ms: unix_ms(allowed_until),
-                signature_key_id: WARDEN_LOOKUP_DIGEST_KEY_ID,
+                signature_key_id: WardenHmacDomain::AdmissionTicket.key_id(),
                 signature: encode_hex(&signature),
             })
         } else {
@@ -967,6 +979,18 @@ fn protected_integrity_failed_reported(body: &WardenAttestationBody) -> bool {
     })
 }
 
+fn admission_ticket_signature_payload(
+    attestation_id: uuid::Uuid,
+    decision: &str,
+    reason_class: &str,
+    allowed_until: OffsetDateTime,
+) -> String {
+    format!(
+        "{WARDEN_ADMISSION_TICKET_SIGNATURE_VERSION}:{attestation_id}:{decision}:{reason_class}:{}",
+        allowed_until.unix_timestamp_nanos()
+    )
+}
+
 fn unix_ms(value: OffsetDateTime) -> i128 {
     value.unix_timestamp_nanos() / 1_000_000
 }
@@ -977,8 +1001,9 @@ mod tests {
 
     use super::{
         DeviceSubjectPolicyState, TamperPolicyAction, WardenAttestationBody,
-        high_confidence_tamper_reported, protected_evidence_decision_reason, tamper_policy_action,
-        tamper_reason_class, validate_driver_and_service_evidence,
+        admission_ticket_signature_payload, high_confidence_tamper_reported,
+        protected_evidence_decision_reason, tamper_policy_action, tamper_reason_class,
+        validate_driver_and_service_evidence,
     };
 
     fn body(compact_evidence: Option<serde_json::Value>) -> WardenAttestationBody {
@@ -1103,5 +1128,20 @@ mod tests {
         assert_eq!(tamper_reason_class(&body), "high_confidence_tamper");
         body.tamper_reason_class = Some("composite_score_threshold".to_owned());
         assert_eq!(tamper_reason_class(&body), "composite_score_threshold");
+    }
+
+    #[test]
+    fn admission_ticket_signature_payload_is_versioned() {
+        let payload = admission_ticket_signature_payload(
+            uuid::Uuid::nil(),
+            "allow",
+            "clean",
+            time::OffsetDateTime::UNIX_EPOCH,
+        );
+
+        assert_eq!(
+            payload,
+            "warden_admission_ticket:v1:00000000-0000-0000-0000-000000000000:allow:clean:0"
+        );
     }
 }

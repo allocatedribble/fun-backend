@@ -120,6 +120,13 @@ accepts comma-separated trusted proxy IPs or CIDRs; only requests from those
 proxies may use `FUN_BACKEND_CLIENT_IP_HEADER` such as `x-forwarded-for`.
 Limiter keys never use raw emails, raw tokens, or raw IP strings.
 
+Warden keyed digests use `FUN_BACKEND_WARDEN_ROOT_KEY_BASE64` as a single
+32-byte root secret. Runtime HMAC keys are HKDF-derived with explicit versioned
+domains for device lookup, challenge ID, challenge nonce, admission-ticket
+signatures, artifact lookup, and abuse discriminators. Domain key IDs such as
+`warden:device_lookup:v1` are stored or returned where an envelope needs a
+verifier label; raw Warden key material is never logged or returned.
+
 Durable encrypted blobs load every configured data key whose environment name
 matches `FUN_BACKEND_DATA_KEY_<KEY_ID>_BASE64`. Key IDs are normalized to
 lowercase strict ASCII labels and `FUN_BACKEND_ACTIVE_DATA_KEY_ID` must match a

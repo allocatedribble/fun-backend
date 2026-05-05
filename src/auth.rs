@@ -192,7 +192,7 @@ async fn request_ticket_inner(
 ) -> Result<BackendAuthTicket, BackendError> {
     let session_token = SecretString::from(payload.session_token);
     let session_hash = state.token_hasher.hash_secret(&session_token)?;
-    let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+    let client_subnet_hash = client.source_subnet_hash(&state.abuse_hasher)?;
     state
         .rate_limiter
         .check_many(
@@ -217,7 +217,7 @@ async fn request_ticket_inner(
     let requested_capabilities = validate_capabilities(payload.requested_capabilities)?;
     let session = load_active_session(state, &session_token).await?;
     let account_discriminator = labeled_discriminator(
-        &state.warden_lookup_hasher,
+        &state.abuse_hasher,
         "account",
         session.account_id.as_bytes(),
     )?;
@@ -399,7 +399,7 @@ async fn verify_ticket_inner(
     expected_audience: AuthAudience,
 ) -> Result<TicketVerificationResponse, BackendError> {
     let ticket_hash = state.token_hasher.hash_secret(ticket)?;
-    let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+    let client_subnet_hash = client.source_subnet_hash(&state.abuse_hasher)?;
     state
         .rate_limiter
         .check_many(
@@ -507,7 +507,7 @@ async fn revoke_ticket_inner(
     ticket: SecretString,
 ) -> Result<serde_json::Value, BackendError> {
     let ticket_hash = state.token_hasher.hash_secret(&ticket)?;
-    let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+    let client_subnet_hash = client.source_subnet_hash(&state.abuse_hasher)?;
     state
         .rate_limiter
         .check_many(

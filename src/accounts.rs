@@ -133,7 +133,7 @@ async fn register_account_inner(
     let email_lookup_hash = state
         .email_lookup_hasher
         .hash_bytes(email.canonical().as_bytes())?;
-    let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+    let client_subnet_hash = client.source_subnet_hash(&state.abuse_hasher)?;
     state
         .rate_limiter
         .check_many(
@@ -302,7 +302,7 @@ async fn maybe_resend_verification_token(
         return Ok(None);
     }
 
-    let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+    let client_subnet_hash = client.source_subnet_hash(&state.abuse_hasher)?;
     if let Err(error) = state
         .rate_limiter
         .check_many(
@@ -427,7 +427,7 @@ async fn login_account_inner(
     let email_lookup_hash = state
         .email_lookup_hasher
         .hash_bytes(email.canonical().as_bytes())?;
-    let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+    let client_subnet_hash = client.source_subnet_hash(&state.abuse_hasher)?;
     state
         .rate_limiter
         .check_many(
@@ -474,11 +474,8 @@ async fn login_account_inner(
     let Some(row) = row else {
         return Err(login_failed());
     };
-    let account_discriminator = labeled_discriminator(
-        &state.warden_lookup_hasher,
-        "account",
-        row.account_id.as_bytes(),
-    )?;
+    let account_discriminator =
+        labeled_discriminator(&state.abuse_hasher, "account", row.account_id.as_bytes())?;
     state
         .rate_limiter
         .check_many(
@@ -574,7 +571,7 @@ async fn verify_email_inner(
 ) -> Result<VerificationResponse, BackendError> {
     let token = SecretString::from(payload.token);
     let token_hash = state.token_hasher.hash_secret(&token)?;
-    let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
+    let client_subnet_hash = client.source_subnet_hash(&state.abuse_hasher)?;
     state
         .rate_limiter
         .check_many(

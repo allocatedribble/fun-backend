@@ -97,12 +97,9 @@ pub async fn upload_artifact(depot: &Depot, req: &mut Request, res: &mut Respons
             BackendError::bad_request("invalid_warden_artifact", "Artifact bytes must be base64.")
         })?;
         let byte_len = bytes.len();
-        let client_subnet_hash = client.source_subnet_hash(&state.warden_lookup_hasher)?;
-        let account_hash = labeled_discriminator(
-            &state.warden_lookup_hasher,
-            "account",
-            actor.account_id.as_bytes(),
-        )?;
+        let client_subnet_hash = client.source_subnet_hash(&state.abuse_hasher)?;
+        let account_hash =
+            labeled_discriminator(&state.abuse_hasher, "account", actor.account_id.as_bytes())?;
         state
             .rate_limiter
             .check_many(
