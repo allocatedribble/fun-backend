@@ -1,0 +1,72 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH flagged_filter_accounts AS MATERIALIZED (\n          SELECT DISTINCT wf.account_id\n          FROM warden_flags wf\n          WHERE $5::text IS NOT NULL\n            AND wf.status = 'open'::warden_flag_status\n            AND wf.reason_class = $5\n        ),\n        device_status_filter_accounts AS MATERIALIZED (\n          SELECT DISTINCT wadl.account_id\n          FROM warden_account_device_links wadl\n          JOIN warden_device_subjects wds ON wds.id = wadl.device_subject_id\n          WHERE $6::text IS NOT NULL\n            AND wadl.unlinked_at IS NULL\n            AND wds.status = ($6::text)::warden_device_subject_status\n        ),\n        matching_accounts AS MATERIALIZED (\n          SELECT\n            a.id,\n            a.subject_id,\n            a.status::text AS status,\n            p.display_name,\n            p.handle\n          FROM accounts a\n          JOIN account_profiles p ON p.account_id = a.id\n          LEFT JOIN flagged_filter_accounts ffa ON ffa.account_id = a.id\n          LEFT JOIN device_status_filter_accounts dsfa ON dsfa.account_id = a.id\n          WHERE a.deleted_at IS NULL\n            AND (\n              $1::text IS NULL\n              OR p.display_name ILIKE $1 ESCAPE '\\'\n              OR p.handle ILIKE $1 ESCAPE '\\'\n              OR a.subject_id = $2\n              OR ($3::bytea IS NOT NULL AND a.email_lookup_hash = $3)\n            )\n            AND ($4::text IS NULL OR a.status = ($4::text)::account_status)\n            AND ($5::text IS NULL OR ffa.account_id IS NOT NULL)\n            AND ($6::text IS NULL OR dsfa.account_id IS NOT NULL)\n        ),\n        open_flag_counts AS (\n          SELECT wf.account_id, count(*)::bigint AS open_flag_count\n          FROM warden_flags wf\n          JOIN matching_accounts ma ON ma.id = wf.account_id\n          WHERE wf.status = 'open'::warden_flag_status\n          GROUP BY wf.account_id\n        ),\n        active_link_counts AS (\n          SELECT\n            wadl.account_id,\n            count(*)::bigint AS linked_device_count,\n            max(wadl.last_seen_at) AS last_seen_at\n          FROM warden_account_device_links wadl\n          JOIN matching_accounts ma ON ma.id = wadl.account_id\n          WHERE wadl.unlinked_at IS NULL\n          GROUP BY wadl.account_id\n        ),\n        latest_link_decisions AS (\n          SELECT DISTINCT ON (wadl.account_id)\n            wadl.account_id,\n            wadl.last_decision\n          FROM warden_account_device_links wadl\n          JOIN matching_accounts ma ON ma.id = wadl.account_id\n          WHERE wadl.unlinked_at IS NULL\n          ORDER BY wadl.account_id, wadl.last_seen_at DESC, wadl.device_subject_id\n        )\n        SELECT\n          ma.subject_id AS \"subject_id!\",\n          ma.status AS \"status!\",\n          ma.display_name AS \"display_name!\",\n          ma.handle AS \"handle!\",\n          COALESCE(ofc.open_flag_count, 0)::bigint AS \"open_flag_count!\",\n          COALESCE(alc.linked_device_count, 0)::bigint AS \"linked_device_count!\",\n          lld.last_decision AS last_warden_decision,\n          alc.last_seen_at\n        FROM matching_accounts ma\n        LEFT JOIN open_flag_counts ofc ON ofc.account_id = ma.id\n        LEFT JOIN active_link_counts alc ON alc.account_id = ma.id\n        LEFT JOIN latest_link_decisions lld ON lld.account_id = ma.id\n        WHERE (\n          $7::uuid IS NULL\n          OR (\n            $8::timestamptz IS NOT NULL\n            AND (\n              alc.last_seen_at < $8\n              OR (alc.last_seen_at = $8 AND ma.subject_id > $7)\n              OR alc.last_seen_at IS NULL\n            )\n          )\n          OR (\n            $8::timestamptz IS NULL\n            AND alc.last_seen_at IS NULL\n            AND ma.subject_id > $7\n          )\n        )\n        ORDER BY alc.last_seen_at DESC NULLS LAST, ma.subject_id\n        LIMIT $9\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "subject_id!",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "status!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "display_name!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "handle!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "open_flag_count!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "linked_device_count!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 6,
+        "name": "last_warden_decision",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "last_seen_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Bytea",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      false,
+      false,
+      null,
+      null,
+      true,
+      null
+    ]
+  },
+  "hash": "939bb16b732166c446214bfadd2c9645d35d4acbafb51763167606a942bb1b14"
+}

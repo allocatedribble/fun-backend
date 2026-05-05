@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO warden_device_subjects (\n              id,\n              subject_digest,\n              subject_digest_key_id,\n              device_key_attestation_kind,\n              device_key_attestation_status,\n              confidence_score,\n              status,\n              last_seen_at\n            )\n            VALUES (\n              $1,\n              $2,\n              $3,\n              'unavailable'::warden_device_attestation_kind,\n              'unavailable'::warden_device_attestation_status,\n              100,\n              ($4::text)::warden_device_subject_status,\n              $5\n            )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "Text",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4d8b71410b3c1be0a8ef85b0aa28dc68033a3e71d1de57443266511307302569"
+}

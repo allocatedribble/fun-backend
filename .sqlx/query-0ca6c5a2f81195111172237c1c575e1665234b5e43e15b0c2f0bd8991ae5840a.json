@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO account_profiles (\n              account_id,\n              display_name,\n              handle,\n              avatar_seed\n            )\n            VALUES ($1, $2, $3, 'TO')\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0ca6c5a2f81195111172237c1c575e1665234b5e43e15b0c2f0bd8991ae5840a"
+}

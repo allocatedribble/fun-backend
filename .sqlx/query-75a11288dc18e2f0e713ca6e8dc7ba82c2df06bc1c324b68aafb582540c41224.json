@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO warden_flags (\n              account_id,\n              severity,\n              status,\n              reason_class,\n              source,\n              summary\n            )\n            VALUES (\n              $1,\n              'suspicious'::warden_flag_severity,\n              ($2::text)::warden_flag_status,\n              $3,\n              'test',\n              'redacted test flag'\n            )\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "75a11288dc18e2f0e713ca6e8dc7ba82c2df06bc1c324b68aafb582540c41224"
+}

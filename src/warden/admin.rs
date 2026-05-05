@@ -8,6 +8,8 @@ use crate::{
     error::{BackendError, render_result},
     http::state_from_depot,
     model::AuthCapability,
+    state::AppState,
+    validation::validate_email,
     warden::{
         audit::{AdminAuditEventInput, insert_admin_audit_event},
         clamp_limit, parse_uuid, path_uuid,
@@ -26,6 +28,48 @@ struct WardenUsersQuery {
     device_status: Option<String>,
     limit: Option<i64>,
     cursor: Option<String>,
+}
+
+#[derive(Debug)]
+struct WardenUsersListInput {
+    q: Option<String>,
+    status: Option<String>,
+    flag: Option<String>,
+    device_status: Option<String>,
+    limit: i64,
+    cursor: Option<String>,
+}
+
+impl WardenUsersListInput {
+    fn from_query(query: WardenUsersQuery) -> Result<Self, BackendError> {
+        if let Some(status) = query.status.as_deref() {
+            validate_account_status_filter(status)?;
+        }
+        if let Some(device_status) = query.device_status.as_deref() {
+            validate_device_status_filter(device_status)?;
+        }
+        Ok(Self {
+            q: query.q,
+            status: query.status,
+            flag: query.flag,
+            device_status: query.device_status,
+            limit: clamp_limit(query.limit),
+            cursor: query.cursor,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct AdminUserSearch {
+    display_pattern: Option<String>,
+    subject_id: Option<Uuid>,
+    email_lookup_hash: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AdminUsersCursor {
+    last_seen_at: Option<OffsetDateTime>,
+    subject_id: Uuid,
 }
 
 #[derive(Debug, Serialize)]
@@ -123,110 +167,269 @@ pub async fn list_users(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
         let _actor = require_backend_capability(state, req, AuthCapability::WardenRead).await?;
-        let query = req.parse_queries::<WardenUsersQuery>().unwrap_or(WardenUsersQuery {
-            q: None,
-            status: None,
-            flag: None,
-            device_status: None,
-            limit: None,
-            cursor: None,
-        });
-        let limit = clamp_limit(query.limit);
-        let q_like = query
-            .q
-            .as_ref()
-            .filter(|q| !q.trim().is_empty())
-            .map(|q| format!("%{}%", q.trim()));
-        let cursor = query
-            .cursor
-            .as_deref()
-            .map(|cursor| parse_uuid(cursor, "invalid_cursor"))
-            .transpose()?;
-        let rows = sqlx::query!(
-            r#"
-            SELECT
-              a.subject_id AS "subject_id!",
-              a.status::text AS "status!",
-              p.display_name AS "display_name!",
-              p.handle AS "handle!",
-              (
-                SELECT count(*)::bigint
-                FROM warden_flags wf
-                WHERE wf.account_id = a.id
-                  AND wf.status = 'open'::warden_flag_status
-              ) AS "open_flag_count!",
-              (
-                SELECT count(*)::bigint
-                FROM warden_account_device_links wadl
-                WHERE wadl.account_id = a.id
-                  AND wadl.unlinked_at IS NULL
-              ) AS "linked_device_count!",
-              (
-                SELECT wadl.last_decision
-                FROM warden_account_device_links wadl
-                WHERE wadl.account_id = a.id
-                  AND wadl.unlinked_at IS NULL
-                ORDER BY wadl.last_seen_at DESC
-                LIMIT 1
-              ) AS last_warden_decision,
-              (
-                SELECT max(wadl.last_seen_at)
-                FROM warden_account_device_links wadl
-                WHERE wadl.account_id = a.id
-                  AND wadl.unlinked_at IS NULL
-              ) AS last_seen_at
-            FROM accounts a
-            JOIN account_profiles p ON p.account_id = a.id
-            WHERE a.deleted_at IS NULL
-              AND ($1::text IS NULL OR p.display_name ILIKE $1 OR p.handle ILIKE $1 OR a.subject_id::text = $2)
-              AND ($3::text IS NULL OR a.status::text = $3)
-              AND ($4::text IS NULL OR EXISTS (
-                SELECT 1 FROM warden_flags wf
-                WHERE wf.account_id = a.id
-                  AND wf.status = 'open'::warden_flag_status
-                  AND wf.reason_class = $4
-              ))
-              AND ($5::text IS NULL OR EXISTS (
-                SELECT 1
-                FROM warden_account_device_links wadl
-                JOIN warden_device_subjects wds ON wds.id = wadl.device_subject_id
-                WHERE wadl.account_id = a.id
-                  AND wadl.unlinked_at IS NULL
-                  AND wds.status::text = $5
-              ))
-              AND ($6::uuid IS NULL OR a.subject_id > $6)
-            ORDER BY a.subject_id
-            LIMIT $7
-            "#,
-            q_like.as_deref(),
-            query.q.as_deref().unwrap_or_default(),
-            query.status.as_deref(),
-            query.flag.as_deref(),
-            query.device_status.as_deref(),
-            cursor,
-            limit
-        )
-        .fetch_all(&state.pool)
-        .await?;
-        let users: Vec<WardenUserListItem> = rows
-            .into_iter()
-            .map(|row| WardenUserListItem {
-                subject_id: row.subject_id,
-                display_name: row.display_name,
-                handle: row.handle,
-                status: row.status,
-                email_redacted: None,
-                open_flag_count: row.open_flag_count,
-                linked_device_count: row.linked_device_count,
-                last_warden_decision: row.last_warden_decision,
-                last_seen_at: row.last_seen_at,
-            })
-            .collect();
-        let next_cursor = users.last().map(|user| user.subject_id.to_string());
-        Ok(WardenUsersResponse { users, next_cursor })
+        let query = req
+            .parse_queries::<WardenUsersQuery>()
+            .unwrap_or(WardenUsersQuery {
+                q: None,
+                status: None,
+                flag: None,
+                device_status: None,
+                limit: None,
+                cursor: None,
+            });
+        list_users_inner(state, WardenUsersListInput::from_query(query)?).await
     }
     .await;
     render_result(res, result);
+}
+
+async fn list_users_inner(
+    state: &AppState,
+    input: WardenUsersListInput,
+) -> Result<WardenUsersResponse, BackendError> {
+    let search = AdminUserSearch::from_raw(state, input.q.as_deref())?;
+    let email_lookup_hash = search.email_lookup_hash;
+    let cursor = input
+        .cursor
+        .as_deref()
+        .map(AdminUsersCursor::parse)
+        .transpose()?;
+    let cursor_subject_id = cursor.map(|cursor| cursor.subject_id);
+    let cursor_last_seen_at = cursor.and_then(|cursor| cursor.last_seen_at);
+
+    let rows = sqlx::query!(
+        r#"
+        WITH flagged_filter_accounts AS MATERIALIZED (
+          SELECT DISTINCT wf.account_id
+          FROM warden_flags wf
+          WHERE $5::text IS NOT NULL
+            AND wf.status = 'open'::warden_flag_status
+            AND wf.reason_class = $5
+        ),
+        device_status_filter_accounts AS MATERIALIZED (
+          SELECT DISTINCT wadl.account_id
+          FROM warden_account_device_links wadl
+          JOIN warden_device_subjects wds ON wds.id = wadl.device_subject_id
+          WHERE $6::text IS NOT NULL
+            AND wadl.unlinked_at IS NULL
+            AND wds.status = ($6::text)::warden_device_subject_status
+        ),
+        matching_accounts AS MATERIALIZED (
+          SELECT
+            a.id,
+            a.subject_id,
+            a.status::text AS status,
+            p.display_name,
+            p.handle
+          FROM accounts a
+          JOIN account_profiles p ON p.account_id = a.id
+          LEFT JOIN flagged_filter_accounts ffa ON ffa.account_id = a.id
+          LEFT JOIN device_status_filter_accounts dsfa ON dsfa.account_id = a.id
+          WHERE a.deleted_at IS NULL
+            AND (
+              $1::text IS NULL
+              OR p.display_name ILIKE $1 ESCAPE '\'
+              OR p.handle ILIKE $1 ESCAPE '\'
+              OR a.subject_id = $2
+              OR ($3::bytea IS NOT NULL AND a.email_lookup_hash = $3)
+            )
+            AND ($4::text IS NULL OR a.status = ($4::text)::account_status)
+            AND ($5::text IS NULL OR ffa.account_id IS NOT NULL)
+            AND ($6::text IS NULL OR dsfa.account_id IS NOT NULL)
+        ),
+        open_flag_counts AS (
+          SELECT wf.account_id, count(*)::bigint AS open_flag_count
+          FROM warden_flags wf
+          JOIN matching_accounts ma ON ma.id = wf.account_id
+          WHERE wf.status = 'open'::warden_flag_status
+          GROUP BY wf.account_id
+        ),
+        active_link_counts AS (
+          SELECT
+            wadl.account_id,
+            count(*)::bigint AS linked_device_count,
+            max(wadl.last_seen_at) AS last_seen_at
+          FROM warden_account_device_links wadl
+          JOIN matching_accounts ma ON ma.id = wadl.account_id
+          WHERE wadl.unlinked_at IS NULL
+          GROUP BY wadl.account_id
+        ),
+        latest_link_decisions AS (
+          SELECT DISTINCT ON (wadl.account_id)
+            wadl.account_id,
+            wadl.last_decision
+          FROM warden_account_device_links wadl
+          JOIN matching_accounts ma ON ma.id = wadl.account_id
+          WHERE wadl.unlinked_at IS NULL
+          ORDER BY wadl.account_id, wadl.last_seen_at DESC, wadl.device_subject_id
+        )
+        SELECT
+          ma.subject_id AS "subject_id!",
+          ma.status AS "status!",
+          ma.display_name AS "display_name!",
+          ma.handle AS "handle!",
+          COALESCE(ofc.open_flag_count, 0)::bigint AS "open_flag_count!",
+          COALESCE(alc.linked_device_count, 0)::bigint AS "linked_device_count!",
+          lld.last_decision AS last_warden_decision,
+          alc.last_seen_at
+        FROM matching_accounts ma
+        LEFT JOIN open_flag_counts ofc ON ofc.account_id = ma.id
+        LEFT JOIN active_link_counts alc ON alc.account_id = ma.id
+        LEFT JOIN latest_link_decisions lld ON lld.account_id = ma.id
+        WHERE (
+          $7::uuid IS NULL
+          OR (
+            $8::timestamptz IS NOT NULL
+            AND (
+              alc.last_seen_at < $8
+              OR (alc.last_seen_at = $8 AND ma.subject_id > $7)
+              OR alc.last_seen_at IS NULL
+            )
+          )
+          OR (
+            $8::timestamptz IS NULL
+            AND alc.last_seen_at IS NULL
+            AND ma.subject_id > $7
+          )
+        )
+        ORDER BY alc.last_seen_at DESC NULLS LAST, ma.subject_id
+        LIMIT $9
+        "#,
+        search.display_pattern.as_deref(),
+        search.subject_id,
+        email_lookup_hash.as_ref().map(<[u8; 32]>::as_slice),
+        input.status.as_deref(),
+        input.flag.as_deref(),
+        input.device_status.as_deref(),
+        cursor_subject_id,
+        cursor_last_seen_at,
+        input.limit
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    let users: Vec<WardenUserListItem> = rows
+        .into_iter()
+        .map(|row| WardenUserListItem {
+            subject_id: row.subject_id,
+            display_name: row.display_name,
+            handle: row.handle,
+            status: row.status,
+            email_redacted: None,
+            open_flag_count: row.open_flag_count,
+            linked_device_count: row.linked_device_count,
+            last_warden_decision: row.last_warden_decision,
+            last_seen_at: row.last_seen_at,
+        })
+        .collect();
+    let next_cursor = users.last().map(|user| {
+        AdminUsersCursor {
+            last_seen_at: user.last_seen_at,
+            subject_id: user.subject_id,
+        }
+        .encode()
+    });
+    Ok(WardenUsersResponse { users, next_cursor })
+}
+
+impl AdminUserSearch {
+    fn from_raw(state: &AppState, q: Option<&str>) -> Result<Self, BackendError> {
+        let Some(term) = q.map(str::trim).filter(|term| !term.is_empty()) else {
+            return Ok(Self {
+                display_pattern: None,
+                subject_id: None,
+                email_lookup_hash: None,
+            });
+        };
+        let display_pattern = Some(display_search_pattern(term));
+        let subject_id = term.parse::<Uuid>().ok();
+        let email_lookup_hash = validate_email(term)
+            .ok()
+            .map(|email| {
+                state
+                    .email_lookup_hasher
+                    .hash_bytes(email.canonical().as_bytes())
+            })
+            .transpose()?;
+        Ok(Self {
+            display_pattern,
+            subject_id,
+            email_lookup_hash,
+        })
+    }
+}
+
+impl AdminUsersCursor {
+    fn parse(cursor: &str) -> Result<Self, BackendError> {
+        let (last_seen_at, subject_id) = cursor
+            .split_once(':')
+            .ok_or_else(|| BackendError::bad_request("invalid_cursor", "Cursor is invalid."))?;
+        let last_seen_at = if last_seen_at == "none" {
+            None
+        } else {
+            let nanos = last_seen_at
+                .parse::<i128>()
+                .map_err(|_| BackendError::bad_request("invalid_cursor", "Cursor is invalid."))?;
+            Some(
+                OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|_| {
+                    BackendError::bad_request("invalid_cursor", "Cursor is invalid.")
+                })?,
+            )
+        };
+        let subject_id = parse_uuid(subject_id, "invalid_cursor")?;
+        Ok(Self {
+            last_seen_at,
+            subject_id,
+        })
+    }
+
+    fn encode(self) -> String {
+        let timestamp = self
+            .last_seen_at
+            .map(|value| value.unix_timestamp_nanos().to_string())
+            .unwrap_or_else(|| "none".to_owned());
+        format!("{timestamp}:{}", self.subject_id)
+    }
+}
+
+fn display_search_pattern(term: &str) -> String {
+    let escaped = escape_like(term);
+    if term.chars().count() >= 3 {
+        format!("%{escaped}%")
+    } else {
+        format!("{escaped}%")
+    }
+}
+
+fn escape_like(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if matches!(character, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
+fn validate_account_status_filter(value: &str) -> Result<(), BackendError> {
+    match value {
+        "pending_verification" | "active" | "disabled" | "deleted" | "warden_blocked" => Ok(()),
+        _ => Err(BackendError::bad_request(
+            "invalid_account_status",
+            "Account status filter is invalid.",
+        )),
+    }
+}
+
+fn validate_device_status_filter(value: &str) -> Result<(), BackendError> {
+    match value {
+        "active" | "watch" | "quarantined" | "blocked" | "revoked" => Ok(()),
+        _ => Err(BackendError::bad_request(
+            "invalid_device_status",
+            "Device status filter is invalid.",
+        )),
+    }
 }
 
 #[handler]
@@ -748,4 +951,436 @@ fn validate_optional_notes(value: &str) -> Result<(), BackendError> {
         "invalid_unblock_request",
         "Notes must be bounded display text.",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use sqlx::PgPool;
+    use time::{Duration, OffsetDateTime};
+    use uuid::Uuid;
+
+    use crate::{
+        config::RegistrationDefaultRole, error::BackendError, test_support,
+        validation::validate_email, warden::repository::WARDEN_DEVICE_LOOKUP_KEY_ID,
+    };
+
+    use super::{WardenUsersListInput, WardenUsersQuery, list_users_inner};
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn admin_list_aggregates_without_duplicate_users(
+        pool: PgPool,
+    ) -> Result<(), BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let base = fixed_time();
+        let alpha = insert_account(
+            &state,
+            "alpha-admin-list@fun.local",
+            "Alpha Operator",
+            "alpha_operator",
+        )
+        .await?;
+        let beta = insert_account(
+            &state,
+            "beta-admin-list@fun.local",
+            "Beta Operator",
+            "beta_operator",
+        )
+        .await?;
+        insert_device_link(
+            &state,
+            alpha.account_id,
+            "active",
+            base + Duration::seconds(30),
+            "observe",
+        )
+        .await?;
+        insert_device_link(
+            &state,
+            alpha.account_id,
+            "active",
+            base + Duration::seconds(20),
+            "challenge_passed",
+        )
+        .await?;
+        insert_flag(&state, alpha.account_id, "open", "tamper").await?;
+        insert_flag(&state, alpha.account_id, "open", "tamper").await?;
+        insert_flag(&state, alpha.account_id, "cleared", "old_tamper").await?;
+        insert_device_link(
+            &state,
+            beta.account_id,
+            "watch",
+            base + Duration::seconds(10),
+            "watch",
+        )
+        .await?;
+
+        let response = list_users_inner(
+            &state,
+            WardenUsersListInput {
+                q: None,
+                status: None,
+                flag: Some("tamper".to_owned()),
+                device_status: Some("active".to_owned()),
+                limit: 25,
+                cursor: None,
+            },
+        )
+        .await?;
+
+        assert_eq!(response.users.len(), 1);
+        let user = &response.users[0];
+        assert_eq!(user.subject_id, alpha.subject_id);
+        assert_eq!(user.open_flag_count, 2);
+        assert_eq!(user.linked_device_count, 2);
+        assert_eq!(user.last_warden_decision.as_deref(), Some("observe"));
+        assert_eq!(user.last_seen_at, Some(base + Duration::seconds(30)));
+        assert_eq!(
+            response
+                .users
+                .iter()
+                .map(|user| user.subject_id)
+                .collect::<HashSet<_>>()
+                .len(),
+            response.users.len()
+        );
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn admin_list_searches_display_and_exact_email_without_email_leak(
+        pool: PgPool,
+    ) -> Result<(), BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let target_email = "needle-admin-list@fun.local";
+        let target =
+            insert_account(&state, target_email, "Needle Operator", "needle_operator").await?;
+        insert_account(
+            &state,
+            "haystack-admin-list@fun.local",
+            "Haystack Operator",
+            "haystack_operator",
+        )
+        .await?;
+
+        let display_response = list_users_inner(
+            &state,
+            WardenUsersListInput {
+                q: Some("Needle".to_owned()),
+                status: None,
+                flag: None,
+                device_status: None,
+                limit: 25,
+                cursor: None,
+            },
+        )
+        .await?;
+        assert_eq!(display_response.users.len(), 1);
+        assert_eq!(display_response.users[0].subject_id, target.subject_id);
+
+        let email_response = list_users_inner(
+            &state,
+            WardenUsersListInput {
+                q: Some(target_email.to_owned()),
+                status: None,
+                flag: None,
+                device_status: None,
+                limit: 25,
+                cursor: None,
+            },
+        )
+        .await?;
+        assert_eq!(email_response.users.len(), 1);
+        assert_eq!(email_response.users[0].subject_id, target.subject_id);
+        assert!(email_response.users[0].email_redacted.is_none());
+        assert!(
+            !serde_json::to_string(&email_response)
+                .unwrap()
+                .contains(target_email)
+        );
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn admin_list_cursor_is_stable_across_newer_inserts(
+        pool: PgPool,
+    ) -> Result<(), BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let base = fixed_time();
+        let first = insert_account(
+            &state,
+            "first-cursor@fun.local",
+            "First Cursor",
+            "first_cursor",
+        )
+        .await?;
+        let second = insert_account(
+            &state,
+            "second-cursor@fun.local",
+            "Second Cursor",
+            "second_cursor",
+        )
+        .await?;
+        insert_device_link(
+            &state,
+            first.account_id,
+            "active",
+            base + Duration::seconds(20),
+            "first",
+        )
+        .await?;
+        insert_device_link(
+            &state,
+            second.account_id,
+            "active",
+            base + Duration::seconds(10),
+            "second",
+        )
+        .await?;
+
+        let first_page = list_users_inner(
+            &state,
+            WardenUsersListInput {
+                q: Some("Cursor".to_owned()),
+                status: None,
+                flag: None,
+                device_status: None,
+                limit: 1,
+                cursor: None,
+            },
+        )
+        .await?;
+        assert_eq!(first_page.users.len(), 1);
+        assert_eq!(first_page.users[0].subject_id, first.subject_id);
+
+        let inserted = insert_account(
+            &state,
+            "newer-cursor@fun.local",
+            "Newer Cursor",
+            "newer_cursor",
+        )
+        .await?;
+        insert_device_link(
+            &state,
+            inserted.account_id,
+            "active",
+            base + Duration::seconds(30),
+            "newer",
+        )
+        .await?;
+
+        let second_page = list_users_inner(
+            &state,
+            WardenUsersListInput {
+                q: Some("Cursor".to_owned()),
+                status: None,
+                flag: None,
+                device_status: None,
+                limit: 2,
+                cursor: first_page.next_cursor,
+            },
+        )
+        .await?;
+
+        assert_eq!(second_page.users.len(), 1);
+        assert_eq!(second_page.users[0].subject_id, second.subject_id);
+        assert_ne!(second_page.users[0].subject_id, inserted.subject_id);
+        Ok(())
+    }
+
+    #[test]
+    fn admin_list_rejects_invalid_enum_filters_before_sql() {
+        let account_status = WardenUsersListInput::from_query(WardenUsersQuery {
+            q: None,
+            status: Some("not_a_status".to_owned()),
+            flag: None,
+            device_status: None,
+            limit: None,
+            cursor: None,
+        });
+        assert!(account_status.is_err());
+
+        let device_status = WardenUsersListInput::from_query(WardenUsersQuery {
+            q: None,
+            status: None,
+            flag: None,
+            device_status: Some("not_a_device_status".to_owned()),
+            limit: None,
+            cursor: None,
+        });
+        assert!(device_status.is_err());
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct TestAccount {
+        account_id: Uuid,
+        subject_id: Uuid,
+    }
+
+    async fn insert_account(
+        state: &crate::state::AppState,
+        email: &str,
+        display_name: &str,
+        handle: &str,
+    ) -> Result<TestAccount, BackendError> {
+        let account_id = Uuid::new_v4();
+        let subject_id = Uuid::new_v4();
+        let email = validate_email(email)?;
+        let email_lookup_hash = state
+            .email_lookup_hasher
+            .hash_bytes(email.canonical().as_bytes())?;
+        let email_nonce = [0_u8; 12];
+        sqlx::query!(
+            r#"
+            INSERT INTO accounts (
+              id,
+              subject_id,
+              status,
+              email_lookup_hash,
+              email_ciphertext,
+              email_nonce,
+              email_key_id,
+              email_verified_at
+            )
+            VALUES ($1, $2, 'active'::account_status, $3, $4, $5, 'v1', now())
+            "#,
+            account_id,
+            subject_id,
+            email_lookup_hash.as_slice(),
+            b"encrypted-email".as_slice(),
+            email_nonce.as_slice()
+        )
+        .execute(&state.pool)
+        .await?;
+        sqlx::query!(
+            r#"
+            INSERT INTO account_profiles (
+              account_id,
+              display_name,
+              handle,
+              avatar_seed
+            )
+            VALUES ($1, $2, $3, 'TO')
+            "#,
+            account_id,
+            display_name,
+            handle
+        )
+        .execute(&state.pool)
+        .await?;
+        Ok(TestAccount {
+            account_id,
+            subject_id,
+        })
+    }
+
+    async fn insert_device_link(
+        state: &crate::state::AppState,
+        account_id: Uuid,
+        status: &str,
+        last_seen_at: OffsetDateTime,
+        last_decision: &str,
+    ) -> Result<Uuid, BackendError> {
+        let device_subject_id = Uuid::new_v4();
+        let subject_digest = state
+            .abuse_hasher
+            .hash_bytes(device_subject_id.as_bytes())?;
+        sqlx::query!(
+            r#"
+            INSERT INTO warden_device_subjects (
+              id,
+              subject_digest,
+              subject_digest_key_id,
+              device_key_attestation_kind,
+              device_key_attestation_status,
+              confidence_score,
+              status,
+              last_seen_at
+            )
+            VALUES (
+              $1,
+              $2,
+              $3,
+              'unavailable'::warden_device_attestation_kind,
+              'unavailable'::warden_device_attestation_status,
+              100,
+              ($4::text)::warden_device_subject_status,
+              $5
+            )
+            "#,
+            device_subject_id,
+            subject_digest.as_slice(),
+            WARDEN_DEVICE_LOOKUP_KEY_ID,
+            status,
+            last_seen_at
+        )
+        .execute(&state.pool)
+        .await?;
+        sqlx::query!(
+            r#"
+            INSERT INTO warden_account_device_links (
+              account_id,
+              device_subject_id,
+              status,
+              confidence_score,
+              last_seen_at,
+              last_decision
+            )
+            VALUES (
+              $1,
+              $2,
+              'active'::warden_account_device_link_status,
+              100,
+              $3,
+              $4
+            )
+            "#,
+            account_id,
+            device_subject_id,
+            last_seen_at,
+            last_decision
+        )
+        .execute(&state.pool)
+        .await?;
+        Ok(device_subject_id)
+    }
+
+    async fn insert_flag(
+        state: &crate::state::AppState,
+        account_id: Uuid,
+        status: &str,
+        reason_class: &str,
+    ) -> Result<(), BackendError> {
+        sqlx::query!(
+            r#"
+            INSERT INTO warden_flags (
+              account_id,
+              severity,
+              status,
+              reason_class,
+              source,
+              summary
+            )
+            VALUES (
+              $1,
+              'suspicious'::warden_flag_severity,
+              ($2::text)::warden_flag_status,
+              $3,
+              'test',
+              'redacted test flag'
+            )
+            "#,
+            account_id,
+            status,
+            reason_class
+        )
+        .execute(&state.pool)
+        .await?;
+        Ok(())
+    }
+
+    fn fixed_time() -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap()
+    }
 }
