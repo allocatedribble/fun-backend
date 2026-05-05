@@ -6,6 +6,7 @@ pub mod challenge;
 pub mod device_subjects;
 pub mod policy;
 pub mod repository;
+pub mod variant_service;
 
 use crate::error::BackendError;
 

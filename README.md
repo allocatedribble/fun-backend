@@ -56,6 +56,12 @@ contract.
 - `DELETE /api/admin/users/{subject_id}/roles/{role_name}`
 - `POST /api/warden/challenge`
 - `POST /api/warden/attest`
+- `POST /api/warden/variant/catalog`
+- `POST /api/warden/variant/ticket`
+- `POST /api/warden/vm-program/unlock`
+- `GET /api/warden/vm-program/bundle/{package}/{strategy}`
+- `POST /api/warden/equivalence/report`
+- `POST /api/warden/runtime/evidence`
 - `GET /api/admin/warden/users`
 - `GET /api/admin/warden/users/{subject_id}`
 - `GET /api/admin/warden/devices/{device_subject_id}`
@@ -80,6 +86,14 @@ compatibility rollout, responses also include the deprecated `ticket_id` alias
 with the same value for old clients. New clients must use `ticket_token`, keep
 it memory-only, send it only as an `Authorization: Bearer ...` value, and treat
 both field names as secrets in logs and diagnostics.
+
+The Warden variant endpoints are policy and catalog control-plane APIs. The
+backend refuses VM program unlocks unless the protected function has a stored
+equivalence certification, the variant strategy was issued through a signed
+catalog, the hardware proof is fresh, and the unlock material expires before
+the Warden ticket. Bundle and evidence APIs reject public fields shaped like raw
+bytecode, raw hardware proof, raw key material, selected variant seeds, raw
+memory, usernames, IP addresses, or hardware identifiers.
 
 ## Development
 

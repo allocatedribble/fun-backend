@@ -69,6 +69,30 @@ fn router(state: Arc<AppState>) -> Router {
         .push(Router::with_path("warden/challenge").post(warden::challenge::issue_challenge))
         .push(Router::with_path("warden/attest").post(warden::attest::submit_attestation))
         .push(
+            Router::with_path("warden/variant/catalog")
+                .post(warden::variant_service::issue_variant_catalog),
+        )
+        .push(
+            Router::with_path("warden/variant/ticket")
+                .post(warden::variant_service::issue_variant_ticket),
+        )
+        .push(
+            Router::with_path("warden/vm-program/unlock")
+                .post(warden::variant_service::issue_vm_program_unlock),
+        )
+        .push(
+            Router::with_path("warden/vm-program/bundle/<package>/<strategy>")
+                .get(warden::variant_service::get_vm_program_bundle),
+        )
+        .push(
+            Router::with_path("warden/equivalence/report")
+                .post(warden::variant_service::submit_equivalence_report),
+        )
+        .push(
+            Router::with_path("warden/runtime/evidence")
+                .post(warden::variant_service::submit_runtime_evidence),
+        )
+        .push(
             Router::with_path("admin/users/<subject_id>/roles").post(admin_roles::grant_user_role),
         )
         .push(

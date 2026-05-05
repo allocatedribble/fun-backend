@@ -8,6 +8,7 @@ use crate::{
     passwords::PasswordWorkQueue,
     rate_limit::AbuseRateLimiter,
     tokens::{LookupHasher, WardenHmacKeys},
+    warden::variant_service::WardenVariantServiceState,
 };
 
 #[derive(Debug, Clone)]
@@ -19,6 +20,7 @@ pub struct AppState {
     pub email_lookup_hasher: LookupHasher,
     pub abuse_hasher: LookupHasher,
     pub warden_hmac: WardenHmacKeys,
+    pub warden_variants: Arc<WardenVariantServiceState>,
     pub password_work_queue: Arc<PasswordWorkQueue>,
     pub rate_limiter: AbuseRateLimiter,
     started_at: Instant,
@@ -38,6 +40,7 @@ impl AppState {
             email_lookup_hasher: LookupHasher::new(config.email_lookup_key),
             abuse_hasher,
             warden_hmac,
+            warden_variants: Arc::new(WardenVariantServiceState::default()),
             password_work_queue: Arc::new(PasswordWorkQueue::new(config.password_work)),
             rate_limiter: AbuseRateLimiter::with_config(config.rate_limiter.clone()),
             config,
