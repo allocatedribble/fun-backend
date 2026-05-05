@@ -123,11 +123,9 @@ copy .env.example .env
 docker compose up -d postgres
 ```
 
-Development defaults use `postgres:latest` through
-`FUN_POSTGRES_IMAGE`. The resolved local version/digest should be recorded in
-the umbrella `summary.md` when the image is pulled for a modifying turn. For
-reproducible CI or review, pin either the resolved digest or a concrete major
-tag after local verification.
+Development Compose uses `postgres:16-alpine` instead of a mutable `latest`
+tag. Update it through Dependabot Docker pull requests, or replace the tag with
+a locally verified `postgres:16-alpine@sha256:...` digest for release locks.
 
 The values in `.env.example` are fake local-only development values. Production
 secrets must come from a secret manager, OS key store, deployment secret, or
@@ -216,5 +214,26 @@ cargo run
 ```powershell
 cd frontend
 npm install
+npm run check
 npm run build
 ```
+
+Frontend development and preview scripts bind to `127.0.0.1`. The Vite config
+rejects `FUN_BACKEND_WEB_HOST=0.0.0.0` or `::` so local account pages do not
+accidentally expose the development server on a LAN.
+
+## Supply Chain And CI
+
+GitHub Actions run with least-privilege read-only permissions by default. The
+backend CI checks Rust formatting, RustSec advisories, `cargo-deny` policy,
+SQLx metadata, clippy, tests, and database migrations against pinned
+`postgres:16-alpine`. SQLx is compiled with default features disabled and
+Postgres-only features enabled; the cargo-audit SQLx MySQL optional-dependency
+false positive is ignored while `cargo-deny` remains the failing feature-aware
+RustSec advisory gate. Frontend CI runs `npm ci`, `npm audit
+--audit-level=high`, `npm run check`, and `npm run build`.
+
+Dependabot is configured for Cargo, npm, Docker, and GitHub Actions updates.
+Dependency Review fails pull requests that introduce high or critical
+advisories, and the secret-scan workflow checks pushed and pull-request diffs
+for committed tokens or keys.

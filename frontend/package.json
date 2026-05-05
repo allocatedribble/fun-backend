@@ -4,14 +4,19 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "predev": "node ./scripts/guard-vite-host.mjs",
     "dev": "vite --host 127.0.0.1 --port 8788",
     "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "prepreview": "node ./scripts/guard-vite-host.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 8788"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^5.0.0",
+    "@types/node": "^22.0.0",
     "svelte": "^5.0.0",
+    "svelte-check": "^4.0.0",
     "typescript": "^5.0.0",
-    "vite": "^6.0.0"
+    "vite": "~6.4.2"
   }
 }

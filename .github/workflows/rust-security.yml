@@ -1,0 +1,95 @@
+name: Rust Security
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  DATABASE_URL: postgres://fun_backend:fun_backend_dev_password@127.0.0.1:5432/fun_backend
+
+jobs:
+  rust-security:
+    name: Audit, lint, and test Rust
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: fun_backend
+          POSTGRES_PASSWORD: fun_backend_dev_password
+          POSTGRES_DB: fun_backend
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U fun_backend -d fun_backend"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+
+    steps:
+      - name: Check out fun-backend
+        uses: actions/checkout@v4
+        with:
+          path: fun-backend
+
+      - name: Check out fun-warden path dependency
+        uses: actions/checkout@v4
+        with:
+          repository: allocatedribble/fun-warden
+          path: fun-warden
+
+      - name: Select stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install security and database tools
+        working-directory: fun-backend
+        run: |
+          cargo install cargo-audit --locked
+          cargo install cargo-deny --locked
+          cargo install cargo-outdated --locked
+          cargo install sqlx-cli --locked --no-default-features --features rustls,postgres
+
+      - name: Check formatting
+        working-directory: fun-backend
+        run: cargo fmt -- --check
+
+      - name: Check RustSec advisories
+        working-directory: fun-backend
+        run: |
+          # RUSTSEC-2023-0071 is pulled into Cargo.lock through SQLx's optional
+          # MySQL package metadata. fun-backend builds SQLx with default
+          # features disabled and Postgres-only features enabled; cargo-deny's
+          # feature-aware advisory check remains the failing RustSec gate.
+          cargo audit --ignore RUSTSEC-2023-0071
+
+      - name: Check dependency policy
+        working-directory: fun-backend
+        run: cargo deny check
+
+      - name: Report outdated Rust dependencies
+        working-directory: fun-backend
+        run: cargo outdated || true
+
+      - name: Apply database migrations
+        working-directory: fun-backend
+        run: sqlx migrate run
+
+      - name: Check SQLx metadata
+        working-directory: fun-backend
+        run: cargo sqlx prepare --check -- --all-targets --all-features
+
+      - name: Lint Rust
+        working-directory: fun-backend
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Test Rust
+        working-directory: fun-backend
+        run: cargo test

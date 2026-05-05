@@ -1,6 +1,8 @@
 services:
   postgres:
-    image: ${FUN_POSTGRES_IMAGE:-postgres:latest}
+    # Update through Dependabot Docker PRs. For release locks, replace this
+    # tag with a locally verified digest such as postgres:16-alpine@sha256:...
+    image: postgres:16-alpine
     container_name: fun-backend-postgres
     ports:
       - "127.0.0.1:5432:5432"
