@@ -1546,15 +1546,10 @@ async fn hardware_subject_digest(
         return PairwiseDeviceSubjectDigest::new(digest).map_err(|_| BackendError::Crypto);
     }
 
-    let mut canonical = Vec::with_capacity(64);
-    update_vec_part(
-        &mut canonical,
-        b"fun-backend:warden:account_route_subject_fallback:v1",
-    );
-    update_vec_part(&mut canonical, actor.subject_id.as_bytes());
-    let digest =
-        *blake3::keyed_hash(&state.config.warden_route_variants.global_seed, &canonical).as_bytes();
-    PairwiseDeviceSubjectDigest::new(digest).map_err(|_| BackendError::Crypto)
+    Err(BackendError::forbidden(
+        "warden_hardware_subject_required",
+        "Warden hardware subject validation is required.",
+    ))
 }
 
 fn method_allowed(route: WireApiRoute, method: &Method) -> bool {
@@ -1847,11 +1842,6 @@ fn update_hash_u64(hasher: &mut blake3::Hasher, value: u64) {
     hasher.update(&value.to_le_bytes());
 }
 
-fn update_vec_part(output: &mut Vec<u8>, value: &[u8]) {
-    output.extend_from_slice(&(value.len() as u64).to_le_bytes());
-    output.extend_from_slice(value);
-}
-
 fn digest32(value: Vec<u8>) -> Result<[u8; 32], BackendError> {
     value.try_into().map_err(|_| BackendError::Crypto)
 }
@@ -1895,8 +1885,13 @@ mod tests {
     };
     use sha2::{Digest as _, Sha256};
     use time::{Duration, OffsetDateTime};
+    use uuid::Uuid;
 
-    use crate::config::WardenRouteVariantConfig;
+    use crate::{
+        authorization::{AuthorizedBackendActor, BackendAuthKind},
+        config::{RegistrationDefaultRole, WardenRouteVariantConfig},
+        test_support,
+    };
 
     fn bytes(value: u8) -> [u8; 32] {
         [value; 32]
@@ -1970,6 +1965,99 @@ mod tests {
             body_shape_set_epoch: 1,
             backend_route_policy_epoch: 1,
         }
+    }
+
+    fn actor(account_id: Uuid, subject_id: Uuid) -> AuthorizedBackendActor {
+        AuthorizedBackendActor {
+            account_id,
+            subject_id,
+            display_name: String::from("Warden Route Actor"),
+            handle: String::from("warden_route_actor"),
+            capabilities: Vec::new(),
+            auth_kind: BackendAuthKind::Session,
+            ticket_id: None,
+            ticket_issued_at: None,
+            token_binding_digest: bytes(5),
+            token_generation_epoch: 42,
+        }
+    }
+
+    async fn insert_active_account(pool: &sqlx::PgPool, subject_id: Uuid) -> Uuid {
+        let account_id = Uuid::new_v4();
+        let mut email_lookup_hash = [0_u8; 32];
+        email_lookup_hash[..16].copy_from_slice(account_id.as_bytes());
+        email_lookup_hash[16..].copy_from_slice(subject_id.as_bytes());
+        sqlx::query(
+            r#"
+            INSERT INTO accounts (
+              id,
+              subject_id,
+              status,
+              email_lookup_hash,
+              email_ciphertext,
+              email_nonce,
+              email_key_id,
+              email_verified_at
+            )
+            VALUES ($1, $2, 'active', $3, $4, $5, 'v1', now())
+            "#,
+        )
+        .bind(account_id)
+        .bind(subject_id)
+        .bind(email_lookup_hash.as_slice())
+        .bind([8_u8; 16].as_slice())
+        .bind([9_u8; 12].as_slice())
+        .execute(pool)
+        .await
+        .expect("insert account");
+        account_id
+    }
+
+    async fn insert_warden_device_link(
+        pool: &sqlx::PgPool,
+        account_id: Uuid,
+        subject_digest: [u8; 32],
+    ) {
+        let device_subject_id = Uuid::new_v4();
+        sqlx::query(
+            r#"
+            INSERT INTO warden_device_subjects (
+              id,
+              subject_digest,
+              device_key_attestation_kind,
+              device_key_attestation_status,
+              confidence_score
+            )
+            VALUES (
+              $1,
+              $2,
+              'tpm_sealed_device_key'::warden_device_attestation_kind,
+              'verified'::warden_device_attestation_status,
+              90
+            )
+            "#,
+        )
+        .bind(device_subject_id)
+        .bind(subject_digest.as_slice())
+        .execute(pool)
+        .await
+        .expect("insert device subject");
+        sqlx::query(
+            r#"
+            INSERT INTO warden_account_device_links (
+              account_id,
+              device_subject_id,
+              status,
+              confidence_score
+            )
+            VALUES ($1, $2, 'active'::warden_account_device_link_status, 90)
+            "#,
+        )
+        .bind(account_id)
+        .bind(device_subject_id)
+        .execute(pool)
+        .await
+        .expect("insert device link");
     }
 
     fn contract(route: WireApiRoute) -> super::WardenEndpointRuntimeContract {
@@ -2114,6 +2202,80 @@ mod tests {
         assert_ne!(derived, public_path(WireApiRoute::WardenVmProgramUnlock));
         assert!(!derived.contains("warden"));
         assert!(!derived.contains("unlock"));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn route_manifest_requires_linked_warden_hardware_subject(pool: sqlx::PgPool) {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false)
+            .await
+            .expect("state");
+        let subject_id = Uuid::new_v4();
+        let account_id = insert_active_account(&state.pool, subject_id).await;
+        let actor = actor(account_id, subject_id);
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::days(20_000);
+
+        let missing = super::warden_wire_route_map(&state, &actor, now)
+            .await
+            .expect_err("manifest requires hardware subject");
+        assert_eq!(missing.code(), "warden_hardware_subject_required");
+
+        insert_warden_device_link(&state.pool, account_id, bytes(77)).await;
+        let manifest = super::warden_wire_route_map(&state, &actor, now)
+            .await
+            .expect("manifest with linked hardware subject");
+
+        assert_eq!(
+            manifest.hardware_subject_digest,
+            PairwiseDeviceSubjectDigest::new(bytes(77)).expect("subject")
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn account_route_manifest_is_token_bound_and_hardware_bound(pool: sqlx::PgPool) {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false)
+            .await
+            .expect("state");
+        let first_subject_id = Uuid::new_v4();
+        let first_account_id = insert_active_account(&state.pool, first_subject_id).await;
+        insert_warden_device_link(&state.pool, first_account_id, bytes(81)).await;
+        let first = actor(first_account_id, first_subject_id);
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::days(20_001);
+
+        let first_manifest = super::warden_wire_route_map(&state, &first, now)
+            .await
+            .expect("first manifest");
+
+        let mut rotated_token = first.clone();
+        rotated_token.token_generation_epoch += 1;
+        rotated_token.token_binding_digest = bytes(82);
+        let rotated_token_manifest = super::warden_wire_route_map(&state, &rotated_token, now)
+            .await
+            .expect("rotated token manifest");
+
+        let second_subject_id = Uuid::new_v4();
+        let second_account_id = insert_active_account(&state.pool, second_subject_id).await;
+        insert_warden_device_link(&state.pool, second_account_id, bytes(83)).await;
+        let second = actor(second_account_id, second_subject_id);
+        let second_manifest = super::warden_wire_route_map(&state, &second, now)
+            .await
+            .expect("second manifest");
+
+        assert_ne!(
+            first_manifest.account_route_family_digest,
+            rotated_token_manifest.account_route_family_digest
+        );
+        assert_ne!(
+            first_manifest.signature.signature_digest,
+            rotated_token_manifest.signature.signature_digest
+        );
+        assert_ne!(
+            first_manifest.account_route_family_digest,
+            second_manifest.account_route_family_digest
+        );
+        assert_ne!(
+            first_manifest.hardware_subject_digest,
+            second_manifest.hardware_subject_digest
+        );
     }
 
     #[test]

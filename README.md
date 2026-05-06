@@ -97,6 +97,11 @@ hardening acceptance matrix lives in
   still enforce account tokens, Warden tickets and capabilities, package/runtime
   binding, signed variant catalogs, sealed-program gates, hardware proof where
   required, canonical request digests, and replay protection.
+- The production Warden mental model is that there is no shared Warden HTTP
+  surface. The only active protected surface is generated per account, release,
+  backend date bucket, token generation, linked Warden hardware subject, package
+  digest, and runtime digest; every generated route and code variant ties back
+  to that same account variant root through separate derivation domains.
 - The hosted client requests the Warden route manifest only after account
   authentication and sends its current Warden build ID. Stale or missing build
   IDs receive `update_required`, no new manifest, and no protected Warden
