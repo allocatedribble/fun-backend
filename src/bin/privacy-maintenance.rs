@@ -49,7 +49,7 @@ async fn run_delete_account(args: DeleteAccountArgs) -> Result<(), BackendError>
     let pool = db::connect(&config).await?;
     db::run_migrations(&pool).await?;
     authorization::seed_default_roles(&pool).await?;
-    let state = AppState::new(pool, config);
+    let state = AppState::try_new(pool, config)?;
     let report = anonymize_account(
         &state,
         AccountAnonymizationRequest {

@@ -1066,14 +1066,7 @@ mod tests {
         );
         assert_eq!(
             backend_capabilities,
-            vec![
-                AuthCapability::AdminUsersRead,
-                AuthCapability::AdminUsersWrite,
-                AuthCapability::WardenArtifactUpload,
-                AuthCapability::WardenBlock,
-                AuthCapability::WardenInvestigate,
-                AuthCapability::WardenRead,
-            ]
+            sorted_developer_backend_capabilities()
         );
         assert_eq!(editor_capabilities, sorted_developer_editor_capabilities());
         Ok(())
@@ -1221,6 +1214,21 @@ mod tests {
             .filter(|capability| {
                 crate::authorization::capability_allowed_for_audience(
                     AuthAudience::FunEditor,
+                    *capability,
+                )
+            })
+            .collect::<Vec<_>>();
+        capabilities.sort_by_key(|capability| capability.as_str());
+        capabilities
+    }
+
+    fn sorted_developer_backend_capabilities() -> Vec<AuthCapability> {
+        let mut capabilities = AuthCapability::DEVELOPER_CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|capability| {
+                crate::authorization::capability_allowed_for_audience(
+                    AuthAudience::FunBackend,
                     *capability,
                 )
             })

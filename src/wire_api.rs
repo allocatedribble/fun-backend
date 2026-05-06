@@ -126,6 +126,21 @@ define_wire_api_routes! {
     ProfileMe => { ts: "profileMe", readable: "api/profile/me", public: "p8/s2", admin: false },
     ProfileCapabilities => { ts: "profileCapabilities", readable: "api/profile/capabilities", public: "p8/c5", admin: false },
     WardenWireRoutes => { ts: "wardenWireRoutes", readable: "api/profile/warden-wire-routes", public: "p8/w9", admin: false },
+    AdminObserverRoutes => { ts: "adminObserverRoutes", readable: "api/admin/observer/routes", public: "o8/r1", admin: true },
+    AdminObserverArtifactsCollection => { ts: "adminObserverArtifactsCollection", readable: "api/admin/observer/artifacts", public: "o8/a1", admin: true },
+    AdminObserverArtifactDetail => { ts: "adminObserverArtifactDetail", readable: "api/admin/observer/artifacts/<artifact_id>", public: "o8/a1/<artifact_id>", admin: true },
+    AdminObserverArtifactRaw => { ts: "adminObserverArtifactRaw", readable: "api/admin/observer/artifacts/<artifact_id>/raw", public: "o8/a1/<artifact_id>/raw", admin: true },
+    AdminObserverReportsCollection => { ts: "adminObserverReportsCollection", readable: "api/admin/observer/reports", public: "o8/r2", admin: true },
+    AdminObserverReportGenerate => { ts: "adminObserverReportGenerate", readable: "api/admin/observer/reports/generate", public: "o8/r2/g7", admin: true },
+    AdminObserverReportDetail => { ts: "adminObserverReportDetail", readable: "api/admin/observer/reports/<report_id>", public: "o8/r2/<report_id>", admin: true },
+    AdminObserverBenchmarkRuns => { ts: "adminObserverBenchmarkRuns", readable: "api/admin/observer/benchmarks/runs", public: "o8/b1/runs", admin: true },
+    AdminObserverBenchmarkRunDetail => { ts: "adminObserverBenchmarkRunDetail", readable: "api/admin/observer/benchmarks/runs/<run_id>", public: "o8/b1/runs/<run_id>", admin: true },
+    AdminObserverBenchmarkCompare => { ts: "adminObserverBenchmarkCompare", readable: "api/admin/observer/benchmarks/compare", public: "o8/b1/compare", admin: true },
+    AdminObserverDx12Parity => { ts: "adminObserverDx12Parity", readable: "api/admin/observer/dx12/parity", public: "o8/d1/parity", admin: true },
+    AdminObserverDx12Regression => { ts: "adminObserverDx12Regression", readable: "api/admin/observer/dx12/regression", public: "o8/d1/regression", admin: true },
+    AdminObserverDatasetsCollection => { ts: "adminObserverDatasetsCollection", readable: "api/admin/observer/datasets", public: "o8/s1", admin: true },
+    AdminObserverDatasetSummary => { ts: "adminObserverDatasetSummary", readable: "api/admin/observer/datasets/<dataset_id>/summary", public: "o8/s1/<dataset_id>/summary", admin: true },
+    AdminObserverDatasetTable => { ts: "adminObserverDatasetTable", readable: "api/admin/observer/datasets/<dataset_id>/table", public: "o8/s1/<dataset_id>/table", admin: true },
     AdminUserRoleGrant => { ts: "adminUserRoleGrant", readable: "api/admin/users/<subject_id>/roles", public: "u4/<subject_id>/r7", admin: true },
     AdminUserRoleRevoke => { ts: "adminUserRoleRevoke", readable: "api/admin/users/<subject_id>/roles/<role_name>", public: "u4/<subject_id>/r7/<role_name>", admin: true },
     WardenChallenge => { ts: "wardenChallenge", readable: "api/warden/challenge", public: "x0", admin: false },
@@ -1616,7 +1631,7 @@ fn method_allowed(route: WireApiRoute, method: &Method) -> bool {
 #[must_use]
 pub fn is_admin_wire_path(path: &str) -> bool {
     let normalized = path.trim_matches('/');
-    normalized.starts_with("u4/")
+    normalized.starts_with("u4/") || normalized.starts_with("o8/")
 }
 
 fn looks_like_opaque_route_candidate(path: &str) -> bool {
@@ -2960,9 +2975,12 @@ mod tests {
     }
 
     #[test]
-    fn admin_path_classifier_keeps_static_role_routes_only() {
+    fn admin_path_classifier_marks_static_admin_routes() {
         assert!(is_admin_wire_path(public_path(
             WireApiRoute::AdminUserRoleGrant
+        )));
+        assert!(is_admin_wire_path(public_path(
+            WireApiRoute::AdminObserverArtifactsCollection
         )));
         assert!(!is_admin_wire_path(public_path(WireApiRoute::AccountLogin)));
         assert!(!is_admin_wire_path(public_path(

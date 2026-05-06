@@ -664,6 +664,7 @@ mod tests {
             password_work: PasswordWorkConfig::test_fast(),
             rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
             request_body_limits: RequestBodyLimits::production_default().unwrap(),
+            observer_storage_root: "target/fun-backend-test-observer".to_owned(),
             warden_route_variants: WardenRouteVariantConfig::test_default(),
             retention_policy: DataRetentionPolicy::production_default().unwrap(),
             enable_readable_api_routes: false,

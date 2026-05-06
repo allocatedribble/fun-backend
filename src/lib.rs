@@ -14,6 +14,7 @@ pub mod lifecycle;
 mod metadata;
 pub mod model;
 mod observability;
+mod observer_bridge;
 pub mod passwords;
 mod profile;
 pub mod rate_limit;
@@ -51,7 +52,7 @@ pub async fn serve() -> Result<(), error::BackendError> {
     let pool = db::connect(&config).await?;
     db::run_migrations(&pool).await?;
     authorization::seed_default_roles(&pool).await?;
-    let state = Arc::new(AppState::new(pool, Arc::clone(&config)));
+    let state = Arc::new(AppState::try_new(pool, Arc::clone(&config))?);
     let router = router(state);
 
     tracing::info!(
@@ -113,6 +114,67 @@ fn api_router(
         .push(
             Router::with_path(path(WireApiRoute::WardenWireRoutes))
                 .get(wire_api::issue_warden_wire_routes),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverRoutes))
+                .get(observer_bridge::route_discovery),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverArtifactsCollection))
+                .get(observer_bridge::list_artifacts)
+                .post(observer_bridge::register_artifact),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverArtifactDetail))
+                .get(observer_bridge::get_artifact),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverArtifactRaw))
+                .get(observer_bridge::get_raw_artifact),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverReportsCollection))
+                .get(observer_bridge::list_reports),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverReportGenerate))
+                .post(observer_bridge::generate_report),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverReportDetail))
+                .get(observer_bridge::get_report),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverBenchmarkRuns))
+                .get(observer_bridge::list_benchmark_runs),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverBenchmarkRunDetail))
+                .get(observer_bridge::get_benchmark_run),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverBenchmarkCompare))
+                .get(observer_bridge::compare_benchmarks),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverDx12Parity))
+                .get(observer_bridge::dx12_parity),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverDx12Regression))
+                .get(observer_bridge::dx12_regression),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverDatasetsCollection))
+                .post(observer_bridge::register_dataset),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverDatasetSummary))
+                .get(observer_bridge::dataset_summary),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverDatasetTable))
+                .get(observer_bridge::dataset_table),
         )
         .push(
             Router::with_path(path(WireApiRoute::AdminUserRoleGrant))

@@ -171,6 +171,16 @@ postgres_enum!(
         WardenArtifactUpload => "warden_artifact_upload",
         AdminUsersRead => "admin_users_read",
         AdminUsersWrite => "admin_users_write",
+        ObserverArtifactsRead => "observer_artifacts_read",
+        ObserverArtifactsWrite => "observer_artifacts_write",
+        ObserverArtifactsRawRead => "observer_artifacts_raw_read",
+        ObserverReportsRead => "observer_reports_read",
+        ObserverReportsGenerate => "observer_reports_generate",
+        ObserverBenchmarksRead => "observer_benchmarks_read",
+        ObserverDx12Read => "observer_dx12_read",
+        ObserverDatasetsRead => "observer_datasets_read",
+        ObserverDatasetsWrite => "observer_datasets_write",
+        ObserverDiagnosticsLive => "observer_diagnostics_live",
     ]
 );
 
@@ -205,7 +215,7 @@ impl AuthCapability {
         Self::WardenInvestigate,
     ];
 
-    pub const ADMIN_CAPABILITIES: [Self; 13] = [
+    pub const ADMIN_CAPABILITIES: [Self; 23] = [
         Self::ReadEntities,
         Self::ReadComponents,
         Self::ReadResources,
@@ -219,9 +229,19 @@ impl AuthCapability {
         Self::WardenArtifactUpload,
         Self::AdminUsersRead,
         Self::AdminUsersWrite,
+        Self::ObserverArtifactsRead,
+        Self::ObserverArtifactsWrite,
+        Self::ObserverArtifactsRawRead,
+        Self::ObserverReportsRead,
+        Self::ObserverReportsGenerate,
+        Self::ObserverBenchmarksRead,
+        Self::ObserverDx12Read,
+        Self::ObserverDatasetsRead,
+        Self::ObserverDatasetsWrite,
+        Self::ObserverDiagnosticsLive,
     ];
 
-    pub const DEVELOPER_CAPABILITIES: [Self; 16] = [
+    pub const DEVELOPER_CAPABILITIES: [Self; 26] = [
         Self::ReadEntities,
         Self::ReadComponents,
         Self::ReadResources,
@@ -238,6 +258,16 @@ impl AuthCapability {
         Self::WardenArtifactUpload,
         Self::AdminUsersRead,
         Self::AdminUsersWrite,
+        Self::ObserverArtifactsRead,
+        Self::ObserverArtifactsWrite,
+        Self::ObserverArtifactsRawRead,
+        Self::ObserverReportsRead,
+        Self::ObserverReportsGenerate,
+        Self::ObserverBenchmarksRead,
+        Self::ObserverDx12Read,
+        Self::ObserverDatasetsRead,
+        Self::ObserverDatasetsWrite,
+        Self::ObserverDiagnosticsLive,
     ];
 
     #[must_use]
@@ -252,6 +282,16 @@ impl AuthCapability {
                 | Self::WardenArtifactUpload
                 | Self::AdminUsersRead
                 | Self::AdminUsersWrite
+                | Self::ObserverArtifactsRead
+                | Self::ObserverArtifactsWrite
+                | Self::ObserverArtifactsRawRead
+                | Self::ObserverReportsRead
+                | Self::ObserverReportsGenerate
+                | Self::ObserverBenchmarksRead
+                | Self::ObserverDx12Read
+                | Self::ObserverDatasetsRead
+                | Self::ObserverDatasetsWrite
+                | Self::ObserverDiagnosticsLive
         )
     }
 
@@ -274,6 +314,16 @@ impl AuthCapability {
             Self::WardenArtifactUpload => "Upload Warden artifacts",
             Self::AdminUsersRead => "Read admin users",
             Self::AdminUsersWrite => "Edit admin users",
+            Self::ObserverArtifactsRead => "Read observer artifacts",
+            Self::ObserverArtifactsWrite => "Register observer artifacts",
+            Self::ObserverArtifactsRawRead => "Read raw observer artifacts",
+            Self::ObserverReportsRead => "Read observer reports",
+            Self::ObserverReportsGenerate => "Generate observer reports",
+            Self::ObserverBenchmarksRead => "Read observer benchmarks",
+            Self::ObserverDx12Read => "Read observer DX12 data",
+            Self::ObserverDatasetsRead => "Read observer datasets",
+            Self::ObserverDatasetsWrite => "Write observer datasets",
+            Self::ObserverDiagnosticsLive => "Read live observer diagnostics",
         }
     }
 }

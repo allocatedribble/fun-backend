@@ -21,16 +21,16 @@ pub async fn app_state(
     dev_return_verification_token: bool,
 ) -> Result<AppState, BackendError> {
     authorization::seed_default_roles(&pool).await?;
-    Ok(AppState::new(
+    AppState::try_new(
         pool,
         Arc::new(config(
             registration_default_role,
             dev_return_verification_token,
         )),
-    ))
+    )
 }
 
-fn config(
+pub(crate) fn config(
     registration_default_role: RegistrationDefaultRole,
     dev_return_verification_token: bool,
 ) -> Config {
@@ -51,6 +51,7 @@ fn config(
         password_work: PasswordWorkConfig::test_fast(),
         rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
         request_body_limits: RequestBodyLimits::production_default().unwrap(),
+        observer_storage_root: "target/fun-backend-test-observer".to_owned(),
         warden_route_variants: WardenRouteVariantConfig::test_default(),
         retention_policy: DataRetentionPolicy::production_default().unwrap(),
         enable_readable_api_routes: false,

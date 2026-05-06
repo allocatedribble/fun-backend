@@ -28,7 +28,7 @@ use fun_warden_variant_authority::{
 };
 use fun_warden_variant_runtime::{
     SignedWardenVariantCatalog, WardenRoutineFamily, WardenVariantCatalogTrustRoot,
-    WardenVariantProfile,
+    WardenVariantGenerationProfile, WardenVariantGraphPolicy,
 };
 use fun_warden_vm::{ProtectedExecutionPlane, WardenHardwareRunProof};
 use rand_core::{OsRng, RngCore};
@@ -330,7 +330,8 @@ pub struct WardenVariantAuthorityIssueRequestOwned {
     pub challenge_nonce_digest: ChallengeNonceDigest,
     pub variant_selection_nonce: Digest32,
     pub release_channel: fun_warden_core::ReleaseChannel,
-    pub profile: WardenVariantProfile,
+    pub generation_profile: WardenVariantGenerationProfile,
+    pub graph_policy: WardenVariantGraphPolicy,
     pub build_id: String,
     pub variant_count: usize,
     pub families: Vec<WardenRoutineFamily>,
@@ -388,7 +389,8 @@ impl WardenVariantAuthorityIssueRequestOwned {
             challenge_nonce_digest: self.challenge_nonce_digest,
             variant_selection_nonce: self.variant_selection_nonce,
             release_channel: self.release_channel,
-            profile: self.profile,
+            generation_profile: self.generation_profile,
+            graph_policy: self.graph_policy,
             build_id: &self.build_id,
             variant_count: self.variant_count,
             families: &self.families,

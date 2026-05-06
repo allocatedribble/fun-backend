@@ -40,6 +40,11 @@ and the deployment checklist in `docs/deployment-checklist.md`.
   before leaving local development.
 - Every durable customer field must have a data manifest with purpose,
   retention, access, deletion, log, and AI/context-sharing policies.
+- Observer and Warden diagnostics use compressed protobuf bundles as canonical
+  telemetry. Backend JSON responses are API views derived from decoded bundles
+  or summaries. Retained artifacts must declare budget class, retention class,
+  redaction class, byte cap, trust boundary, and lineage according to the
+  umbrella hard-budget docs under `../docs/data-platform/`.
 
 See [`docs/data-manifest.md`](docs/data-manifest.md) for the current stored data
 contract.
@@ -119,6 +124,26 @@ hardening acceptance matrix lives in
 - Readable semantic aliases are disabled by default. `FUN_BACKEND_ENABLE_READABLE_API_ROUTES=true`
   is accepted only with `FUN_BACKEND_DEV_MODE=true`, loopback bind, and loopback
   public base URL; unsafe combinations fail startup.
+- Observer analytics routes mount into the backend as an admin bridge, separate
+  from the standalone observer `/api/v1` host. Public backend paths remain
+  opaque under the `o8/...` route family, while loopback-readable aliases use
+  `api/admin/observer/...` when readable routes are explicitly enabled. Route
+  discovery is authenticated and returns only routes backed by the caller's
+  observer capabilities.
+- The observer bridge maps backend accounts, sessions, tickets, and
+  capabilities into `fun_observer_core::AuthContext`; `fun-observer-core` does
+  not parse backend bearer tokens. Raw artifacts require
+  `observer_artifacts_raw_read`. Listing artifacts/reports requires
+  `observer_artifacts_read` or `observer_reports_read`; registration and report
+  generation require their write/generate capabilities. Default local operator
+  grants do not include observer capabilities.
+- Embedded observer storage uses the backend process-local object store rooted
+  at `FUN_BACKEND_OBSERVER_STORAGE_ROOT`, defaulting to
+  `target/fun-backend-observer`. PostgreSQL migrations install observer
+  artifact, dataset, report, retention, and job catalog tables for the backend
+  host adapter; account ownership stays in `fun-backend`. Canonical observer
+  artifact refs point at `.funpb.zst`, `.funpb.live.zst`, or `.funpb.sum.zst`
+  bundles; `.funpb.idx` files are regeneratable indexes only.
 - `GET /metrics` remains a stable operator scrape path outside the opaque
   client route set.
 - `/*path` serves `frontend/dist` with `index.html` fallback after the Svelte
@@ -218,6 +243,9 @@ manager or deployment secret store:
 - `FUN_BACKEND_ACTIVE_DATA_KEY_ID`.
 - One or more `FUN_BACKEND_DATA_KEY_<KEY_ID>_BASE64` values, including the
   active key and any old keys still needed for decryption.
+- `FUN_BACKEND_OBSERVER_STORAGE_ROOT` when the embedded observer bridge should
+  store local raw artifacts and generated reports outside the default target
+  directory.
 - `FUN_BACKEND_RATE_LIMITER_BACKEND=postgres` unless a future distributed
   backend is added and selected explicitly.
 - Retention windows and request body limits appropriate for the deployment.
@@ -406,3 +434,11 @@ Dependabot is configured for Cargo, npm, Docker, and GitHub Actions updates.
 Dependency Review fails pull requests that introduce high or critical
 advisories, and the secret-scan workflow checks pushed and pull-request diffs
 for committed tokens or keys.
+
+Observer/data-platform integration participates in the umbrella shadow-mode
+cutover rather than backend CI inventing its own analytics semantics. The root
+workflow `Data Platform Shadow` uploads old/new governance, benchmark/report,
+DX12 gate, and Warden admin artifacts under `target/data-platform-shadow/**`.
+Backend changes that touch observer route mounting or admin docs should cite
+the relevant shadow artifact path in `summary.md`; capability, opaque-route,
+SQLx, and security tests remain the backend-owned gates.

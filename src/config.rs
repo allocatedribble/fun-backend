@@ -37,6 +37,7 @@ const DB_IDLE_TIMEOUT_SECONDS_ENV: &str = "FUN_BACKEND_DB_IDLE_TIMEOUT_SECONDS";
 const DB_MAX_LIFETIME_SECONDS_ENV: &str = "FUN_BACKEND_DB_MAX_LIFETIME_SECONDS";
 const MAX_JSON_BODY_BYTES_ENV: &str = "FUN_BACKEND_MAX_JSON_BODY_BYTES";
 const MAX_ARTIFACT_BYTES_ENV: &str = "FUN_BACKEND_MAX_ARTIFACT_BYTES";
+const OBSERVER_STORAGE_ROOT_ENV: &str = "FUN_BACKEND_OBSERVER_STORAGE_ROOT";
 const ENABLE_READABLE_API_ROUTES_ENV: &str = "FUN_BACKEND_ENABLE_READABLE_API_ROUTES";
 const WARDEN_VARIANT_SEED_ENV: &str = "FUN_BACKEND_WARDEN_VARIANT_SEED_BASE64";
 const WARDEN_VARIANT_SEED_ID_ENV: &str = "FUN_BACKEND_WARDEN_VARIANT_SEED_ID";
@@ -422,6 +423,7 @@ pub struct Config {
     pub password_work: PasswordWorkConfig,
     pub rate_limiter: AbuseRateLimiterConfig,
     pub request_body_limits: RequestBodyLimits,
+    pub observer_storage_root: String,
     pub warden_route_variants: WardenRouteVariantConfig,
     pub retention_policy: DataRetentionPolicy,
     pub enable_readable_api_routes: bool,
@@ -448,6 +450,7 @@ impl fmt::Debug for Config {
             .field("password_work", &self.password_work)
             .field("rate_limiter", &self.rate_limiter)
             .field("request_body_limits", &self.request_body_limits)
+            .field("observer_storage_root_configured", &true)
             .field("warden_route_variants", &self.warden_route_variants)
             .field("retention_policy", &self.retention_policy)
             .field(
@@ -487,6 +490,7 @@ impl Config {
         let rate_limiter = rate_limiter_config_from_env()?;
         rate_limiter.validate()?;
         let request_body_limits = request_body_limits_from_env_iter(env::vars())?;
+        let observer_storage_root = observer_storage_root_from_env_iter(env::vars())?;
         let warden_route_variants = warden_route_variant_config_from_env()?;
         let retention_policy = data_retention_policy_from_env_iter(env::vars())?;
         let enable_readable_api_routes = env_bool(ENABLE_READABLE_API_ROUTES_ENV)?;
@@ -515,6 +519,7 @@ impl Config {
             password_work,
             rate_limiter,
             request_body_limits,
+            observer_storage_root,
             warden_route_variants,
             retention_policy,
             enable_readable_api_routes,
@@ -707,6 +712,23 @@ where
             default.max_artifact_bytes(),
         )?,
     )
+}
+
+fn observer_storage_root_from_env_iter<I>(vars: I) -> Result<String, BackendError>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let values: BTreeMap<String, String> = vars.into_iter().collect();
+    let value = values
+        .get(OBSERVER_STORAGE_ROOT_ENV)
+        .map_or("target/fun-backend-observer", String::as_str)
+        .trim();
+    if value.is_empty() || value.contains('\0') {
+        return Err(BackendError::Config(format!(
+            "{OBSERVER_STORAGE_ROOT_ENV} must be a non-empty UTF-8 path without NUL bytes."
+        )));
+    }
+    Ok(value.to_owned())
 }
 
 fn data_retention_policy_from_env_iter<I>(vars: I) -> Result<DataRetentionPolicy, BackendError>
@@ -1102,9 +1124,9 @@ mod tests {
         RateLimiterBackend, RegistrationDefaultRole, RequestBodyLimits,
         WardenRouteEmergencyRevocations, WardenRouteVariantConfig, artifact_base64_wire_bytes,
         data_retention_policy_from_env_iter, db_pool_config_from_env_iter, duration_millis,
-        load_data_keys_from_env_iter, normalize_data_key_id, public_url_is_loopback,
-        registration_default_role_from_env, request_body_limits_from_env_iter, validate_data_keys,
-        validate_production_guards,
+        load_data_keys_from_env_iter, normalize_data_key_id, observer_storage_root_from_env_iter,
+        public_url_is_loopback, registration_default_role_from_env,
+        request_body_limits_from_env_iter, validate_data_keys, validate_production_guards,
     };
 
     #[test]
@@ -1237,6 +1259,7 @@ mod tests {
             password_work: PasswordWorkConfig::test_fast(),
             rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
             request_body_limits: RequestBodyLimits::production_default().unwrap(),
+            observer_storage_root: "target/fun-backend-test-observer".to_owned(),
             warden_route_variants: WardenRouteVariantConfig::test_default(),
             retention_policy: DataRetentionPolicy::production_default().unwrap(),
             enable_readable_api_routes: false,
@@ -1249,6 +1272,8 @@ mod tests {
         assert!(!debug.contains("fun-warden-root-key-dev"));
         assert!(!debug.contains("fun-backend-dev-data-key"));
         assert!(debug.contains("data_key_ids"));
+        assert!(debug.contains("observer_storage_root_configured"));
+        assert!(!debug.contains("fun-backend-test-observer"));
     }
 
     #[test]
@@ -1567,6 +1592,27 @@ mod tests {
             request_body_limits_from_env_iter([(
                 super::MAX_ARTIFACT_BYTES_ENV.to_owned(),
                 (crate::warden::repository::MAX_WARDEN_CODE_ARTIFACT_BYTES + 1).to_string(),
+            )])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn observer_storage_root_parses_env_value() {
+        let configured = observer_storage_root_from_env_iter([(
+            super::OBSERVER_STORAGE_ROOT_ENV.to_owned(),
+            "target/custom-observer".to_owned(),
+        )])
+        .unwrap();
+        assert_eq!(configured, "target/custom-observer");
+
+        let default = observer_storage_root_from_env_iter(std::iter::empty()).unwrap();
+        assert_eq!(default, "target/fun-backend-observer");
+
+        assert!(
+            observer_storage_root_from_env_iter([(
+                super::OBSERVER_STORAGE_ROOT_ENV.to_owned(),
+                " ".to_owned()
             )])
             .is_err()
         );

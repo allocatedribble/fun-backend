@@ -487,6 +487,16 @@ pub const fn capability_allowed_for_audience(
                 | AuthCapability::WardenArtifactUpload
                 | AuthCapability::AdminUsersRead
                 | AuthCapability::AdminUsersWrite
+                | AuthCapability::ObserverArtifactsRead
+                | AuthCapability::ObserverArtifactsWrite
+                | AuthCapability::ObserverArtifactsRawRead
+                | AuthCapability::ObserverReportsRead
+                | AuthCapability::ObserverReportsGenerate
+                | AuthCapability::ObserverBenchmarksRead
+                | AuthCapability::ObserverDx12Read
+                | AuthCapability::ObserverDatasetsRead
+                | AuthCapability::ObserverDatasetsWrite
+                | AuthCapability::ObserverDiagnosticsLive
         ),
         AuthAudience::GameLauncher | AuthAudience::GameServer | AuthAudience::Cdn => false,
     }
@@ -848,6 +858,14 @@ mod tests {
             AuthAudience::FunBackend,
             AuthCapability::WardenRead
         ));
+        assert!(capability_allowed_for_audience(
+            AuthAudience::FunBackend,
+            AuthCapability::ObserverArtifactsRead
+        ));
+        assert!(!capability_allowed_for_audience(
+            AuthAudience::FunEditor,
+            AuthCapability::ObserverArtifactsRead
+        ));
         assert!(!capability_allowed_for_audience(
             AuthAudience::GameServer,
             AuthCapability::WardenBlock
@@ -906,6 +924,9 @@ mod tests {
                 AuthCapability::WardenBlock,
                 AuthCapability::WardenArtifactUpload,
                 AuthCapability::AdminUsersWrite,
+                AuthCapability::ObserverArtifactsRead,
+                AuthCapability::ObserverReportsGenerate,
+                AuthCapability::ObserverDx12Read,
             ],
         )
         .expect("developer capabilities should resolve");
@@ -914,6 +935,9 @@ mod tests {
             resolved,
             vec![
                 AuthCapability::AdminUsersWrite,
+                AuthCapability::ObserverArtifactsRead,
+                AuthCapability::ObserverDx12Read,
+                AuthCapability::ObserverReportsGenerate,
                 AuthCapability::WardenArtifactUpload,
                 AuthCapability::WardenBlock,
                 AuthCapability::WardenRead
