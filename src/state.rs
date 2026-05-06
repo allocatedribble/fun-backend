@@ -11,7 +11,7 @@ use crate::{
     rate_limit::AbuseRateLimiter,
     tokens::{LookupHasher, WardenHmacKeys},
     warden::variant_service::WardenVariantServiceState,
-    wire_api::WardenRouteNonceReplayCache,
+    wire_api::{WardenRouteNonceReplayCache, WardenRouteVariantCache},
 };
 
 #[derive(Debug, Clone)]
@@ -29,6 +29,7 @@ pub struct AppState {
     pub db_pool_metrics: DbPoolMetrics,
     pub metrics: Arc<BackendMetrics>,
     pub warden_route_nonce_cache: Arc<WardenRouteNonceReplayCache>,
+    pub warden_route_variant_cache: Arc<WardenRouteVariantCache>,
     started_at: Instant,
 }
 
@@ -52,6 +53,7 @@ impl AppState {
             db_pool_metrics: DbPoolMetrics::default(),
             metrics: Arc::new(BackendMetrics::default()),
             warden_route_nonce_cache: Arc::new(WardenRouteNonceReplayCache::default()),
+            warden_route_variant_cache: Arc::new(WardenRouteVariantCache::default()),
             config,
             started_at: Instant::now(),
         }

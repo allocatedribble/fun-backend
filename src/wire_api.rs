@@ -1,14 +1,18 @@
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Mutex,
+};
 
 use fun_warden_core::{
     AccountPolicyScopeDigest, PairwiseDeviceSubjectDigest, ProtectedPackageId,
     WARDEN_ACCOUNT_BODY_SHAPE_SCHEMA_VERSION, WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
     WardenAccountBodyShapeInput, WardenAccountBodyShapePlan, WardenAccountEndpointBodyShapePlan,
     WardenAccountEndpointPlan, WardenAccountRouteManifest, WardenAccountVariantInput,
-    WardenBackendApiEndpoint, WardenBodyCodec, WardenDateBucket, WardenHttpPathDerivationInput,
-    WardenHttpRouteBindingInput, WardenRouteManifestSignature, WardenRuntimeBinaryDigest,
-    WardenVariantPurpose, decode_warden_json_body_variant, derive_account_variant_root,
-    derive_warden_account_body_shape_plan, derive_warden_account_route_family_digest,
+    WardenAccountVariantRoot, WardenBackendApiEndpoint, WardenBodyCodec, WardenDateBucket,
+    WardenHttpPathDerivationInput, WardenHttpRouteBindingInput, WardenRouteManifestSignature,
+    WardenRuntimeBinaryDigest, WardenVariantPurpose, decode_warden_json_body_variant,
+    derive_account_variant_root, derive_warden_account_body_shape_plan,
+    derive_warden_account_endpoint_plan, derive_warden_account_route_family_digest,
     derive_warden_body_shape_digest, derive_warden_http_route_bindings,
     derive_warden_route_nonce_header_name, is_valid_warden_route_nonce,
     render_warden_http_route_template,
@@ -36,9 +40,7 @@ const WARDEN_ROUTE_MANIFEST_TTL: Duration = Duration::minutes(10);
 const WARDEN_ROUTE_MANIFEST_SKEW: Duration = Duration::seconds(30);
 const WARDEN_ROUTE_MANIFEST_SIGNATURE_ALGORITHM: &str = "blake3_keyed_route_manifest_mac_v1";
 const MIN_CLIENT_BUILD_ID: &str = "developer-current";
-const BODY_SHAPE_JSON: u16 = 1;
-const BODY_SHAPE_QUERY: u16 = 2;
-const BODY_SHAPE_ARTIFACT_JSON: u16 = 3;
+const WARDEN_ROUTE_VARIANT_CACHE_CAPACITY: usize = 256;
 
 macro_rules! define_wire_api_routes {
     (
@@ -47,8 +49,7 @@ macro_rules! define_wire_api_routes {
                 ts: $ts:literal,
                 readable: $readable:literal,
                 public: $public:literal,
-                admin: $admin:literal,
-                warden: $warden:literal
+                admin: $admin:literal
             }
         ),+ $(,)?
     ) => {
@@ -56,10 +57,6 @@ macro_rules! define_wire_api_routes {
         pub enum WireApiRoute {
             $($route),+
         }
-
-        const ALL_WIRE_API_ROUTES: &[WireApiRoute] = &[
-            $(WireApiRoute::$route),+
-        ];
 
         #[must_use]
         pub const fn readable_path(route: WireApiRoute) -> &'static str {
@@ -76,16 +73,13 @@ macro_rules! define_wire_api_routes {
         }
 
         #[must_use]
+        #[allow(
+            dead_code,
+            reason = "route keys remain the readable frontend/load-test alias surface"
+        )]
         pub const fn route_ts_key(route: WireApiRoute) -> &'static str {
             match route {
                 $(WireApiRoute::$route => $ts),+
-            }
-        }
-
-        #[must_use]
-        pub const fn is_warden_variant_route(route: WireApiRoute) -> bool {
-            match route {
-                $(WireApiRoute::$route => $warden),+
             }
         }
 
@@ -103,41 +97,41 @@ macro_rules! define_wire_api_routes {
 }
 
 define_wire_api_routes! {
-    Health => { ts: "health", readable: "api/health", public: "a7/r4", admin: false, warden: false },
-    HealthLive => { ts: "healthLive", readable: "api/health/live", public: "a7/r4/l8", admin: false, warden: false },
-    HealthReady => { ts: "healthReady", readable: "api/health/ready", public: "a7/r4/t3", admin: false, warden: false },
-    Metrics => { ts: "metrics", readable: "api/metrics", public: "a7/m6", admin: false, warden: false },
-    AccountRegister => { ts: "accountRegister", readable: "api/account/register", public: "c3/n9", admin: false, warden: false },
-    AccountVerifyEmail => { ts: "accountVerifyEmail", readable: "api/account/verify-email", public: "c3/v4/k8", admin: false, warden: false },
-    AccountLogin => { ts: "accountLogin", readable: "api/account/login", public: "c3/l2", admin: false, warden: false },
-    AuthTicketIssue => { ts: "authTicketIssue", readable: "api/auth/ticket", public: "h6/q7", admin: false, warden: false },
-    AuthTicketVerify => { ts: "authTicketVerify", readable: "api/auth/ticket/verify", public: "h6/t5", admin: false, warden: false },
-    AuthTicketRevoke => { ts: "authTicketRevoke", readable: "api/auth/ticket/revoke", public: "h6/x4", admin: false, warden: false },
-    AuthLogout => { ts: "authLogout", readable: "api/auth/logout", public: "h6/d1", admin: false, warden: false },
-    ProfileMe => { ts: "profileMe", readable: "api/profile/me", public: "p8/s2", admin: false, warden: false },
-    ProfileCapabilities => { ts: "profileCapabilities", readable: "api/profile/capabilities", public: "p8/c5", admin: false, warden: false },
-    WardenWireRoutes => { ts: "wardenWireRoutes", readable: "api/profile/warden-wire-routes", public: "p8/w9", admin: false, warden: false },
-    AdminUserRoleGrant => { ts: "adminUserRoleGrant", readable: "api/admin/users/<subject_id>/roles", public: "u4/<subject_id>/r7", admin: true, warden: false },
-    AdminUserRoleRevoke => { ts: "adminUserRoleRevoke", readable: "api/admin/users/<subject_id>/roles/<role_name>", public: "u4/<subject_id>/r7/<role_name>", admin: true, warden: false },
-    WardenChallenge => { ts: "wardenChallenge", readable: "api/warden/challenge", public: "x0", admin: false, warden: true },
-    WardenAttest => { ts: "wardenAttest", readable: "api/warden/attest", public: "x0", admin: false, warden: true },
-    WardenVariantCatalog => { ts: "wardenVariantCatalog", readable: "api/warden/variant/catalog", public: "x0", admin: false, warden: true },
-    WardenVariantTicket => { ts: "wardenVariantTicket", readable: "api/warden/variant/ticket", public: "x0", admin: false, warden: true },
-    WardenVmProgramUnlock => { ts: "wardenVmProgramUnlock", readable: "api/warden/vm-program/unlock", public: "x0", admin: false, warden: true },
-    WardenVmProgramBundle => { ts: "wardenVmProgramBundle", readable: "api/warden/vm-program/bundle/<package>/<strategy>", public: "x0", admin: false, warden: true },
-    WardenEquivalenceReport => { ts: "wardenEquivalenceReport", readable: "api/warden/equivalence/report", public: "x0", admin: false, warden: true },
-    WardenRuntimeEvidence => { ts: "wardenRuntimeEvidence", readable: "api/warden/runtime/evidence", public: "x0", admin: false, warden: true },
-    AdminWardenUsersList => { ts: "adminWardenUsersList", readable: "api/admin/warden/users", public: "x0", admin: true, warden: true },
-    AdminWardenUserDetail => { ts: "adminWardenUserDetail", readable: "api/admin/warden/users/<subject_id>", public: "x0", admin: true, warden: true },
-    AdminWardenUserBlock => { ts: "adminWardenUserBlock", readable: "api/admin/warden/users/<subject_id>/block", public: "x0", admin: true, warden: true },
-    AdminWardenAccountBlock => { ts: "adminWardenAccountBlock", readable: "api/admin/warden/accounts/<subject_id>/block", public: "x0", admin: true, warden: true },
-    AdminWardenDeviceDetail => { ts: "adminWardenDeviceDetail", readable: "api/admin/warden/devices/<device_subject_id>", public: "x0", admin: true, warden: true },
-    AdminWardenDeviceBlock => { ts: "adminWardenDeviceBlock", readable: "api/admin/warden/devices/<device_subject_id>/block", public: "x0", admin: true, warden: true },
-    AdminWardenDeviceUnblock => { ts: "adminWardenDeviceUnblock", readable: "api/admin/warden/devices/<device_subject_id>/unblock", public: "x0", admin: true, warden: true },
-    AdminWardenDeviceUnblockRequest => { ts: "adminWardenDeviceUnblockRequest", readable: "api/admin/warden/devices/<device_subject_id>/unblock-request", public: "x0", admin: true, warden: true },
-    AdminWardenFlagResolve => { ts: "adminWardenFlagResolve", readable: "api/admin/warden/flags/<flag_id>/resolve", public: "x0", admin: true, warden: true },
-    AdminWardenArtifactsCollection => { ts: "adminWardenArtifactsCollection", readable: "api/admin/warden/artifacts", public: "x0", admin: true, warden: true },
-    AdminWardenArtifactDetail => { ts: "adminWardenArtifactDetail", readable: "api/admin/warden/artifacts/<artifact_id>", public: "x0", admin: true, warden: true },
+    Health => { ts: "health", readable: "api/health", public: "a7/r4", admin: false },
+    HealthLive => { ts: "healthLive", readable: "api/health/live", public: "a7/r4/l8", admin: false },
+    HealthReady => { ts: "healthReady", readable: "api/health/ready", public: "a7/r4/t3", admin: false },
+    Metrics => { ts: "metrics", readable: "api/metrics", public: "a7/m6", admin: false },
+    AccountRegister => { ts: "accountRegister", readable: "api/account/register", public: "c3/n9", admin: false },
+    AccountVerifyEmail => { ts: "accountVerifyEmail", readable: "api/account/verify-email", public: "c3/v4/k8", admin: false },
+    AccountLogin => { ts: "accountLogin", readable: "api/account/login", public: "c3/l2", admin: false },
+    AuthTicketIssue => { ts: "authTicketIssue", readable: "api/auth/ticket", public: "h6/q7", admin: false },
+    AuthTicketVerify => { ts: "authTicketVerify", readable: "api/auth/ticket/verify", public: "h6/t5", admin: false },
+    AuthTicketRevoke => { ts: "authTicketRevoke", readable: "api/auth/ticket/revoke", public: "h6/x4", admin: false },
+    AuthLogout => { ts: "authLogout", readable: "api/auth/logout", public: "h6/d1", admin: false },
+    ProfileMe => { ts: "profileMe", readable: "api/profile/me", public: "p8/s2", admin: false },
+    ProfileCapabilities => { ts: "profileCapabilities", readable: "api/profile/capabilities", public: "p8/c5", admin: false },
+    WardenWireRoutes => { ts: "wardenWireRoutes", readable: "api/profile/warden-wire-routes", public: "p8/w9", admin: false },
+    AdminUserRoleGrant => { ts: "adminUserRoleGrant", readable: "api/admin/users/<subject_id>/roles", public: "u4/<subject_id>/r7", admin: true },
+    AdminUserRoleRevoke => { ts: "adminUserRoleRevoke", readable: "api/admin/users/<subject_id>/roles/<role_name>", public: "u4/<subject_id>/r7/<role_name>", admin: true },
+    WardenChallenge => { ts: "wardenChallenge", readable: "api/warden/challenge", public: "x0", admin: false },
+    WardenAttest => { ts: "wardenAttest", readable: "api/warden/attest", public: "x0", admin: false },
+    WardenVariantCatalog => { ts: "wardenVariantCatalog", readable: "api/warden/variant/catalog", public: "x0", admin: false },
+    WardenVariantTicket => { ts: "wardenVariantTicket", readable: "api/warden/variant/ticket", public: "x0", admin: false },
+    WardenVmProgramUnlock => { ts: "wardenVmProgramUnlock", readable: "api/warden/vm-program/unlock", public: "x0", admin: false },
+    WardenVmProgramBundle => { ts: "wardenVmProgramBundle", readable: "api/warden/vm-program/bundle/<package>/<strategy>", public: "x0", admin: false },
+    WardenEquivalenceReport => { ts: "wardenEquivalenceReport", readable: "api/warden/equivalence/report", public: "x0", admin: false },
+    WardenRuntimeEvidence => { ts: "wardenRuntimeEvidence", readable: "api/warden/runtime/evidence", public: "x0", admin: false },
+    AdminWardenUsersList => { ts: "adminWardenUsersList", readable: "api/admin/warden/users", public: "x0", admin: true },
+    AdminWardenUserDetail => { ts: "adminWardenUserDetail", readable: "api/admin/warden/users/<subject_id>", public: "x0", admin: true },
+    AdminWardenUserBlock => { ts: "adminWardenUserBlock", readable: "api/admin/warden/users/<subject_id>/block", public: "x0", admin: true },
+    AdminWardenAccountBlock => { ts: "adminWardenAccountBlock", readable: "api/admin/warden/accounts/<subject_id>/block", public: "x0", admin: true },
+    AdminWardenDeviceDetail => { ts: "adminWardenDeviceDetail", readable: "api/admin/warden/devices/<device_subject_id>", public: "x0", admin: true },
+    AdminWardenDeviceBlock => { ts: "adminWardenDeviceBlock", readable: "api/admin/warden/devices/<device_subject_id>/block", public: "x0", admin: true },
+    AdminWardenDeviceUnblock => { ts: "adminWardenDeviceUnblock", readable: "api/admin/warden/devices/<device_subject_id>/unblock", public: "x0", admin: true },
+    AdminWardenDeviceUnblockRequest => { ts: "adminWardenDeviceUnblockRequest", readable: "api/admin/warden/devices/<device_subject_id>/unblock-request", public: "x0", admin: true },
+    AdminWardenFlagResolve => { ts: "adminWardenFlagResolve", readable: "api/admin/warden/flags/<flag_id>/resolve", public: "x0", admin: true },
+    AdminWardenArtifactsCollection => { ts: "adminWardenArtifactsCollection", readable: "api/admin/warden/artifacts", public: "x0", admin: true },
+    AdminWardenArtifactDetail => { ts: "adminWardenArtifactDetail", readable: "api/admin/warden/artifacts/<artifact_id>", public: "x0", admin: true },
 }
 
 #[handler]
@@ -243,15 +237,137 @@ impl WardenRouteNonceReplayCache {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct WardenRouteVariantCache {
+    roots: Mutex<WardenRouteCacheMap<WardenCachedRouteRoot>>,
+    manifests: Mutex<WardenRouteCacheMap<WardenAccountRouteManifest>>,
+}
+
+impl WardenRouteVariantCache {
+    fn root_or_insert_with(
+        &self,
+        key: WardenRouteCacheKey,
+        now: OffsetDateTime,
+        expires_at: OffsetDateTime,
+        derive: impl FnOnce() -> WardenCachedRouteRoot,
+    ) -> Result<WardenCachedRouteRoot, BackendError> {
+        let mut roots = self.roots.lock().map_err(|_| route_cache_unavailable())?;
+        roots.prune(now);
+        if let Some(cached) = roots.get(key, now) {
+            return Ok(cached);
+        }
+        let root = derive();
+        roots.insert(key, root, expires_at);
+        Ok(root)
+    }
+
+    fn manifest_or_insert_with(
+        &self,
+        key: WardenRouteCacheKey,
+        now: OffsetDateTime,
+        expires_at: OffsetDateTime,
+        derive: impl FnOnce() -> Result<WardenAccountRouteManifest, BackendError>,
+    ) -> Result<WardenAccountRouteManifest, BackendError> {
+        let mut manifests = self
+            .manifests
+            .lock()
+            .map_err(|_| route_cache_unavailable())?;
+        manifests.prune(now);
+        if let Some(cached) = manifests.get(key, now) {
+            return Ok(cached);
+        }
+        let manifest = derive()?;
+        manifests.insert(key, manifest.clone(), expires_at);
+        Ok(manifest)
+    }
+}
+
+#[derive(Debug)]
+struct WardenRouteCacheMap<T> {
+    entries: BTreeMap<WardenRouteCacheKey, WardenCachedValue<T>>,
+    order: VecDeque<WardenRouteCacheKey>,
+}
+
+impl<T> Default for WardenRouteCacheMap<T> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl<T: Clone> WardenRouteCacheMap<T> {
+    fn get(&mut self, key: WardenRouteCacheKey, now: OffsetDateTime) -> Option<T> {
+        let entry = self.entries.get(&key)?;
+        if entry.expires_at <= now {
+            return None;
+        }
+        let value = entry.value.clone();
+        self.touch(key);
+        Some(value)
+    }
+
+    fn insert(&mut self, key: WardenRouteCacheKey, value: T, expires_at: OffsetDateTime) {
+        if self.entries.contains_key(&key) {
+            self.touch(key);
+        } else {
+            self.order.push_back(key);
+        }
+        self.entries
+            .insert(key, WardenCachedValue { value, expires_at });
+        while self.entries.len() > WARDEN_ROUTE_VARIANT_CACHE_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn prune(&mut self, now: OffsetDateTime) {
+        self.entries.retain(|_, entry| entry.expires_at > now);
+        self.order.retain(|key| self.entries.contains_key(key));
+    }
+
+    fn touch(&mut self, key: WardenRouteCacheKey) {
+        self.order.retain(|candidate| *candidate != key);
+        self.order.push_back(key);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WardenCachedValue<T> {
+    value: T,
+    expires_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+struct WardenRouteCacheKey([u8; 32]);
+
+#[derive(Debug, Clone, Copy)]
+struct WardenCachedRouteRoot {
+    account_variant_root: WardenAccountVariantRoot,
+    account_route_family_digest: [u8; 32],
+}
+
 #[derive(Debug, Clone, Copy)]
 struct WardenRouteContext {
     package_digest: ProtectedPackageId,
     runtime_binary_digest: WardenRuntimeBinaryDigest,
     account_policy_scope_digest: AccountPolicyScopeDigest,
     hardware_subject_digest: PairwiseDeviceSubjectDigest,
+    account_variant_root: WardenAccountVariantRoot,
     account_route_family_digest: [u8; 32],
+    cache_key: WardenRouteCacheKey,
     date_bucket: WardenDateBucket,
     release_epoch: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WardenEndpointRuntimeContract {
+    logical_endpoint: WardenBackendApiEndpoint,
+    route: WireApiRoute,
+    params: &'static [&'static str],
 }
 
 #[derive(Debug, Clone)]
@@ -272,48 +388,14 @@ async fn warden_wire_route_map(
     let date_bucket = WardenDateBucket::daily_from_unix_seconds(unix_seconds(now)?);
     let not_before = now - WARDEN_ROUTE_MANIFEST_SKEW;
     let expires_at = now + WARDEN_ROUTE_MANIFEST_TTL;
-    let context = warden_route_context(state, actor, date_bucket).await?;
+    let context = warden_route_context(state, actor, date_bucket, now).await?;
+    let manifest_key = context.cache_key;
 
-    let endpoint_plans = ALL_WIRE_API_ROUTES
-        .iter()
-        .copied()
-        .filter(|route| is_warden_variant_route(*route))
-        .map(endpoint_plan_for_route)
-        .collect::<Vec<_>>();
-    let body_shape_plans = endpoint_plans
-        .iter()
-        .map(|plan| WardenAccountEndpointBodyShapePlan {
-            logical_endpoint: plan.logical_endpoint,
-            body_shape_plan: body_shape_plan_for_context(&context, *plan),
+    state
+        .warden_route_variant_cache
+        .manifest_or_insert_with(manifest_key, now, expires_at, || {
+            build_warden_route_manifest(state, actor, &context, not_before, expires_at)
         })
-        .collect::<Vec<_>>();
-
-    let mut manifest = WardenAccountRouteManifest {
-        schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
-        release_epoch: state.config.warden_route_variants.release_epoch,
-        seed_id: state.config.warden_route_variants.seed_id,
-        seed_version: state.config.warden_route_variants.seed_version,
-        date_bucket,
-        account_policy_scope_digest: context.account_policy_scope_digest,
-        hardware_subject_digest: context.hardware_subject_digest,
-        token_generation_epoch: actor.token_generation_epoch,
-        package_digest: context.package_digest,
-        runtime_binary_digest: context.runtime_binary_digest,
-        not_before_epoch_ms: unix_ms(not_before)?,
-        expires_at_epoch_ms: unix_ms(expires_at)?,
-        min_client_build_id: String::from(MIN_CLIENT_BUILD_ID),
-        account_route_family_digest: context.account_route_family_digest,
-        endpoint_plans,
-        body_shape_plans,
-        signature: WardenRouteManifestSignature {
-            schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
-            key_id: release_id(state.config.warden_route_variants.release_epoch),
-            algorithm: String::from(WARDEN_ROUTE_MANIFEST_SIGNATURE_ALGORITHM),
-            signature_digest: [0; 32],
-        },
-    };
-    manifest.signature = sign_warden_route_manifest(state, &manifest);
-    Ok(manifest)
 }
 
 async fn resolve_warden_wire_route(
@@ -326,18 +408,31 @@ async fn resolve_warden_wire_route(
     now: OffsetDateTime,
 ) -> Result<RouteResolution, BackendError> {
     let date_bucket = WardenDateBucket::daily_from_unix_seconds(unix_seconds(now)?);
-    let context = warden_route_context(state, actor, date_bucket).await?;
+    let context = warden_route_context(state, actor, date_bucket, now).await?;
+    ensure_active_release_epoch(state, &context)?;
     let nonce_expires_at = now + WARDEN_ROUTE_MANIFEST_TTL + WARDEN_ROUTE_MANIFEST_SKEW;
+    let manifest = state.warden_route_variant_cache.manifest_or_insert_with(
+        context.cache_key,
+        now,
+        now + WARDEN_ROUTE_MANIFEST_TTL,
+        || {
+            build_warden_route_manifest(
+                state,
+                actor,
+                &context,
+                now,
+                now + WARDEN_ROUTE_MANIFEST_TTL,
+            )
+        },
+    )?;
 
-    for route in ALL_WIRE_API_ROUTES
-        .iter()
-        .copied()
-        .filter(|route| is_warden_variant_route(*route))
-    {
-        if !method_allowed(route, method) {
+    for plan in manifest.endpoint_plans.iter().copied() {
+        let Some(contract) = warden_endpoint_contract(plan.logical_endpoint) else {
+            continue;
+        };
+        if !method_allowed(contract.route, method) {
             continue;
         }
-        let plan = endpoint_plan_for_route(route);
         let request_nonce = if plan.per_request_path_rotation {
             let Some(nonce) =
                 request_nonce_for_plan(headers, context.account_route_family_digest, plan)
@@ -351,14 +446,14 @@ async fn resolve_warden_wire_route(
         } else {
             ""
         };
-        let template = derive_route_template(&context, route, plan, request_nonce);
+        let template = derive_route_template(&context, contract, plan, request_nonce);
         if let Some(params) = match_route_template(path, &template) {
             validate_route_binding_shapes(&context, plan, request_nonce, query_pairs, headers)?;
             if plan.per_request_path_rotation {
                 let replay_key = route_nonce_replay_key(
                     state,
                     actor,
-                    route,
+                    plan.logical_endpoint,
                     request_nonce,
                     context.account_route_family_digest,
                 );
@@ -367,7 +462,7 @@ async fn resolve_warden_wire_route(
                     .insert_once(replay_key, now, nonce_expires_at)?;
             }
             return Ok(RouteResolution {
-                route,
+                route: contract.route,
                 params,
                 method: method.clone(),
                 context,
@@ -386,6 +481,7 @@ async fn warden_route_context(
     state: &AppState,
     actor: &AuthorizedBackendActor,
     date_bucket: WardenDateBucket,
+    now: OffsetDateTime,
 ) -> Result<WardenRouteContext, BackendError> {
     let package_digest = ProtectedPackageId::new(state.config.warden_route_variants.package_digest)
         .map_err(|_| BackendError::Crypto)?;
@@ -409,21 +505,91 @@ async fn warden_route_context(
         hardware_revocation_epoch: 0,
         route_purpose: WardenVariantPurpose::HttpRouteFamily,
     };
-    let root = derive_account_variant_root(state.config.warden_route_variants.global_seed, &input);
+    let cache_key = route_variant_cache_key(
+        state,
+        state.config.warden_route_variants.release_epoch,
+        date_bucket,
+        account_policy_scope_digest,
+        actor.token_generation_epoch,
+        hardware_subject_digest,
+        None,
+        "",
+    );
+    let cached_root = state.warden_route_variant_cache.root_or_insert_with(
+        cache_key,
+        now,
+        now + WARDEN_ROUTE_MANIFEST_TTL,
+        || {
+            let root =
+                derive_account_variant_root(state.config.warden_route_variants.global_seed, &input);
+            WardenCachedRouteRoot {
+                account_variant_root: root,
+                account_route_family_digest: derive_warden_account_route_family_digest(root),
+            }
+        },
+    )?;
     Ok(WardenRouteContext {
         package_digest,
         runtime_binary_digest,
         account_policy_scope_digest,
         hardware_subject_digest,
-        account_route_family_digest: derive_warden_account_route_family_digest(root),
+        account_variant_root: cached_root.account_variant_root,
+        account_route_family_digest: cached_root.account_route_family_digest,
+        cache_key,
         date_bucket,
         release_epoch: state.config.warden_route_variants.release_epoch,
     })
 }
 
+fn build_warden_route_manifest(
+    state: &AppState,
+    actor: &AuthorizedBackendActor,
+    context: &WardenRouteContext,
+    not_before: OffsetDateTime,
+    expires_at: OffsetDateTime,
+) -> Result<WardenAccountRouteManifest, BackendError> {
+    let endpoint_plans = warden_endpoint_contracts()
+        .map(|contract| endpoint_plan_for_contract(context, contract))
+        .collect::<Vec<_>>();
+    let body_shape_plans = endpoint_plans
+        .iter()
+        .map(|plan| WardenAccountEndpointBodyShapePlan {
+            logical_endpoint: plan.logical_endpoint,
+            body_shape_plan: body_shape_plan_for_context(context, *plan),
+        })
+        .collect::<Vec<_>>();
+
+    let mut manifest = WardenAccountRouteManifest {
+        schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
+        release_epoch: state.config.warden_route_variants.release_epoch,
+        seed_id: state.config.warden_route_variants.seed_id,
+        seed_version: state.config.warden_route_variants.seed_version,
+        date_bucket: context.date_bucket,
+        account_policy_scope_digest: context.account_policy_scope_digest,
+        hardware_subject_digest: context.hardware_subject_digest,
+        token_generation_epoch: actor.token_generation_epoch,
+        package_digest: context.package_digest,
+        runtime_binary_digest: context.runtime_binary_digest,
+        not_before_epoch_ms: unix_ms(not_before)?,
+        expires_at_epoch_ms: unix_ms(expires_at)?,
+        min_client_build_id: String::from(MIN_CLIENT_BUILD_ID),
+        account_route_family_digest: context.account_route_family_digest,
+        endpoint_plans,
+        body_shape_plans,
+        signature: WardenRouteManifestSignature {
+            schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
+            key_id: release_id(state.config.warden_route_variants.release_epoch),
+            algorithm: String::from(WARDEN_ROUTE_MANIFEST_SIGNATURE_ALGORITHM),
+            signature_digest: [0; 32],
+        },
+    };
+    manifest.signature = sign_warden_route_manifest(state, &manifest);
+    Ok(manifest)
+}
+
 fn derive_route_template(
     context: &WardenRouteContext,
-    route: WireApiRoute,
+    contract: WardenEndpointRuntimeContract,
     plan: WardenAccountEndpointPlan,
     request_nonce: &str,
 ) -> String {
@@ -436,23 +602,21 @@ fn derive_route_template(
             codec: plan.codec,
             body_shape_id: plan.body_shape_id,
         },
-        route_params(route),
+        contract.params,
     )
 }
 
-fn endpoint_plan_for_route(route: WireApiRoute) -> WardenAccountEndpointPlan {
-    let logical_endpoint = route_logical_endpoint(route);
-    let endpoint_id = logical_endpoint.discriminant();
-    WardenAccountEndpointPlan {
-        logical_endpoint,
-        route_shape_id: 1 + endpoint_id.wrapping_mul(37).wrapping_add(11) % 1024,
-        query_shape_id: 1 + endpoint_id.wrapping_mul(17).wrapping_add(3) % 256,
-        cookie_shape_id: 1 + endpoint_id.wrapping_mul(19).wrapping_add(5) % 256,
-        header_shape_id: 1 + endpoint_id.wrapping_mul(23).wrapping_add(7) % 256,
-        body_shape_id: route_body_shape_id(route),
-        codec: WardenBodyCodec::Json,
-        per_request_path_rotation: route_uses_per_request_path_rotation(route),
-    }
+fn endpoint_plan_for_contract(
+    context: &WardenRouteContext,
+    contract: WardenEndpointRuntimeContract,
+) -> WardenAccountEndpointPlan {
+    let mut plan = derive_warden_account_endpoint_plan(
+        context.account_variant_root,
+        context.account_route_family_digest,
+        contract.logical_endpoint,
+    );
+    plan.codec = WardenBodyCodec::Json;
+    plan
 }
 
 fn body_shape_plan_for_context(
@@ -469,37 +633,75 @@ fn body_shape_plan_for_context(
     })
 }
 
-fn route_logical_endpoint(route: WireApiRoute) -> WardenBackendApiEndpoint {
-    match route {
-        WireApiRoute::WardenChallenge => WardenBackendApiEndpoint::Challenge,
-        WireApiRoute::WardenAttest => WardenBackendApiEndpoint::Attestation,
-        WireApiRoute::WardenVariantCatalog => WardenBackendApiEndpoint::VariantCatalog,
-        WireApiRoute::WardenVariantTicket => WardenBackendApiEndpoint::VariantTicket,
-        WireApiRoute::WardenVmProgramUnlock => WardenBackendApiEndpoint::VmProgramUnlock,
-        WireApiRoute::WardenVmProgramBundle => WardenBackendApiEndpoint::VmProgramBundle,
-        WireApiRoute::WardenEquivalenceReport => WardenBackendApiEndpoint::EquivalenceReport,
-        WireApiRoute::WardenRuntimeEvidence => WardenBackendApiEndpoint::RuntimeEvidence,
-        WireApiRoute::AdminWardenUsersList => WardenBackendApiEndpoint::AdminWardenUsersList,
-        WireApiRoute::AdminWardenUserDetail => WardenBackendApiEndpoint::AdminWardenUserDetail,
-        WireApiRoute::AdminWardenUserBlock => WardenBackendApiEndpoint::AdminWardenUserBlock,
-        WireApiRoute::AdminWardenAccountBlock => WardenBackendApiEndpoint::AdminWardenAccountBlock,
-        WireApiRoute::AdminWardenDeviceDetail => WardenBackendApiEndpoint::AdminWardenDeviceDetail,
-        WireApiRoute::AdminWardenDeviceBlock => WardenBackendApiEndpoint::AdminWardenDeviceBlock,
-        WireApiRoute::AdminWardenDeviceUnblock => {
-            WardenBackendApiEndpoint::AdminWardenDeviceUnblock
+fn warden_endpoint_contracts() -> impl Iterator<Item = WardenEndpointRuntimeContract> {
+    WardenBackendApiEndpoint::ALL
+        .iter()
+        .copied()
+        .filter_map(warden_endpoint_contract)
+}
+
+fn warden_endpoint_contract(
+    logical_endpoint: WardenBackendApiEndpoint,
+) -> Option<WardenEndpointRuntimeContract> {
+    let (route, params) = match logical_endpoint {
+        WardenBackendApiEndpoint::Challenge => (WireApiRoute::WardenChallenge, &[][..]),
+        WardenBackendApiEndpoint::Attestation => (WireApiRoute::WardenAttest, &[][..]),
+        WardenBackendApiEndpoint::VariantCatalog => (WireApiRoute::WardenVariantCatalog, &[][..]),
+        WardenBackendApiEndpoint::VariantTicket => (WireApiRoute::WardenVariantTicket, &[][..]),
+        WardenBackendApiEndpoint::VmProgramUnlock => (WireApiRoute::WardenVmProgramUnlock, &[][..]),
+        WardenBackendApiEndpoint::VmProgramBundle => (
+            WireApiRoute::WardenVmProgramBundle,
+            &["package", "strategy"][..],
+        ),
+        WardenBackendApiEndpoint::EquivalenceReport => {
+            (WireApiRoute::WardenEquivalenceReport, &[][..])
         }
-        WireApiRoute::AdminWardenDeviceUnblockRequest => {
-            WardenBackendApiEndpoint::AdminWardenDeviceUnblockRequest
+        WardenBackendApiEndpoint::RuntimeEvidence => (WireApiRoute::WardenRuntimeEvidence, &[][..]),
+        WardenBackendApiEndpoint::AdminWardenUsersList => {
+            (WireApiRoute::AdminWardenUsersList, &[][..])
         }
-        WireApiRoute::AdminWardenFlagResolve => WardenBackendApiEndpoint::AdminWardenFlagResolve,
-        WireApiRoute::AdminWardenArtifactsCollection => {
-            WardenBackendApiEndpoint::AdminWardenArtifactsCollection
+        WardenBackendApiEndpoint::AdminWardenUserDetail => {
+            (WireApiRoute::AdminWardenUserDetail, &["subject_id"][..])
         }
-        WireApiRoute::AdminWardenArtifactDetail => {
-            WardenBackendApiEndpoint::AdminWardenArtifactDetail
+        WardenBackendApiEndpoint::AdminWardenUserBlock => {
+            (WireApiRoute::AdminWardenUserBlock, &["subject_id"][..])
         }
-        _ => WardenBackendApiEndpoint::RouteManifest,
-    }
+        WardenBackendApiEndpoint::AdminWardenAccountBlock => {
+            (WireApiRoute::AdminWardenAccountBlock, &["subject_id"][..])
+        }
+        WardenBackendApiEndpoint::AdminWardenDeviceDetail => (
+            WireApiRoute::AdminWardenDeviceDetail,
+            &["device_subject_id"][..],
+        ),
+        WardenBackendApiEndpoint::AdminWardenDeviceBlock => (
+            WireApiRoute::AdminWardenDeviceBlock,
+            &["device_subject_id"][..],
+        ),
+        WardenBackendApiEndpoint::AdminWardenDeviceUnblock => (
+            WireApiRoute::AdminWardenDeviceUnblock,
+            &["device_subject_id"][..],
+        ),
+        WardenBackendApiEndpoint::AdminWardenDeviceUnblockRequest => (
+            WireApiRoute::AdminWardenDeviceUnblockRequest,
+            &["device_subject_id"][..],
+        ),
+        WardenBackendApiEndpoint::AdminWardenFlagResolve => {
+            (WireApiRoute::AdminWardenFlagResolve, &["flag_id"][..])
+        }
+        WardenBackendApiEndpoint::AdminWardenArtifactsCollection => {
+            (WireApiRoute::AdminWardenArtifactsCollection, &[][..])
+        }
+        WardenBackendApiEndpoint::AdminWardenArtifactDetail => (
+            WireApiRoute::AdminWardenArtifactDetail,
+            &["artifact_id"][..],
+        ),
+        _ => return None,
+    };
+    Some(WardenEndpointRuntimeContract {
+        logical_endpoint,
+        route,
+        params,
+    })
 }
 
 fn request_nonce_for_plan(
@@ -713,7 +915,7 @@ fn parse_cookie_bindings(value: &str) -> BTreeMap<String, String> {
 fn route_nonce_replay_key(
     state: &AppState,
     actor: &AuthorizedBackendActor,
-    route: WireApiRoute,
+    logical_endpoint: WardenBackendApiEndpoint,
     request_nonce: &str,
     account_route_family_digest: [u8; 32],
 ) -> [u8; 32] {
@@ -721,7 +923,8 @@ fn route_nonce_replay_key(
     update_hash_part(&mut hasher, b"fun-backend:warden:route_nonce_replay:v1");
     update_hash_part(&mut hasher, actor.account_id.as_bytes());
     update_hash_part(&mut hasher, actor.subject_id.as_bytes());
-    update_hash_part(&mut hasher, route_ts_key(route).as_bytes());
+    update_hash_part(&mut hasher, logical_endpoint.as_str().as_bytes());
+    update_hash_u16(&mut hasher, logical_endpoint.discriminant());
     update_hash_part(&mut hasher, request_nonce.as_bytes());
     update_hash_part(&mut hasher, &account_route_family_digest);
     update_hash_u64(
@@ -1028,15 +1231,6 @@ async fn hardware_subject_digest(
     PairwiseDeviceSubjectDigest::new(digest).map_err(|_| BackendError::Crypto)
 }
 
-fn route_uses_per_request_path_rotation(route: WireApiRoute) -> bool {
-    matches!(
-        route,
-        WireApiRoute::WardenVariantTicket
-            | WireApiRoute::WardenVmProgramUnlock
-            | WireApiRoute::WardenVmProgramBundle
-    )
-}
-
 fn method_allowed(route: WireApiRoute, method: &Method) -> bool {
     matches!(
         (route, method),
@@ -1061,34 +1255,6 @@ fn method_allowed(route: WireApiRoute, method: &Method) -> bool {
             | (WireApiRoute::AdminWardenFlagResolve, &Method::POST)
             | (WireApiRoute::AdminWardenArtifactsCollection, &Method::POST)
     )
-}
-
-fn route_params(route: WireApiRoute) -> &'static [&'static str] {
-    match route {
-        WireApiRoute::WardenVmProgramBundle => &["package", "strategy"],
-        WireApiRoute::AdminWardenUserDetail
-        | WireApiRoute::AdminWardenUserBlock
-        | WireApiRoute::AdminWardenAccountBlock => &["subject_id"],
-        WireApiRoute::AdminWardenDeviceDetail
-        | WireApiRoute::AdminWardenDeviceBlock
-        | WireApiRoute::AdminWardenDeviceUnblock
-        | WireApiRoute::AdminWardenDeviceUnblockRequest => &["device_subject_id"],
-        WireApiRoute::AdminWardenFlagResolve => &["flag_id"],
-        WireApiRoute::AdminWardenArtifactDetail => &["artifact_id"],
-        _ => &[],
-    }
-}
-
-fn route_body_shape_id(route: WireApiRoute) -> u16 {
-    match route {
-        WireApiRoute::AdminWardenUsersList
-        | WireApiRoute::AdminWardenUserDetail
-        | WireApiRoute::AdminWardenDeviceDetail
-        | WireApiRoute::AdminWardenArtifactDetail
-        | WireApiRoute::WardenVmProgramBundle => BODY_SHAPE_QUERY,
-        WireApiRoute::AdminWardenArtifactsCollection => BODY_SHAPE_ARTIFACT_JSON,
-        _ => BODY_SHAPE_JSON,
-    }
 }
 
 #[must_use]
@@ -1167,6 +1333,56 @@ fn unknown_warden_route_variant() -> BackendError {
     )
 }
 
+fn route_cache_unavailable() -> BackendError {
+    BackendError::service_unavailable(
+        "warden_route_variant_cache_unavailable",
+        "Warden route validation is temporarily unavailable.",
+    )
+}
+
+fn ensure_active_release_epoch(
+    state: &AppState,
+    context: &WardenRouteContext,
+) -> Result<(), BackendError> {
+    if context.release_epoch != state.config.warden_route_variants.release_epoch {
+        return Err(BackendError::forbidden(
+            "warden_release_update_required",
+            "This Warden release is no longer active.",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_variant_cache_key(
+    state: &AppState,
+    release_epoch: u64,
+    date_bucket: WardenDateBucket,
+    account_policy_scope_digest: AccountPolicyScopeDigest,
+    token_generation_epoch: u64,
+    hardware_subject_digest: PairwiseDeviceSubjectDigest,
+    logical_endpoint: Option<WardenBackendApiEndpoint>,
+    request_nonce: &str,
+) -> WardenRouteCacheKey {
+    let mut hasher = blake3::Hasher::new_keyed(&state.config.warden_route_variants.global_seed);
+    update_hash_part(&mut hasher, b"fun-backend:warden:route_variant_cache:v1");
+    update_hash_u64(&mut hasher, release_epoch);
+    update_hash_u32(&mut hasher, date_bucket.utc_day);
+    update_hash_u16(&mut hasher, date_bucket.bucket_kind.discriminant());
+    update_hash_part(&mut hasher, &account_policy_scope_digest.as_bytes());
+    update_hash_u64(&mut hasher, token_generation_epoch);
+    update_hash_part(&mut hasher, &hardware_subject_digest.as_bytes());
+    match logical_endpoint {
+        Some(endpoint) => {
+            update_hash_part(&mut hasher, endpoint.as_str().as_bytes());
+            update_hash_u16(&mut hasher, endpoint.discriminant());
+        }
+        None => update_hash_part(&mut hasher, b"route_family"),
+    }
+    update_hash_part(&mut hasher, request_nonce.as_bytes());
+    WardenRouteCacheKey(*hasher.finalize().as_bytes())
+}
+
 fn release_id(release_epoch: u64) -> String {
     let mut value = String::from("r");
     value.push_str(&release_epoch.to_string());
@@ -1215,16 +1431,17 @@ mod tests {
     use super::{
         RouteResolution, WardenRouteContext, WardenRouteNonceReplayCache, WireApiRoute,
         body_shape_plan_for_context, decode_warden_body_variant_payload, derive_route_template,
-        endpoint_plan_for_route, is_admin_route, is_admin_wire_path, is_warden_variant_route,
-        match_route_template, method_allowed, public_path, readable_path, route_ts_key,
-        validate_route_binding_shapes,
+        endpoint_plan_for_contract, is_admin_route, is_admin_wire_path, match_route_template,
+        method_allowed, public_path, readable_path, route_ts_key, validate_route_binding_shapes,
+        warden_endpoint_contract, warden_endpoint_contracts,
     };
     use fun_warden_core::{
         AccountPolicyScopeDigest, PairwiseDeviceSubjectDigest, ProtectedPackageId,
-        WARDEN_ACCOUNT_BODY_SHAPE_SCHEMA_VERSION, WardenCanonicalBody, WardenDateBucket,
-        WardenDateBucketKind, WardenHttpRouteBindingInput, WardenRuntimeBinaryDigest,
-        derive_warden_body_shape_digest, derive_warden_http_route_bindings,
-        encode_warden_json_body_variant,
+        WARDEN_ACCOUNT_BODY_SHAPE_SCHEMA_VERSION, WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
+        WardenBackendApiEndpoint, WardenCanonicalBody, WardenDateBucket, WardenDateBucketKind,
+        WardenHttpRouteBindingInput, WardenRuntimeBinaryDigest, WardenVariantPurpose,
+        derive_account_variant_root, derive_warden_body_shape_digest,
+        derive_warden_http_route_bindings, encode_warden_json_body_variant,
     };
     use salvo::http::Method;
     use time::{Duration, OffsetDateTime};
@@ -1234,15 +1451,53 @@ mod tests {
     }
 
     fn context(family: [u8; 32]) -> WardenRouteContext {
+        let package_digest = ProtectedPackageId::new(bytes(1)).expect("package");
+        let runtime_binary_digest = WardenRuntimeBinaryDigest::new(bytes(2)).expect("runtime");
+        let account_policy_scope_digest = AccountPolicyScopeDigest::new(bytes(3)).expect("policy");
+        let hardware_subject_digest = PairwiseDeviceSubjectDigest::new(bytes(4)).expect("hardware");
+        let date_bucket = WardenDateBucket::new(19_847, WardenDateBucketKind::Daily);
+        let root = derive_account_variant_root(
+            bytes(9),
+            &fun_warden_core::WardenAccountVariantInput {
+                schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
+                seed_id: 1,
+                seed_version: 1,
+                release_epoch: 17,
+                date_bucket,
+                package_digest,
+                runtime_binary_digest,
+                account_policy_scope_digest,
+                token_binding_digest: bytes(5),
+                token_generation_epoch: 19,
+                hardware_subject_digest,
+                hardware_revocation_epoch: 0,
+                route_purpose: WardenVariantPurpose::HttpRouteFamily,
+            },
+        );
         WardenRouteContext {
-            package_digest: ProtectedPackageId::new(bytes(1)).expect("package"),
-            runtime_binary_digest: WardenRuntimeBinaryDigest::new(bytes(2)).expect("runtime"),
-            account_policy_scope_digest: AccountPolicyScopeDigest::new(bytes(3)).expect("policy"),
-            hardware_subject_digest: PairwiseDeviceSubjectDigest::new(bytes(4)).expect("hardware"),
+            package_digest,
+            runtime_binary_digest,
+            account_policy_scope_digest,
+            hardware_subject_digest,
+            account_variant_root: root,
             account_route_family_digest: family,
-            date_bucket: WardenDateBucket::new(19_847, WardenDateBucketKind::Daily),
+            cache_key: super::WardenRouteCacheKey(bytes(6)),
+            date_bucket,
             release_epoch: 17,
         }
+    }
+
+    fn contract(route: WireApiRoute) -> super::WardenEndpointRuntimeContract {
+        warden_endpoint_contracts()
+            .find(|contract| contract.route == route)
+            .expect("route contract")
+    }
+
+    fn endpoint_plan_for_route(
+        context: &WardenRouteContext,
+        route: WireApiRoute,
+    ) -> fun_warden_core::WardenAccountEndpointPlan {
+        endpoint_plan_for_contract(context, contract(route))
     }
 
     fn binding_headers(
@@ -1287,21 +1542,21 @@ mod tests {
 
     #[test]
     fn warden_routes_have_no_static_public_catalog_paths() {
-        for route in super::ALL_WIRE_API_ROUTES
-            .iter()
-            .copied()
-            .filter(|route| is_warden_variant_route(*route))
-        {
-            assert_eq!(public_path(route), "x0");
+        for contract in warden_endpoint_contracts() {
+            assert_eq!(public_path(contract.route), "x0");
         }
     }
 
     #[test]
     fn route_template_derivation_is_account_seeded_and_captures_params() {
         let route = WireApiRoute::AdminWardenUserDetail;
-        let plan = endpoint_plan_for_route(route);
-        let baseline = derive_route_template(&context(bytes(1)), route, plan, "");
-        let changed = derive_route_template(&context(bytes(3)), route, plan, "");
+        let route_context = context(bytes(1));
+        let changed_context = context(bytes(3));
+        let contract = contract(route);
+        let plan = endpoint_plan_for_route(&route_context, route);
+        let changed_plan = endpoint_plan_for_route(&changed_context, route);
+        let baseline = derive_route_template(&route_context, contract, plan, "");
+        let changed = derive_route_template(&changed_context, contract, changed_plan, "");
         assert_ne!(baseline, changed);
 
         let actual = baseline.replace("<subject_id>", "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa");
@@ -1315,23 +1570,24 @@ mod tests {
     #[test]
     fn high_risk_routes_rotate_per_request_nonce() {
         let route = WireApiRoute::WardenVariantTicket;
-        let plan = endpoint_plan_for_route(route);
+        let context = context(bytes(1));
+        let contract = contract(route);
+        let plan = endpoint_plan_for_route(&context, route);
         assert!(plan.per_request_path_rotation);
 
-        let nonce_a =
-            derive_route_template(&context(bytes(1)), route, plan, "nonce_AAAAAAAAAAAAAAAA");
-        let nonce_b =
-            derive_route_template(&context(bytes(1)), route, plan, "nonce_BBBBBBBBBBBBBBBB");
+        let nonce_a = derive_route_template(&context, contract, plan, "nonce_AAAAAAAAAAAAAAAA");
+        let nonce_b = derive_route_template(&context, contract, plan, "nonce_BBBBBBBBBBBBBBBB");
         assert_ne!(nonce_a, nonce_b);
         assert!(
-            !endpoint_plan_for_route(WireApiRoute::AdminWardenUsersList).per_request_path_rotation
+            !endpoint_plan_for_route(&context, WireApiRoute::AdminWardenUsersList)
+                .per_request_path_rotation
         );
     }
 
     #[test]
     fn route_binding_shapes_accept_expected_query_headers_and_cookie_envelope() {
         let context = context(bytes(1));
-        let plan = endpoint_plan_for_route(WireApiRoute::AdminWardenUsersList);
+        let plan = endpoint_plan_for_route(&context, WireApiRoute::AdminWardenUsersList);
         let (query, headers) = binding_headers(&context, plan, "", 7, true);
 
         validate_route_binding_shapes(&context, plan, "", &query, &headers)
@@ -1341,7 +1597,7 @@ mod tests {
     #[test]
     fn route_binding_shapes_accept_cookie_header_for_non_browser_client() {
         let context = context(bytes(1));
-        let plan = endpoint_plan_for_route(WireApiRoute::AdminWardenUsersList);
+        let plan = endpoint_plan_for_route(&context, WireApiRoute::AdminWardenUsersList);
         let (query, headers) = binding_headers(&context, plan, "", 8, false);
 
         validate_route_binding_shapes(&context, plan, "", &query, &headers)
@@ -1351,7 +1607,7 @@ mod tests {
     #[test]
     fn route_binding_shapes_reject_missing_or_reordered_query_bindings() {
         let context = context(bytes(1));
-        let plan = endpoint_plan_for_route(WireApiRoute::AdminWardenUsersList);
+        let plan = endpoint_plan_for_route(&context, WireApiRoute::AdminWardenUsersList);
         let (mut query, headers) = binding_headers(&context, plan, "", 9, true);
 
         let mut missing = query.clone();
@@ -1367,7 +1623,7 @@ mod tests {
         let context = context(bytes(1));
         let mut stale_context = context;
         stale_context.date_bucket = WardenDateBucket::new(19_846, WardenDateBucketKind::Daily);
-        let plan = endpoint_plan_for_route(WireApiRoute::AdminWardenUsersList);
+        let plan = endpoint_plan_for_route(&context, WireApiRoute::AdminWardenUsersList);
         let (query, headers) = binding_headers(&stale_context, plan, "", 10, true);
 
         assert!(validate_route_binding_shapes(&context, plan, "", &query, &headers).is_err());
@@ -1397,13 +1653,40 @@ mod tests {
     }
 
     #[test]
+    fn route_variant_cache_evicts_least_recently_used_entry() {
+        fn cache_key(index: u64) -> super::WardenRouteCacheKey {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&index.to_le_bytes());
+            super::WardenRouteCacheKey(key)
+        }
+
+        let mut cache = super::WardenRouteCacheMap::default();
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::seconds(10);
+        let expires_at = now + Duration::minutes(10);
+
+        for index in 0..super::WARDEN_ROUTE_VARIANT_CACHE_CAPACITY {
+            cache.insert(cache_key(index as u64), index, expires_at);
+        }
+
+        assert_eq!(cache.get(cache_key(0), now), Some(0));
+        cache.insert(cache_key(999), 999, expires_at);
+
+        assert_eq!(cache.get(cache_key(0), now), Some(0));
+        assert_eq!(cache.get(cache_key(1), now), None);
+        assert_eq!(cache.get(cache_key(999), now), Some(999));
+    }
+
+    #[test]
     fn route_metadata_matches_policy_boundaries() {
         assert!(is_admin_route(WireApiRoute::AdminUserRoleGrant));
         assert!(is_admin_route(WireApiRoute::AdminWardenArtifactsCollection));
         assert!(!is_admin_route(WireApiRoute::WardenChallenge));
-        assert!(is_warden_variant_route(WireApiRoute::WardenChallenge));
-        assert!(!is_warden_variant_route(WireApiRoute::AccountLogin));
-        assert!(!is_warden_variant_route(WireApiRoute::WardenWireRoutes));
+        assert_eq!(
+            warden_endpoint_contract(WardenBackendApiEndpoint::Challenge)
+                .map(|contract| contract.route),
+            Some(WireApiRoute::WardenChallenge)
+        );
+        assert!(warden_endpoint_contract(WardenBackendApiEndpoint::RouteManifest).is_none());
         assert!(method_allowed(
             WireApiRoute::AdminWardenUsersList,
             &Method::GET
@@ -1432,12 +1715,8 @@ mod tests {
     #[test]
     fn body_shape_manifest_plan_exists_for_every_warden_endpoint() {
         let context = context(bytes(1));
-        for route in super::ALL_WIRE_API_ROUTES
-            .iter()
-            .copied()
-            .filter(|route| is_warden_variant_route(*route))
-        {
-            let plan = endpoint_plan_for_route(route);
+        for contract in warden_endpoint_contracts() {
+            let plan = endpoint_plan_for_contract(&context, contract);
             let body_plan = body_shape_plan_for_context(&context, plan);
             assert_eq!(body_plan.body_shape_id, plan.body_shape_id);
             assert_eq!(body_plan.codec, plan.codec);
@@ -1450,7 +1729,7 @@ mod tests {
     fn body_variant_decoder_installs_canonical_logical_json_payload() {
         let context = context(bytes(1));
         let route = WireApiRoute::AdminWardenDeviceBlock;
-        let plan = endpoint_plan_for_route(route);
+        let plan = endpoint_plan_for_route(&context, route);
         let body_shape_plan = body_shape_plan_for_context(&context, plan);
         let canonical_payload =
             br#"{"reason_class":"manual_review","confirmation":"block_device_subject"}"#.to_vec();
@@ -1489,7 +1768,7 @@ mod tests {
     fn body_variant_decoder_rejects_stale_release_epoch() {
         let context = context(bytes(1));
         let route = WireApiRoute::AdminWardenDeviceBlock;
-        let plan = endpoint_plan_for_route(route);
+        let plan = endpoint_plan_for_route(&context, route);
         let body_shape_plan = body_shape_plan_for_context(&context, plan);
         let canonical = WardenCanonicalBody {
             schema_version: WARDEN_ACCOUNT_BODY_SHAPE_SCHEMA_VERSION,

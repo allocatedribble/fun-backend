@@ -48,6 +48,13 @@ k6 helpers fetch the same manifest during setup. These variants change routing
 shape only; authorization, capability, token, and response-schema checks remain
 the security boundary.
 
+Protected Warden production routes are handled by the catch-all wire dispatcher
+instead of framework-level Warden route registrations. The dispatcher derives
+and caches only short-lived route roots and manifests keyed by release epoch,
+date bucket, account policy scope, token generation epoch, hardware subject,
+and optional endpoint or request nonce context. Per-request paths are recomputed
+for validation rather than stored as a shared table.
+
 Protected Warden POST bodies are also manifest-derived. The manifest includes a
 per-endpoint body-shape plan with account/date/release/endpoint-specific field
 name seeds, fragment wrapper families, proof slot placement, and descriptor

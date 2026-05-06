@@ -85,6 +85,12 @@ hardening acceptance matrix lives in
   requires the `developer` account role. Variant ticket, VM program bundle, and
   VM program unlock paths also bind a fresh per-request nonce carried in a
   derived header and rejected on replay.
+- Protected Warden production traffic enters through the catch-all wire
+  dispatcher, not static Warden route registrations. The dispatcher authenticates
+  the actor, builds a compact route-variant cache key from release/date/policy/
+  token/hardware context, serves or derives the route root and manifest on
+  demand, validates path/query/header/cookie/body shape material, rejects nonce
+  replay, and only then dispatches to the readable logical endpoint handler.
 - Readable semantic aliases are disabled by default. `FUN_BACKEND_ENABLE_READABLE_API_ROUTES=true`
   is accepted only with `FUN_BACKEND_DEV_MODE=true`, loopback bind, and loopback
   public base URL; unsafe combinations fail startup.
