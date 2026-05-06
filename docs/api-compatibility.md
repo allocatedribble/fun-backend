@@ -55,6 +55,18 @@ date bucket, account policy scope, token generation epoch, hardware subject,
 and optional endpoint or request nonce context. Per-request paths are recomputed
 for validation rather than stored as a shared table.
 
+Opaque Warden route shapes are not an authorization boundary. Every protected
+request must still validate the account bearer token before route dispatch, the
+route manifest and release policy before shape acceptance, replay nonce reuse
+before handler execution, the canonical request digest before parsing logical
+payloads, Warden tickets and precise capabilities where the logical endpoint
+requires them, hardware proof where required, package/runtime/VM ABI binding for
+variant material, signed variant catalogs, and sealed VM program gates for
+protected bytecode. Redacted diagnostics may include classes and short digest
+prefixes only; logs must not include raw tokens, raw hardware IDs, raw global
+seeds, account variant roots, raw route seeds, server unlock shares, device
+proof shares, full route-family digests, or full hardware-subject digests.
+
 Manifest bootstrap is part of the authenticated account/launcher channel. The
 hosted client sends `x-fun-warden-client-build` when requesting the manifest.
 If the build ID is missing or stale, the backend returns `update_required` and

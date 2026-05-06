@@ -53,6 +53,17 @@ protected mode continues. Keep
 during a reviewed rollback window; enabling it permits previous package/runtime
 or backend-policy code variant material temporarily.
 
+Opaque routes do not replace authentication. The dispatcher must authenticate
+the account bearer token before resolving a protected Warden route, and logical
+handlers must continue enforcing Warden tickets, exact capabilities, hardware
+proof where required, package/runtime/VM ABI binding, signed variant catalogs,
+sealed-program gates, replay protection, and canonical request digest
+validation. Public diagnostics and incident notes may use failure classes and
+short digest prefixes only. Never paste raw tokens, raw hardware IDs, raw
+global seeds, account variant roots, raw route seeds, server unlock shares,
+device proof shares, full route-family digests, or full hardware-subject
+digests into logs, tickets, chat, or support notes.
+
 Protected Warden POST bodies are not plain public API JSON. The manifest carries
 per-account body-shape plans; clients derive field names, fragment wrappers, and
 proof/commitment slot placement from those plans, and the backend canonicalizes
@@ -60,6 +71,54 @@ the opaque envelope before normal handler parsing. Operators should inspect
 handler-level logical request fields in audited tools, not captured wire
 envelopes. The same manifest binds MessagePack slot plans and signed dynamic
 protobuf descriptor commitments for clients that use those codecs.
+
+## Route Seed, Token, And Hardware Compromise
+
+Use the smallest invalidation scope that fully removes the compromised material.
+Every action below should be recorded with incident owner, reviewer, deployment
+ID, affected release epoch, UTC window, and request IDs. Do not copy raw
+compromised material into the record; store only secret-manager object IDs,
+classes, and short prefixes when needed.
+
+Global Warden route seed compromise:
+
+1. Generate a new `FUN_BACKEND_WARDEN_VARIANT_SEED_BASE64` in the secret
+   manager.
+2. Increment `FUN_BACKEND_WARDEN_VARIANT_SEED_VERSION` and, if the seed source
+   record changed, `FUN_BACKEND_WARDEN_VARIANT_SEED_ID`.
+3. Bump `FUN_BACKEND_WARDEN_ROUTE_RELEASE_EPOCH` and
+   `FUN_BACKEND_WARDEN_ROUTE_RELEASE_SALT_BASE64`.
+4. Bump `FUN_BACKEND_WARDEN_CLIENT_BUILD_ID` and force a client update if any
+   derivation seed or derivation policy was shipped in a client build.
+5. Set `FUN_BACKEND_WARDEN_MIN_SEED_VERSION` and
+   `FUN_BACKEND_WARDEN_MIN_RELEASE_EPOCH` to reject old manifests immediately.
+6. Raise `FUN_BACKEND_WARDEN_MIN_TOKEN_GENERATION_EPOCH` if tokens that could
+   derive old route material were exposed during the incident window.
+7. Deploy, confirm stale routes receive `update_required`, and confirm no new
+   route manifests are issued below the new seed and release floors.
+
+Account token compromise:
+
+1. Revoke the affected session and active auth tickets.
+2. Rotate the account token generation epoch through the account/session
+   authority, or raise `FUN_BACKEND_WARDEN_MIN_TOKEN_GENERATION_EPOCH` if the
+   incident scope is broad.
+3. Require re-authentication before issuing a new route manifest, variant
+   ticket, or unlock material.
+4. Confirm old route requests receive `update_required` or authentication
+   failure and do not reach logical endpoint handling.
+
+Hardware subject compromise or revocation:
+
+1. Mark the pairwise Warden device subject revoked through the Warden admin
+   path, or raise `FUN_BACKEND_WARDEN_MIN_HARDWARE_REVOCATION_EPOCH` for a
+   broad hardware epoch incident.
+2. Revoke active tickets and sessions tied to the subject when policy requires
+   containment.
+3. Confirm route manifests and code variants bound to the old hardware
+   revocation epoch receive `update_required` or Warden policy denial.
+4. Require fresh challenge/attestation before returning policy, variant
+   catalog, variant ticket, VM bundle, or VM unlock material.
 
 ## Emergency Process Placeholder
 

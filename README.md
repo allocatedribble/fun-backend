@@ -91,6 +91,10 @@ hardening acceptance matrix lives in
   token/hardware context, serves or derives the route root and manifest on
   demand, validates path/query/header/cookie/body shape material, rejects nonce
   replay, and only then dispatches to the readable logical endpoint handler.
+  Opaque route shapes are not an authorization substitute: logical handlers
+  still enforce account tokens, Warden tickets and capabilities, package/runtime
+  binding, signed variant catalogs, sealed-program gates, hardware proof where
+  required, canonical request digests, and replay protection.
 - The hosted client requests the Warden route manifest only after account
   authentication and sends its current Warden build ID. Stale or missing build
   IDs receive `update_required`, no new manifest, and no protected Warden

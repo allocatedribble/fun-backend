@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, VecDeque},
+    fmt,
     sync::Mutex,
 };
 
@@ -232,7 +233,7 @@ pub async fn dispatch_warden_wire_route(
 
 pub type WardenWireRouteMapResponse = WardenAccountRouteManifest;
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct WardenRouteNonceReplayCache {
     seen: Mutex<BTreeMap<[u8; 32], OffsetDateTime>>,
 }
@@ -262,7 +263,17 @@ impl WardenRouteNonceReplayCache {
     }
 }
 
-#[derive(Debug, Default)]
+impl fmt::Debug for WardenRouteNonceReplayCache {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let seen_count = self.seen.try_lock().map(|seen| seen.len()).ok();
+        formatter
+            .debug_struct("WardenRouteNonceReplayCache")
+            .field("seen_count", &seen_count)
+            .finish()
+    }
+}
+
+#[derive(Default)]
 pub struct WardenRouteVariantCache {
     roots: Mutex<WardenRouteCacheMap<WardenCachedRouteRoot>>,
     manifests: Mutex<WardenRouteCacheMap<WardenAccountRouteManifest>>,
@@ -307,10 +318,19 @@ impl WardenRouteVariantCache {
     }
 }
 
-#[derive(Debug)]
 struct WardenRouteCacheMap<T> {
     entries: BTreeMap<WardenRouteCacheKey, WardenCachedValue<T>>,
     order: VecDeque<WardenRouteCacheKey>,
+}
+
+impl<T> fmt::Debug for WardenRouteCacheMap<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WardenRouteCacheMap")
+            .field("entry_count", &self.entries.len())
+            .field("order_count", &self.order.len())
+            .finish()
+    }
 }
 
 impl<T> Default for WardenRouteCacheMap<T> {
@@ -366,16 +386,54 @@ struct WardenCachedValue<T> {
     expires_at: OffsetDateTime,
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+impl fmt::Debug for WardenRouteVariantCache {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let root_count = self.roots.try_lock().map(|roots| roots.entries.len()).ok();
+        let manifest_count = self
+            .manifests
+            .try_lock()
+            .map(|manifests| manifests.entries.len())
+            .ok();
+        formatter
+            .debug_struct("WardenRouteVariantCache")
+            .field("root_count", &root_count)
+            .field("manifest_count", &manifest_count)
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 struct WardenRouteCacheKey([u8; 32]);
 
-#[derive(Debug, Clone, Copy)]
+impl fmt::Debug for WardenRouteCacheKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WardenRouteCacheKey")
+            .field("digest_prefix", &warden::digest_prefix(&self.0))
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy)]
 struct WardenCachedRouteRoot {
     account_variant_root: WardenAccountVariantRoot,
     account_route_family_digest: [u8; 32],
 }
 
-#[derive(Debug, Clone, Copy)]
+impl fmt::Debug for WardenCachedRouteRoot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WardenCachedRouteRoot")
+            .field("account_variant_root", &self.account_variant_root)
+            .field(
+                "account_route_family_digest_prefix",
+                &warden::digest_prefix(&self.account_route_family_digest),
+            )
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy)]
 struct WardenRouteContext {
     package_digest: ProtectedPackageId,
     runtime_binary_digest: WardenRuntimeBinaryDigest,
@@ -391,6 +449,49 @@ struct WardenRouteContext {
     codec_set_epoch: u64,
     body_shape_set_epoch: u64,
     backend_route_policy_epoch: u64,
+}
+
+impl fmt::Debug for WardenRouteContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WardenRouteContext")
+            .field(
+                "package_digest_prefix",
+                &warden::digest_prefix(&self.package_digest.as_bytes()),
+            )
+            .field(
+                "runtime_binary_digest_prefix",
+                &warden::digest_prefix(&self.runtime_binary_digest.as_bytes()),
+            )
+            .field(
+                "account_policy_scope_digest_prefix",
+                &warden::digest_prefix(&self.account_policy_scope_digest.as_bytes()),
+            )
+            .field(
+                "hardware_subject_digest_prefix",
+                &warden::digest_prefix(&self.hardware_subject_digest.as_bytes()),
+            )
+            .field("hardware_revocation_epoch", &self.hardware_revocation_epoch)
+            .field("account_variant_root", &self.account_variant_root)
+            .field(
+                "account_route_family_digest_prefix",
+                &warden::digest_prefix(&self.account_route_family_digest),
+            )
+            .field("cache_key", &self.cache_key)
+            .field("date_bucket", &self.date_bucket)
+            .field("release_epoch", &self.release_epoch)
+            .field(
+                "release_salt_digest_prefix",
+                &warden::digest_prefix(&self.release_salt_digest),
+            )
+            .field("codec_set_epoch", &self.codec_set_epoch)
+            .field("body_shape_set_epoch", &self.body_shape_set_epoch)
+            .field(
+                "backend_route_policy_epoch",
+                &self.backend_route_policy_epoch,
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1838,6 +1939,70 @@ mod tests {
                 now + Duration::minutes(20),
             )
             .expect("expired nonce entry should be pruned before reuse");
+    }
+
+    #[test]
+    fn nonce_replay_cache_debug_redacts_nonce_keys() {
+        let cache = WardenRouteNonceReplayCache::default();
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::seconds(10);
+        let key = bytes(9);
+
+        cache
+            .insert_once(key, now, now + Duration::minutes(10))
+            .expect("first nonce use should insert");
+
+        let debug = format!("{cache:?}");
+        assert!(debug.contains("seen_count"));
+        assert!(!debug.contains(&format!("{key:?}")));
+        assert!(!debug.contains(&crate::warden::encode_hex(&key)));
+    }
+
+    #[test]
+    fn route_context_debug_redacts_derivation_material() {
+        let context = context(bytes(42));
+        let family_hex = crate::warden::encode_hex(&context.account_route_family_digest);
+        let hardware_hex = crate::warden::encode_hex(&context.hardware_subject_digest.as_bytes());
+        let root_raw_debug = format!("{:?}", context.account_variant_root.as_bytes());
+
+        let debug = format!("{context:?}");
+
+        assert!(debug.contains("account_route_family_digest_prefix"));
+        assert!(debug.contains(&crate::warden::digest_prefix(
+            &context.account_route_family_digest
+        )));
+        assert!(debug.contains("hardware_subject_digest_prefix"));
+        assert!(debug.contains("<redacted:account_variant_root>"));
+        assert!(!debug.contains(&family_hex));
+        assert!(!debug.contains(&hardware_hex));
+        assert!(!debug.contains(&root_raw_debug));
+    }
+
+    #[test]
+    fn route_variant_cache_debug_reports_counts_only() {
+        let cache = super::WardenRouteVariantCache::default();
+        let context = context(bytes(42));
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::seconds(10);
+        let expires_at = now + Duration::minutes(10);
+
+        cache
+            .root_or_insert_with(
+                super::WardenRouteCacheKey(bytes(6)),
+                now,
+                expires_at,
+                || super::WardenCachedRouteRoot {
+                    account_variant_root: context.account_variant_root,
+                    account_route_family_digest: context.account_route_family_digest,
+                },
+            )
+            .expect("cache insert");
+
+        let debug = format!("{cache:?}");
+        assert!(debug.contains("root_count"));
+        assert!(debug.contains("1"));
+        assert!(!debug.contains(&crate::warden::encode_hex(
+            &context.account_route_family_digest
+        )));
+        assert!(!debug.contains(&format!("{:?}", context.account_variant_root.as_bytes())));
     }
 
     #[test]

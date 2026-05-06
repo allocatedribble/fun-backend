@@ -71,13 +71,52 @@ const FORBIDDEN_PUBLIC_DIAGNOSTIC_FIELDS: &[&str] = &[
     "ip_address",
 ];
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct WardenVariantServiceState {
     equivalence: RwLock<BTreeMap<EquivalenceKey, StoredEquivalenceCertification>>,
     catalogs: RwLock<BTreeMap<[u8; 32], StoredVariantCatalog>>,
     bundles: RwLock<BTreeMap<BundleKey, StoredVmProgramBundle>>,
     unlock_material: RwLock<BTreeMap<String, WardenIssuedVmProgramUnlockMaterial>>,
     runtime_evidence_count: RwLock<u64>,
+}
+
+impl fmt::Debug for WardenVariantServiceState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let equivalence_count = self
+            .equivalence
+            .try_read()
+            .map(|equivalence| equivalence.len())
+            .unwrap_or_default();
+        let catalog_count = self
+            .catalogs
+            .try_read()
+            .map(|catalogs| catalogs.len())
+            .unwrap_or_default();
+        let bundle_count = self
+            .bundles
+            .try_read()
+            .map(|bundles| bundles.len())
+            .unwrap_or_default();
+        let unlock_material_count = self
+            .unlock_material
+            .try_read()
+            .map(|unlock_material| unlock_material.len())
+            .unwrap_or_default();
+        let runtime_evidence_count = self
+            .runtime_evidence_count
+            .try_read()
+            .map(|count| *count)
+            .unwrap_or_default();
+
+        formatter
+            .debug_struct("WardenVariantServiceState")
+            .field("equivalence_count", &equivalence_count)
+            .field("catalog_count", &catalog_count)
+            .field("bundle_count", &bundle_count)
+            .field("unlock_material_count", &unlock_material_count)
+            .field("runtime_evidence_count", &runtime_evidence_count)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
@@ -2406,6 +2445,23 @@ mod tests {
             &config,
             config.backend_route_policy_epoch + 1
         ));
+    }
+
+    #[tokio::test]
+    async fn variant_service_state_debug_reports_counts_only() {
+        let service = WardenVariantServiceState::default();
+        let strategy_digest = [5; 32];
+        let function_id = ProtectedFunctionId::new(17).expect("function");
+        let entry = stored_entry(function_id, 11, strategy_digest, [31; 32], 10);
+        store_catalog_with_entries(&service, strategy_digest, entry.clone(), vec![entry]).await;
+
+        let debug = format!("{service:?}");
+
+        assert!(debug.contains("catalog_count"));
+        assert!(debug.contains("1"));
+        assert!(!debug.contains(&super::encode_hex(&strategy_digest)));
+        assert!(!debug.contains(&super::encode_hex(&[7; 32])));
+        assert!(!debug.contains("selected1234"));
     }
 
     #[tokio::test]

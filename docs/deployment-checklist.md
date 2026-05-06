@@ -47,6 +47,15 @@ ticket references. Do not paste secrets into the checklist record.
   cookie-style route binding material; no binding value contains raw auth
   tokens, raw hardware IDs, account IDs, selected variant IDs, or full digest
   material.
+- [ ] Opaque route shapes are treated only as a transport hardening layer; all
+  protected Warden handlers still require account authentication, exact Warden
+  tickets/capabilities where applicable, hardware proof where applicable,
+  package/runtime/VM ABI binding, signed variant catalogs, sealed-program
+  gates, replay protection, and canonical request digest validation.
+- [ ] Warden logs and diagnostics contain only classes and short prefixes for
+  route/security events, never raw tokens, raw hardware IDs, raw global seeds,
+  account variant roots, raw route seeds, server unlock shares, device proof
+  shares, full route-family digests, or full hardware-subject digests.
 - [ ] Protected Warden POST bodies use the account manifest body-shape plan and
   are canonicalized before handler parsing; captured wire envelopes are not used
   as operator evidence.
