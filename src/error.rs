@@ -94,6 +94,16 @@ impl BackendError {
     }
 
     #[must_use]
+    pub const fn update_required() -> Self {
+        Self::Api {
+            status: StatusCode::UPGRADE_REQUIRED,
+            code: "update_required",
+            message: "Client update is required before protected Warden access.",
+            retry_after_seconds: None,
+        }
+    }
+
+    #[must_use]
     pub const fn service_unavailable(code: &'static str, message: &'static str) -> Self {
         Self::Api {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -209,6 +219,18 @@ mod tests {
                 .to_str()
                 .unwrap(),
             "17"
+        );
+    }
+
+    #[test]
+    fn update_required_uses_stable_client_action_code() {
+        let error = BackendError::update_required();
+
+        assert_eq!(error.status(), salvo::http::StatusCode::UPGRADE_REQUIRED);
+        assert_eq!(error.code(), "update_required");
+        assert_eq!(
+            error.safe_message(),
+            "Client update is required before protected Warden access."
         );
     }
 }

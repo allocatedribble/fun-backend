@@ -1,0 +1,42 @@
+import { readFileSync } from 'node:fs';
+
+const api = readFileSync(new URL('../src/api.ts', import.meta.url), 'utf8');
+const app = readFileSync(new URL('../src/App.svelte', import.meta.url), 'utf8');
+const wireApi = readFileSync(new URL('../src/wireApi.ts', import.meta.url), 'utf8');
+
+const requiredWireApiNeedles = [
+  "export const wardenClientBuildHeader = 'x-fun-warden-client-build'",
+  'export const wardenClientBuildId',
+  'function verifyWardenRouteManifest(',
+  'function verifyWardenRouteManifestSignature(',
+  'function isWardenRouteManifestCurrent(',
+  "'update_required'"
+];
+
+const requiredApiNeedles = [
+  'class BackendApiError',
+  'function verifyWardenResponseDigest(',
+  'function verifyWardenResponseSignature(',
+  'VITE_FUN_WARDEN_RESPONSE_PUBLIC_KEY_HEX',
+  "'ed25519_sha256_body_v1'",
+  'clearWardenWireRoutes();',
+  '[wardenClientBuildHeader]: wardenClientBuildId',
+  'wardenResponse: true'
+];
+
+const requiredAppNeedles = [
+  'isUpdateRequiredError',
+  'Client update is required before protected Warden access.'
+];
+
+assertNeedles('wireApi.ts', wireApi, requiredWireApiNeedles);
+assertNeedles('api.ts', api, requiredApiNeedles);
+assertNeedles('App.svelte', app, requiredAppNeedles);
+
+function assertNeedles(label, source, needles) {
+  for (const needle of needles) {
+    if (!source.includes(needle)) {
+      throw new Error(`Warden client contract missing ${needle} in ${label}.`);
+    }
+  }
+}

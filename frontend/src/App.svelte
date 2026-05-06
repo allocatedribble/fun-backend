@@ -1,5 +1,10 @@
 <script lang="ts">
-  import { getCapabilityDiscovery, loadWardenWireRoutes, requestBackendTicket } from './api';
+  import {
+    getCapabilityDiscovery,
+    isUpdateRequiredError,
+    loadWardenWireRoutes,
+    requestBackendTicket
+  } from './api';
   import {
     assertDiscoveredCapabilities,
     hasDiscoveredCapability,
@@ -231,7 +236,9 @@
       clearWardenWireRoutes();
       backendTicketNotice = '';
       if (showErrors) {
-        error = caught instanceof Error ? caught.message : String(caught);
+        error = isUpdateRequiredError(caught)
+          ? 'Client update is required before protected Warden access.'
+          : caught instanceof Error ? caught.message : String(caught);
       }
     } finally {
       busy = false;

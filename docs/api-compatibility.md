@@ -55,6 +55,15 @@ date bucket, account policy scope, token generation epoch, hardware subject,
 and optional endpoint or request nonce context. Per-request paths are recomputed
 for validation rather than stored as a shared table.
 
+Manifest bootstrap is part of the authenticated account/launcher channel. The
+hosted client sends `x-fun-warden-client-build` when requesting the manifest.
+If the build ID is missing or stale, the backend returns `update_required` and
+does not return a new account manifest, variant catalog, unlock material, or
+sealed program bundle reference. Clients that receive `update_required` must
+clear their in-memory Warden manifest, stop protected Warden requests, and let
+the launcher/session gate update or re-authenticate before protected mode
+continues.
+
 Protected Warden POST bodies are also manifest-derived. The manifest includes a
 per-endpoint body-shape plan with account/date/release/endpoint-specific field
 name seeds, fragment wrapper families, proof slot placement, and descriptor
@@ -66,6 +75,18 @@ core also exposes MessagePack and stable protobuf envelope canonicalizers that
 produce the same logical request digest; dynamic protobuf descriptor metadata is
 signed into the route manifest and expires with the date bucket and release
 epoch.
+
+Successful protected Warden responses include
+`x-fun-warden-response-schema: json_sha256_body_v1` and
+`x-fun-warden-response-digest`, plus
+`x-fun-warden-response-signature-algorithm: ed25519_sha256_body_v1`,
+`x-fun-warden-response-public-key-ed25519`, and
+`x-fun-warden-response-signature-ed25519`. The hosted client hashes the
+received JSON body, verifies the Ed25519 signature over that digest, and rejects
+the response if the schema, digest, signature, or pinned production signing key
+does not match. Production frontend builds must pin
+`VITE_FUN_WARDEN_RESPONSE_PUBLIC_KEY_HEX`; developer preview may accept the
+returned public key only for local verification.
 
 ## Registration Response
 

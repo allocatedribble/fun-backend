@@ -3,6 +3,7 @@ use std::{
     sync::Mutex,
 };
 
+use ed25519_dalek::{Signer as _, SigningKey};
 use fun_warden_core::{
     AccountPolicyScopeDigest, PairwiseDeviceSubjectDigest, ProtectedPackageId,
     WARDEN_ACCOUNT_BODY_SHAPE_SCHEMA_VERSION, WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
@@ -19,9 +20,10 @@ use fun_warden_core::{
 };
 use salvo::{
     FlowCtrl,
-    http::{Method, ParseError},
+    http::{Method, ParseError, ResBody},
     prelude::*,
 };
+use sha2::{Digest as _, Sha256};
 use time::{Duration, OffsetDateTime};
 
 use crate::{
@@ -40,6 +42,15 @@ const WARDEN_ROUTE_MANIFEST_TTL: Duration = Duration::minutes(10);
 const WARDEN_ROUTE_MANIFEST_SKEW: Duration = Duration::seconds(30);
 const WARDEN_ROUTE_MANIFEST_SIGNATURE_ALGORITHM: &str = "blake3_keyed_route_manifest_mac_v1";
 const MIN_CLIENT_BUILD_ID: &str = "developer-current";
+const WARDEN_CLIENT_BUILD_ID_HEADER: &str = "x-fun-warden-client-build";
+const WARDEN_RESPONSE_SCHEMA_HEADER: &str = "x-fun-warden-response-schema";
+const WARDEN_RESPONSE_DIGEST_HEADER: &str = "x-fun-warden-response-digest";
+const WARDEN_RESPONSE_SIGNATURE_ALGORITHM_HEADER: &str =
+    "x-fun-warden-response-signature-algorithm";
+const WARDEN_RESPONSE_PUBLIC_KEY_HEADER: &str = "x-fun-warden-response-public-key-ed25519";
+const WARDEN_RESPONSE_SIGNATURE_HEADER: &str = "x-fun-warden-response-signature-ed25519";
+const WARDEN_RESPONSE_SCHEMA: &str = "json_sha256_body_v1";
+const WARDEN_RESPONSE_SIGNATURE_ALGORITHM: &str = "ed25519_sha256_body_v1";
 const WARDEN_ROUTE_VARIANT_CACHE_CAPACITY: usize = 256;
 
 macro_rules! define_wire_api_routes {
@@ -136,13 +147,21 @@ define_wire_api_routes! {
 
 #[handler]
 pub async fn issue_warden_wire_routes(depot: &Depot, req: &mut Request, res: &mut Response) {
+    let state = match state_from_depot(depot) {
+        Ok(state) => state,
+        Err(error) => {
+            render_error(res, error);
+            return;
+        }
+    };
     let result = async {
-        let state = state_from_depot(depot)?;
         let actor = require_backend_role(state, req, AssignableRole::Developer).await?;
+        ensure_current_warden_client_build(&request_header_values(req))?;
         warden_wire_route_map(state, &actor, OffsetDateTime::now_utc()).await
     }
     .await;
     render_result(res, result);
+    stamp_warden_response_digest(&state.config.warden_root_key, res);
 }
 
 #[handler]
@@ -202,6 +221,9 @@ pub async fn dispatch_warden_wire_route(
         return;
     }
     dispatch_resolved_warden_route(resolution.route, depot, req, res, ctrl).await;
+    if let Ok(state) = state_from_depot(depot) {
+        stamp_warden_response_digest(&state.config.warden_root_key, res);
+    }
     ctrl.skip_rest();
 }
 
@@ -934,6 +956,53 @@ fn route_nonce_replay_key(
     *hasher.finalize().as_bytes()
 }
 
+fn stamp_warden_response_digest(root_key: &[u8; 32], res: &mut Response) {
+    let body = res.take_body();
+    match body {
+        ResBody::Once(bytes) => {
+            let digest = Sha256::digest(&bytes);
+            let _ = res.add_header(WARDEN_RESPONSE_SCHEMA_HEADER, WARDEN_RESPONSE_SCHEMA, true);
+            let _ = res.add_header(
+                WARDEN_RESPONSE_DIGEST_HEADER,
+                warden::encode_hex(&digest),
+                true,
+            );
+            stamp_warden_response_signature(root_key, res, &digest);
+            res.body(bytes);
+        }
+        other => {
+            let _ = res.add_header(WARDEN_RESPONSE_SCHEMA_HEADER, WARDEN_RESPONSE_SCHEMA, true);
+            res.replace_body(other);
+        }
+    }
+}
+
+fn stamp_warden_response_signature(root_key: &[u8; 32], res: &mut Response, digest: &[u8]) {
+    let signing_key = warden_response_signing_key(root_key);
+    let signature = signing_key.sign(digest);
+    let _ = res.add_header(
+        WARDEN_RESPONSE_SIGNATURE_ALGORITHM_HEADER,
+        WARDEN_RESPONSE_SIGNATURE_ALGORITHM,
+        true,
+    );
+    let _ = res.add_header(
+        WARDEN_RESPONSE_PUBLIC_KEY_HEADER,
+        warden::encode_hex(signing_key.verifying_key().as_bytes()),
+        true,
+    );
+    let _ = res.add_header(
+        WARDEN_RESPONSE_SIGNATURE_HEADER,
+        warden::encode_hex(&signature.to_bytes()),
+        true,
+    );
+}
+
+fn warden_response_signing_key(root_key: &[u8; 32]) -> SigningKey {
+    let mut hasher = blake3::Hasher::new_keyed(root_key);
+    hasher.update(b"fun-backend:warden:response_signing_key:v1");
+    SigningKey::from_bytes(hasher.finalize().as_bytes())
+}
+
 fn sign_warden_route_manifest(
     state: &AppState,
     manifest: &WardenAccountRouteManifest,
@@ -1340,15 +1409,25 @@ fn route_cache_unavailable() -> BackendError {
     )
 }
 
+fn ensure_current_warden_client_build(
+    headers: &BTreeMap<String, String>,
+) -> Result<(), BackendError> {
+    if headers
+        .get(WARDEN_CLIENT_BUILD_ID_HEADER)
+        .map(String::as_str)
+        == Some(MIN_CLIENT_BUILD_ID)
+    {
+        return Ok(());
+    }
+    Err(BackendError::update_required())
+}
+
 fn ensure_active_release_epoch(
     state: &AppState,
     context: &WardenRouteContext,
 ) -> Result<(), BackendError> {
     if context.release_epoch != state.config.warden_route_variants.release_epoch {
-        return Err(BackendError::forbidden(
-            "warden_release_update_required",
-            "This Warden release is no longer active.",
-        ));
+        return Err(BackendError::update_required());
     }
     Ok(())
 }
@@ -1435,6 +1514,7 @@ mod tests {
         method_allowed, public_path, readable_path, route_ts_key, validate_route_binding_shapes,
         warden_endpoint_contract, warden_endpoint_contracts,
     };
+    use ed25519_dalek::{Verifier as _, VerifyingKey};
     use fun_warden_core::{
         AccountPolicyScopeDigest, PairwiseDeviceSubjectDigest, ProtectedPackageId,
         WARDEN_ACCOUNT_BODY_SHAPE_SCHEMA_VERSION, WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
@@ -1443,11 +1523,25 @@ mod tests {
         derive_account_variant_root, derive_warden_body_shape_digest,
         derive_warden_http_route_bindings, encode_warden_json_body_variant,
     };
-    use salvo::http::Method;
+    use salvo::{
+        http::{Method, ResBody},
+        prelude::Response,
+    };
+    use sha2::{Digest as _, Sha256};
     use time::{Duration, OffsetDateTime};
 
     fn bytes(value: u8) -> [u8; 32] {
         [value; 32]
+    }
+
+    fn signature_hex(value: &str) -> [u8; 64] {
+        assert_eq!(value.len(), 128);
+        let mut output = [0_u8; 64];
+        for (index, chunk) in value.as_bytes().chunks_exact(2).enumerate() {
+            output[index] = u8::from_str_radix(std::str::from_utf8(chunk).expect("hex chunk"), 16)
+                .expect("signature hex");
+        }
+        output
     }
 
     fn context(family: [u8; 32]) -> WardenRouteContext {
@@ -1650,6 +1744,83 @@ mod tests {
                 now + Duration::minutes(20),
             )
             .expect("expired nonce entry should be pruned before reuse");
+    }
+
+    #[test]
+    fn manifest_bootstrap_requires_current_client_build_header() {
+        let mut headers = BTreeMap::new();
+
+        assert!(super::ensure_current_warden_client_build(&headers).is_err());
+
+        headers.insert(
+            String::from(super::WARDEN_CLIENT_BUILD_ID_HEADER),
+            String::from("old-client"),
+        );
+        let stale = super::ensure_current_warden_client_build(&headers)
+            .expect_err("stale client build must not receive a manifest");
+        assert_eq!(stale.code(), "update_required");
+
+        headers.insert(
+            String::from(super::WARDEN_CLIENT_BUILD_ID_HEADER),
+            String::from(super::MIN_CLIENT_BUILD_ID),
+        );
+        super::ensure_current_warden_client_build(&headers)
+            .expect("current client build may load the manifest");
+    }
+
+    #[test]
+    fn warden_response_digest_stamp_preserves_json_body() {
+        let mut response = Response::default();
+        response.body(r#"{"ok":true}"#);
+
+        let root_key = [7; 32];
+        super::stamp_warden_response_digest(&root_key, &mut response);
+
+        assert_eq!(
+            response
+                .headers()
+                .get(super::WARDEN_RESPONSE_SCHEMA_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some(super::WARDEN_RESPONSE_SCHEMA)
+        );
+        let expected_digest =
+            crate::warden::encode_hex(&Sha256::digest(r#"{"ok":true}"#.as_bytes()));
+        assert_eq!(
+            response
+                .headers()
+                .get(super::WARDEN_RESPONSE_DIGEST_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some(expected_digest.as_str())
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(super::WARDEN_RESPONSE_SIGNATURE_ALGORITHM_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some(super::WARDEN_RESPONSE_SIGNATURE_ALGORITHM)
+        );
+        let public_key_header = response
+            .headers()
+            .get(super::WARDEN_RESPONSE_PUBLIC_KEY_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .expect("public key header");
+        let signature_header = response
+            .headers()
+            .get(super::WARDEN_RESPONSE_SIGNATURE_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .expect("signature header");
+        let public_key = crate::warden::decode_digest_hex(public_key_header).expect("public key");
+        let verifying_key = VerifyingKey::from_bytes(&public_key).expect("verifying key");
+        let signature_bytes = signature_hex(signature_header);
+        let signature =
+            ed25519_dalek::Signature::try_from(signature_bytes.as_slice()).expect("signature");
+        verifying_key
+            .verify(&Sha256::digest(r#"{"ok":true}"#.as_bytes()), &signature)
+            .expect("signature verifies response digest");
+        match response.take_body() {
+            ResBody::Once(bytes) => assert_eq!(bytes.as_ref(), br#"{"ok":true}"#),
+            other => panic!("unexpected response body after digest stamp: {other:?}"),
+        }
     }
 
     #[test]

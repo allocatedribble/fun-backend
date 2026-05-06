@@ -91,6 +91,12 @@ hardening acceptance matrix lives in
   token/hardware context, serves or derives the route root and manifest on
   demand, validates path/query/header/cookie/body shape material, rejects nonce
   replay, and only then dispatches to the readable logical endpoint handler.
+- The hosted client requests the Warden route manifest only after account
+  authentication and sends its current Warden build ID. Stale or missing build
+  IDs receive `update_required`, no new manifest, and no protected Warden
+  material. Each protected Warden response is stamped with a compact response
+  schema, SHA-256 body digest, and Ed25519 response signature that the client
+  verifies before using the JSON.
 - Readable semantic aliases are disabled by default. `FUN_BACKEND_ENABLE_READABLE_API_ROUTES=true`
   is accepted only with `FUN_BACKEND_DEV_MODE=true`, loopback bind, and loopback
   public base URL; unsafe combinations fail startup.

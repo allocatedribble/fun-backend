@@ -24,6 +24,8 @@ ticket references. Do not paste secrets into the checklist record.
 - [ ] Hosted frontend bundles no Warden route variants or concrete Warden
   paths; compact Warden route manifests load only after account authentication
   and `developer` role discovery.
+- [ ] Hosted frontend Warden build ID and release epoch match backend manifest
+  policy; stale clients receive `update_required` and no new Warden manifest.
 - [ ] Warden route manifests contain only shape IDs, validity windows, and
   derivation digests; they do not list a static route family shared across
   accounts.
@@ -34,6 +36,12 @@ ticket references. Do not paste secrets into the checklist record.
 - [ ] Protected Warden POST bodies use the account manifest body-shape plan and
   are canonicalized before handler parsing; captured wire envelopes are not used
   as operator evidence.
+- [ ] Protected Warden responses include schema, digest, Ed25519 public-key,
+  and Ed25519 signature headers; hosted clients reject mismatches before using
+  response JSON.
+- [ ] Production hosted frontend builds set
+  `VITE_FUN_WARDEN_RESPONSE_PUBLIC_KEY_HEX` to the backend Warden response
+  signing public key for the deployed root-key generation.
 - [ ] Dynamic protobuf descriptor commitments in the route manifest expire with
   the release epoch and date bucket and are not reused as a static descriptor
   catalog.

@@ -288,6 +288,26 @@ const headerBindingSlots: readonly QueryBindingSlot[] = [
 
 const cookieEnvelopeHeaderIndex = headerBindingSlots.length;
 const accountBodyShapeSchemaVersion = 1;
+const accountVariantSchemaVersion = 1;
+const manifestSignatureAlgorithm = 'blake3_keyed_route_manifest_mac_v1';
+const defaultWardenClientBuildId = 'developer-current';
+const defaultWardenReleaseEpoch = 1;
+const manifestClockSkewMs = 30_000;
+
+export const wardenClientBuildHeader = 'x-fun-warden-client-build';
+export const wardenClientBuildId =
+  import.meta.env.VITE_FUN_WARDEN_CLIENT_BUILD_ID ?? defaultWardenClientBuildId;
+
+const expectedWardenReleaseEpoch = parsePositiveIntegerEnv(
+  import.meta.env.VITE_FUN_WARDEN_RELEASE_EPOCH,
+  defaultWardenReleaseEpoch
+);
+const expectedPackageDigestHex = normalizeOptionalDigestHex(
+  import.meta.env.VITE_FUN_WARDEN_PACKAGE_DIGEST_HEX
+);
+const expectedRuntimeDigestHex = normalizeOptionalDigestHex(
+  import.meta.env.VITE_FUN_WARDEN_RUNTIME_DIGEST_HEX
+);
 
 const bodyFieldSlots = {
   envelope: { label: 'envelope', id: 0 },
@@ -303,10 +323,26 @@ const bodyFieldSlots = {
   canonicalRequestDigest: { label: 'canonical_request_digest', id: 10 }
 } as const;
 
+type WardenRouteManifestErrorCode =
+  | 'update_required'
+  | 'warden_manifest_missing'
+  | 'invalid_warden_manifest';
+
+export class WardenRouteManifestError extends Error {
+  readonly code: WardenRouteManifestErrorCode;
+
+  constructor(code: WardenRouteManifestErrorCode, message: string) {
+    super(message);
+    this.name = 'WardenRouteManifestError';
+    this.code = code;
+  }
+}
+
 let wardenRouteManifest: WardenAccountRouteManifest | null = null;
 let wardenRouteRequestCounter = 0;
 
 export function installWardenRouteManifest(manifest: WardenAccountRouteManifest): void {
+  verifyWardenRouteManifest(manifest);
   wardenRouteManifest = manifest;
   wardenRouteRequestCounter = 0;
 }
@@ -317,7 +353,7 @@ export function clearWardenWireRoutes(): void {
 }
 
 export function hasWardenWireRoutes(): boolean {
-  return wardenRouteManifest !== null;
+  return wardenRouteManifest !== null && isWardenRouteManifestCurrent(wardenRouteManifest);
 }
 
 export function wirePath(route: WireRoute, params: Record<string, string> = {}): string {
@@ -369,9 +405,204 @@ export async function wardenWireRequest(
 
 function requireWardenRouteManifest(): WardenAccountRouteManifest {
   if (!wardenRouteManifest) {
-    throw new Error('Warden wire API routes have not been loaded.');
+    throw new WardenRouteManifestError(
+      'warden_manifest_missing',
+      'Warden route manifest is not current. Re-authenticate before protected Warden access.'
+    );
+  }
+  if (!isWardenRouteManifestCurrent(wardenRouteManifest)) {
+    clearWardenWireRoutes();
+    throw new WardenRouteManifestError(
+      'update_required',
+      'Client update or re-authentication is required before protected Warden access.'
+    );
   }
   return wardenRouteManifest;
+}
+
+function verifyWardenRouteManifest(manifest: WardenAccountRouteManifest): void {
+  if (manifest.schema_version !== accountVariantSchemaVersion) {
+    throw new WardenRouteManifestError(
+      'update_required',
+      'Client update is required for this Warden route manifest schema.'
+    );
+  }
+  if (manifest.release_epoch !== expectedWardenReleaseEpoch) {
+    throw new WardenRouteManifestError(
+      'update_required',
+      'Client update is required for this Warden release.'
+    );
+  }
+  if (manifest.min_client_build_id !== wardenClientBuildId) {
+    throw new WardenRouteManifestError(
+      'update_required',
+      'Client update is required before protected Warden access.'
+    );
+  }
+  if (!isWardenRouteManifestCurrent(manifest)) {
+    throw new WardenRouteManifestError(
+      'update_required',
+      'Warden route manifest is not current.'
+    );
+  }
+  verifyDigestArray('account_policy_scope_digest', manifest.account_policy_scope_digest);
+  verifyDigestArray('hardware_subject_digest', manifest.hardware_subject_digest);
+  verifyDigestArray('package_digest', manifest.package_digest);
+  verifyDigestArray('runtime_binary_digest', manifest.runtime_binary_digest);
+  verifyDigestArray('account_route_family_digest', manifest.account_route_family_digest);
+  verifyExpectedDigest('package_digest', manifest.package_digest, expectedPackageDigestHex);
+  verifyExpectedDigest('runtime_binary_digest', manifest.runtime_binary_digest, expectedRuntimeDigestHex);
+  verifyWardenRouteManifestSignature(manifest);
+  verifyWardenEndpointPlans(manifest);
+}
+
+function isWardenRouteManifestCurrent(manifest: WardenAccountRouteManifest): boolean {
+  const now = Date.now();
+  return (
+    manifest.schema_version === accountVariantSchemaVersion &&
+    manifest.release_epoch === expectedWardenReleaseEpoch &&
+    manifest.min_client_build_id === wardenClientBuildId &&
+    dateBucketKindDiscriminants[manifest.date_bucket.bucket_kind] !== undefined &&
+    manifest.not_before_epoch_ms <= now + manifestClockSkewMs &&
+    manifest.expires_at_epoch_ms > now
+  );
+}
+
+function verifyWardenRouteManifestSignature(manifest: WardenAccountRouteManifest): void {
+  if (
+    manifest.signature.schema_version !== manifest.schema_version ||
+    manifest.signature.algorithm !== manifestSignatureAlgorithm ||
+    manifest.signature.key_id !== `r${manifest.release_epoch}`
+  ) {
+    throw new WardenRouteManifestError(
+      'update_required',
+      'Warden route manifest signature is not current.'
+    );
+  }
+  verifyDigestArray('signature_digest', manifest.signature.signature_digest);
+  if (manifest.signature.signature_digest.every((value) => value === 0)) {
+    throw new WardenRouteManifestError(
+      'invalid_warden_manifest',
+      'Warden route manifest signature is empty.'
+    );
+  }
+}
+
+function verifyWardenEndpointPlans(manifest: WardenAccountRouteManifest): void {
+  const endpoints = new Set<WardenBackendApiEndpoint>();
+  const bodyPlans = new Map<WardenBackendApiEndpoint, WardenAccountBodyShapePlan>();
+  manifest.body_shape_plans.forEach((entry) => {
+    bodyPlans.set(entry.logical_endpoint, entry.body_shape_plan);
+  });
+
+  manifest.endpoint_plans.forEach((plan) => {
+    if (endpoints.has(plan.logical_endpoint)) {
+      throw new WardenRouteManifestError(
+        'invalid_warden_manifest',
+        'Warden route manifest contains duplicate endpoint plans.'
+      );
+    }
+    endpoints.add(plan.logical_endpoint);
+    if (!endpointDiscriminants[plan.logical_endpoint] || !codecDiscriminants[plan.codec]) {
+      throw new WardenRouteManifestError(
+        'invalid_warden_manifest',
+        'Warden route manifest contains unsupported endpoint material.'
+      );
+    }
+    verifyU16('route_shape_id', plan.route_shape_id);
+    verifyU16('query_shape_id', plan.query_shape_id);
+    verifyU16('cookie_shape_id', plan.cookie_shape_id);
+    verifyU16('header_shape_id', plan.header_shape_id);
+    verifyU16('body_shape_id', plan.body_shape_id);
+    const bodyPlan = bodyPlans.get(plan.logical_endpoint);
+    if (!bodyPlan || bodyPlan.body_shape_id !== plan.body_shape_id || bodyPlan.codec !== plan.codec) {
+      throw new WardenRouteManifestError(
+        'invalid_warden_manifest',
+        'Warden route manifest body shape does not match endpoint plan.'
+      );
+    }
+    verifyBodyShapePlan(bodyPlan);
+  });
+}
+
+function verifyBodyShapePlan(plan: WardenAccountBodyShapePlan): void {
+  if (plan.schema_version !== accountBodyShapeSchemaVersion || !codecDiscriminants[plan.codec]) {
+    throw new WardenRouteManifestError(
+      'invalid_warden_manifest',
+      'Warden body shape plan is not supported.'
+    );
+  }
+  verifyU16('body_shape_id', plan.body_shape_id);
+  verifyDigestArray('field_name_seed_digest', plan.field_name_seed_digest);
+  verifyDigestArray('field_order_seed_digest', plan.field_order_seed_digest);
+  verifyFragmentCount(plan.context_split_plan.fragment_count);
+  verifyFragmentCount(plan.payload_split_plan.fragment_count);
+  if (
+    !bodyWrapperDiscriminants[plan.context_split_plan.wrapper_family] ||
+    !bodyWrapperDiscriminants[plan.payload_split_plan.wrapper_family]
+  ) {
+    throw new WardenRouteManifestError(
+      'invalid_warden_manifest',
+      'Warden body shape wrapper is not supported.'
+    );
+  }
+  [plan.proof_slot_plan.nonce_slot, plan.proof_slot_plan.proof_slot, plan.proof_slot_plan.commitment_slot].forEach(
+    (slot) => verifyProofSlot(slot)
+  );
+  verifyDigestArray('protobuf_descriptor_digest', plan.protobuf_descriptor.descriptor_digest);
+  verifyDigestArray('protobuf_manifest_binding_digest', plan.protobuf_descriptor.manifest_binding_digest);
+  verifyDigestArray('protobuf_signature_digest', plan.protobuf_descriptor.signature.signature_digest);
+  if (!plan.protobuf_descriptor.expires_with_date_bucket || !plan.protobuf_descriptor.expires_with_release_epoch) {
+    throw new WardenRouteManifestError(
+      'invalid_warden_manifest',
+      'Warden protobuf descriptor is not bound to the manifest lifetime.'
+    );
+  }
+}
+
+function verifyDigestArray(label: string, value: number[]): void {
+  if (value.length !== 32 || value.some((byte) => !Number.isInteger(byte) || byte < 0 || byte > 255)) {
+    throw new WardenRouteManifestError(
+      'invalid_warden_manifest',
+      `Warden manifest ${label} is not a 32-byte digest.`
+    );
+  }
+}
+
+function verifyExpectedDigest(label: string, value: number[], expectedHex: string | null): void {
+  if (expectedHex && hexBytes(Uint8Array.from(value)) !== expectedHex) {
+    throw new WardenRouteManifestError(
+      'update_required',
+      `Warden manifest ${label} is not bound to this client build.`
+    );
+  }
+}
+
+function verifyU16(label: string, value: number): void {
+  if (!Number.isInteger(value) || value < 0 || value > 65_535) {
+    throw new WardenRouteManifestError(
+      'invalid_warden_manifest',
+      `Warden manifest ${label} is out of range.`
+    );
+  }
+}
+
+function verifyFragmentCount(value: number): void {
+  if (!Number.isInteger(value) || value < 1 || value > 8) {
+    throw new WardenRouteManifestError(
+      'invalid_warden_manifest',
+      'Warden body shape fragment count is out of range.'
+    );
+  }
+}
+
+function verifyProofSlot(value: number): void {
+  if (!Number.isInteger(value) || value < 0 || value > 7) {
+    throw new WardenRouteManifestError(
+      'invalid_warden_manifest',
+      'Warden body proof slot is out of range.'
+    );
+  }
 }
 
 function bodyShapePlanFor(
@@ -880,6 +1111,34 @@ function hexBytesPart(bytes: number[]): string {
     hex += (value & 0xff).toString(16).padStart(2, '0');
   });
   return `64:${hex};`;
+}
+
+function parsePositiveIntegerEnv(value: string | undefined, fallback: number): number {
+  if (!value) {
+    return fallback;
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new WardenRouteManifestError(
+      'update_required',
+      'Warden release configuration is not valid for this client build.'
+    );
+  }
+  return parsed;
+}
+
+function normalizeOptionalDigestHex(value: string | undefined): string | null {
+  if (!value) {
+    return null;
+  }
+  const normalized = value.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(normalized)) {
+    throw new WardenRouteManifestError(
+      'update_required',
+      'Warden digest binding configuration is not valid for this client build.'
+    );
+  }
+  return normalized;
 }
 
 function randomRouteNonce(): string {
