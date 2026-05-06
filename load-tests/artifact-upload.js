@@ -66,31 +66,32 @@ export const options = {
 };
 
 export function setup() {
-  return { ticketToken: resolveTicketToken() };
+  const auth = resolveTicketToken();
+  return { ticketToken: auth.ticketToken, routes: loadWardenRoutes(auth.routeBearerToken) };
 }
 
 export function uploadOneMiB(data) {
-  uploadSizedArtifact(data.ticketToken, 1 * 1024 * 1024, upload1MiB, 'artifact_1m');
+  uploadSizedArtifact(data.ticketToken, data.routes, 1 * 1024 * 1024, upload1MiB, 'artifact_1m');
 }
 
 export function uploadFourMiB(data) {
-  uploadSizedArtifact(data.ticketToken, 4 * 1024 * 1024, upload4MiB, 'artifact_4m');
+  uploadSizedArtifact(data.ticketToken, data.routes, 4 * 1024 * 1024, upload4MiB, 'artifact_4m');
 }
 
 export function uploadEightMiB(data) {
-  uploadSizedArtifact(data.ticketToken, 8 * 1024 * 1024, upload8MiB, 'artifact_8m');
+  uploadSizedArtifact(data.ticketToken, data.routes, 8 * 1024 * 1024, upload8MiB, 'artifact_8m');
 }
 
 export function uploadOverLimit(data) {
-  const response = upload(data.ticketToken, OVER_LIMIT_BYTES, 'artifact_over_limit');
+  const response = upload(data.ticketToken, data.routes, OVER_LIMIT_BYTES, 'artifact_over_limit');
   overLimitLatency.add(response.timings.duration);
   check(response, {
     'over-limit artifact returned 413 or limiter': (res) => res.status === 413 || res.status === 429
   });
 }
 
-function uploadSizedArtifact(ticketToken, sizeBytes, trend, route) {
-  const response = upload(ticketToken, sizeBytes, route);
+function uploadSizedArtifact(ticketToken, routes, sizeBytes, trend, route) {
+  const response = upload(ticketToken, routes, sizeBytes, route);
   trend.add(response.timings.duration);
   payloadBytes.add(sizeBytes);
   uploadFailures.add(response.status !== 200 && response.status !== 429);
@@ -100,14 +101,14 @@ function uploadSizedArtifact(ticketToken, sizeBytes, trend, route) {
   sleep(0.05);
 }
 
-function upload(ticketToken, sizeBytes, route) {
+function upload(ticketToken, routes, sizeBytes, route) {
   const payload = {
     artifact_type: 'raw_binary',
     bytes_base64: syntheticBase64(sizeBytes),
     original_filename_redacted: `${route}-${sizeBytes}.bin.redacted`,
     notes: 'load-test redacted artifact payload'
   };
-  return http.post(`${BASE_URL}${wirePath('adminWardenArtifactsCollection')}`, JSON.stringify(payload), {
+  return http.post(`${BASE_URL}${wirePath('adminWardenArtifactsCollection', {}, routes)}`, JSON.stringify(payload), {
     headers: {
       authorization: `Bearer ${ticketToken}`,
       'content-type': 'application/json',
@@ -119,7 +120,10 @@ function upload(ticketToken, sizeBytes, route) {
 
 function resolveTicketToken() {
   if (__ENV.FUN_BACKEND_ARTIFACT_TICKET_TOKEN) {
-    return __ENV.FUN_BACKEND_ARTIFACT_TICKET_TOKEN;
+    return {
+      ticketToken: __ENV.FUN_BACKEND_ARTIFACT_TICKET_TOKEN,
+      routeBearerToken: __ENV.FUN_BACKEND_WARDEN_ROUTE_TOKEN || __ENV.FUN_BACKEND_ARTIFACT_TICKET_TOKEN
+    };
   }
   const email = __ENV.FUN_BACKEND_ADMIN_EMAIL;
   const password = __ENV.FUN_BACKEND_ADMIN_PASSWORD;
@@ -143,7 +147,18 @@ function resolveTicketToken() {
   if (ticket.status !== 200) {
     fail(`warden_artifact_upload ticket request failed: ${ticket.status}`);
   }
-  return ticket.json().ticket_token;
+  return { ticketToken: ticket.json().ticket_token, routeBearerToken: login.json().session_token };
+}
+
+function loadWardenRoutes(bearerToken) {
+  const response = http.get(`${BASE_URL}${wirePath('wardenWireRoutes')}`, {
+    headers: { authorization: `Bearer ${bearerToken}` },
+    tags: { route: 'warden_route_manifest' }
+  });
+  if (response.status !== 200) {
+    fail(`warden route manifest failed: ${response.status}`);
+  }
+  return response.json().routes;
 }
 
 function postJson(path, body) {

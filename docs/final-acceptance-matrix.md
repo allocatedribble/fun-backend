@@ -120,7 +120,7 @@ workflow, script, or runbook references that another agent can re-check.
 | OPS-OBS-002 | Sensitive fields are redacted. | accepted | `src/redaction.rs`; `src/model.rs` debug redaction; metrics secret-name test `metrics_output_uses_secret_safe_names`; `docs/security-runbook.md` forbidden log data classes. |
 | OPS-OBS-003 | Metrics cover auth, rate limiting, DB pool, Warden, crypto failures. | accepted | `src/http.rs` metrics output includes auth, password queue, rate-limit, DB pool, Warden, admin search, and crypto key/decrypt counters. |
 | OPS-OBS-004 | Liveness and readiness are separate. | accepted | `src/lib.rs` routes live/ready health through opaque `WireApiRoute` paths; `src/http.rs`; tests `liveness_response_has_no_database_fields`, DB readiness success/failure. |
-| OPS-API-001 | Client-facing route shapes are opaque and generated per release. | accepted | `tools/generate-wire-api.mjs` generates exactly 1,000 Warden wire variants for the active release; `src/wire_api.rs` uses Rust macros plus generated macro input and a developer-role authenticated route-map loader; `wire-api/releases/r2026_05.json`, hosted frontend bootstrap paths without Warden variant IDs or concrete Warden paths, and k6 helpers are regenerated from `wire-api/routes.json`. |
+| OPS-API-001 | Client-facing route shapes are opaque and account-derived on demand. | accepted | `src/wire_api.rs` uses Rust macros for semantic route IDs and derives Warden route paths per authenticated account token from seed/release/date/package/runtime/policy/token/hardware inputs; the developer-role route-map loader returns short-lived manifests, the hosted frontend bundles no Warden variant IDs or concrete Warden paths, and k6 helpers fetch the same route map during setup. |
 
 ### Docs
 

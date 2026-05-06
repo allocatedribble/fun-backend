@@ -319,6 +319,8 @@ mod tests {
             auth_kind: BackendAuthKind::Session,
             ticket_id: None,
             ticket_issued_at: None,
+            token_binding_digest: [9; 32],
+            token_generation_epoch: 1,
         }
     }
 
@@ -585,6 +587,8 @@ mod tests {
             auth_kind: BackendAuthKind::Session,
             ticket_id: None,
             ticket_issued_at: None,
+            token_binding_digest: [9; 32],
+            token_generation_epoch: 1,
         }
     }
 

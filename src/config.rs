@@ -38,6 +38,13 @@ const DB_MAX_LIFETIME_SECONDS_ENV: &str = "FUN_BACKEND_DB_MAX_LIFETIME_SECONDS";
 const MAX_JSON_BODY_BYTES_ENV: &str = "FUN_BACKEND_MAX_JSON_BODY_BYTES";
 const MAX_ARTIFACT_BYTES_ENV: &str = "FUN_BACKEND_MAX_ARTIFACT_BYTES";
 const ENABLE_READABLE_API_ROUTES_ENV: &str = "FUN_BACKEND_ENABLE_READABLE_API_ROUTES";
+const WARDEN_VARIANT_SEED_ENV: &str = "FUN_BACKEND_WARDEN_VARIANT_SEED_BASE64";
+const WARDEN_VARIANT_SEED_ID_ENV: &str = "FUN_BACKEND_WARDEN_VARIANT_SEED_ID";
+const WARDEN_VARIANT_SEED_VERSION_ENV: &str = "FUN_BACKEND_WARDEN_VARIANT_SEED_VERSION";
+const WARDEN_ROUTE_RELEASE_EPOCH_ENV: &str = "FUN_BACKEND_WARDEN_ROUTE_RELEASE_EPOCH";
+const WARDEN_ROUTE_PACKAGE_DIGEST_ENV: &str = "FUN_BACKEND_WARDEN_ROUTE_PACKAGE_DIGEST_BASE64";
+const WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_ENV: &str =
+    "FUN_BACKEND_WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_BASE64";
 const SESSION_RETENTION_DAYS_ENV: &str = "FUN_BACKEND_SESSION_RETENTION_DAYS";
 const TICKET_RETENTION_DAYS_ENV: &str = "FUN_BACKEND_TICKET_RETENTION_DAYS";
 const VERIFICATION_TOKEN_RETENTION_DAYS_ENV: &str = "FUN_BACKEND_VERIFICATION_TOKEN_RETENTION_DAYS";
@@ -49,6 +56,74 @@ const ACTIVE_DATA_KEY_ID_ENV: &str = "FUN_BACKEND_ACTIVE_DATA_KEY_ID";
 const DATA_KEY_ENV_PREFIX: &str = "FUN_BACKEND_DATA_KEY_";
 const DATA_KEY_ENV_SUFFIX: &str = "_BASE64";
 const MAX_RETENTION_DAYS: u32 = 10 * 365;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WardenRouteVariantConfig {
+    pub global_seed: [u8; KEY_BYTES],
+    pub seed_id: u64,
+    pub seed_version: u64,
+    pub release_epoch: u64,
+    pub package_digest: [u8; KEY_BYTES],
+    pub runtime_binary_digest: [u8; KEY_BYTES],
+}
+
+impl fmt::Debug for WardenRouteVariantConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WardenRouteVariantConfig")
+            .field("global_seed", &"<redacted:32>")
+            .field("seed_id", &self.seed_id)
+            .field("seed_version", &self.seed_version)
+            .field("release_epoch", &self.release_epoch)
+            .field("package_digest_prefix", &&self.package_digest[..4])
+            .field(
+                "runtime_binary_digest_prefix",
+                &&self.runtime_binary_digest[..4],
+            )
+            .finish()
+    }
+}
+
+impl WardenRouteVariantConfig {
+    pub fn new(
+        global_seed: [u8; KEY_BYTES],
+        seed_id: u64,
+        seed_version: u64,
+        release_epoch: u64,
+        package_digest: [u8; KEY_BYTES],
+        runtime_binary_digest: [u8; KEY_BYTES],
+    ) -> Result<Self, BackendError> {
+        validate_nonzero_u64(WARDEN_VARIANT_SEED_ID_ENV, seed_id)?;
+        validate_nonzero_u64(WARDEN_VARIANT_SEED_VERSION_ENV, seed_version)?;
+        validate_nonzero_u64(WARDEN_ROUTE_RELEASE_EPOCH_ENV, release_epoch)?;
+        validate_nonzero_bytes(WARDEN_VARIANT_SEED_ENV, &global_seed)?;
+        validate_nonzero_bytes(WARDEN_ROUTE_PACKAGE_DIGEST_ENV, &package_digest)?;
+        validate_nonzero_bytes(
+            WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_ENV,
+            &runtime_binary_digest,
+        )?;
+        Ok(Self {
+            global_seed,
+            seed_id,
+            seed_version,
+            release_epoch,
+            package_digest,
+            runtime_binary_digest,
+        })
+    }
+
+    pub fn test_default() -> Self {
+        Self::new(
+            *b"fun-warden-route-seed-dev-000001",
+            1,
+            1,
+            2_026_050_501,
+            *b"fun-warden-package-digest-000001",
+            *b"fun-warden-runtime-digest-000001",
+        )
+        .expect("test route variant config must be valid")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationDefaultRole {
@@ -211,6 +286,7 @@ pub struct Config {
     pub password_work: PasswordWorkConfig,
     pub rate_limiter: AbuseRateLimiterConfig,
     pub request_body_limits: RequestBodyLimits,
+    pub warden_route_variants: WardenRouteVariantConfig,
     pub retention_policy: DataRetentionPolicy,
     pub enable_readable_api_routes: bool,
 }
@@ -236,6 +312,7 @@ impl fmt::Debug for Config {
             .field("password_work", &self.password_work)
             .field("rate_limiter", &self.rate_limiter)
             .field("request_body_limits", &self.request_body_limits)
+            .field("warden_route_variants", &self.warden_route_variants)
             .field("retention_policy", &self.retention_policy)
             .field(
                 "enable_readable_api_routes",
@@ -274,6 +351,7 @@ impl Config {
         let rate_limiter = rate_limiter_config_from_env()?;
         rate_limiter.validate()?;
         let request_body_limits = request_body_limits_from_env_iter(env::vars())?;
+        let warden_route_variants = warden_route_variant_config_from_env()?;
         let retention_policy = data_retention_policy_from_env_iter(env::vars())?;
         let enable_readable_api_routes = env_bool(ENABLE_READABLE_API_ROUTES_ENV)?;
 
@@ -301,6 +379,7 @@ impl Config {
             password_work,
             rate_limiter,
             request_body_limits,
+            warden_route_variants,
             retention_policy,
             enable_readable_api_routes,
         })
@@ -321,6 +400,17 @@ fn env_bool(name: &str) -> Result<bool, BackendError> {
             "{name} must be valid Unicode."
         ))),
     }
+}
+
+fn warden_route_variant_config_from_env() -> Result<WardenRouteVariantConfig, BackendError> {
+    WardenRouteVariantConfig::new(
+        decode_key(WARDEN_VARIANT_SEED_ENV)?,
+        env_u64(WARDEN_VARIANT_SEED_ID_ENV, 1)?,
+        env_u64(WARDEN_VARIANT_SEED_VERSION_ENV, 1)?,
+        env_u64(WARDEN_ROUTE_RELEASE_EPOCH_ENV, 1)?,
+        decode_key(WARDEN_ROUTE_PACKAGE_DIGEST_ENV)?,
+        decode_key(WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_ENV)?,
+    )
 }
 
 fn password_work_config_from_env() -> Result<PasswordWorkConfig, BackendError> {
@@ -736,6 +826,24 @@ fn validate_retention_days(name: &'static str, value: u32) -> Result<(), Backend
     Ok(())
 }
 
+fn validate_nonzero_u64(name: &'static str, value: u64) -> Result<(), BackendError> {
+    if value == 0 {
+        return Err(BackendError::Config(format!(
+            "{name} must be greater than zero."
+        )));
+    }
+    Ok(())
+}
+
+fn validate_nonzero_bytes(name: &'static str, value: &[u8; KEY_BYTES]) -> Result<(), BackendError> {
+    if value.iter().all(|byte| *byte == 0) {
+        return Err(BackendError::Config(format!(
+            "{name} must not be all zero."
+        )));
+    }
+    Ok(())
+}
+
 fn decode_key(name: &str) -> Result<[u8; KEY_BYTES], BackendError> {
     let encoded = required_env(name)?;
     decode_key_value(name, &encoded)
@@ -760,11 +868,11 @@ mod tests {
 
     use super::{
         AbuseRateLimiterConfig, ClientIdentityConfig, DataRetentionPolicy, DbPoolConfig,
-        RateLimiterBackend, RegistrationDefaultRole, RequestBodyLimits, artifact_base64_wire_bytes,
-        data_retention_policy_from_env_iter, db_pool_config_from_env_iter, duration_millis,
-        load_data_keys_from_env_iter, normalize_data_key_id, public_url_is_loopback,
-        registration_default_role_from_env, request_body_limits_from_env_iter, validate_data_keys,
-        validate_production_guards,
+        RateLimiterBackend, RegistrationDefaultRole, RequestBodyLimits, WardenRouteVariantConfig,
+        artifact_base64_wire_bytes, data_retention_policy_from_env_iter,
+        db_pool_config_from_env_iter, duration_millis, load_data_keys_from_env_iter,
+        normalize_data_key_id, public_url_is_loopback, registration_default_role_from_env,
+        request_body_limits_from_env_iter, validate_data_keys, validate_production_guards,
     };
 
     #[test]
@@ -773,6 +881,9 @@ mod tests {
             "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
             "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=",
             "ZnVuLXdhcmRlbi1yb290LWtleS1kZXYtMDAwMDAwMDE=",
+            "ZnVuLXdhcmRlbi1yb3V0ZS1zZWVkLWRldi0wMDAwMDE=",
+            "ZnVuLXdhcmRlbi1wYWNrYWdlLWRpZ2VzdC0wMDAwMDE=",
+            "ZnVuLXdhcmRlbi1ydW50aW1lLWRpZ2VzdC0wMDAwMDE=",
             "ZnVuLWJhY2tlbmQtZGV2LWRhdGEta2V5LTAwMDAwMDE=",
             "ZnVuLWJhY2tlbmQtZGV2LWRhdGEta2V5LTAwMDAwMDI=",
         ] {
@@ -799,6 +910,7 @@ mod tests {
             password_work: PasswordWorkConfig::test_fast(),
             rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
             request_body_limits: RequestBodyLimits::production_default().unwrap(),
+            warden_route_variants: WardenRouteVariantConfig::test_default(),
             retention_policy: DataRetentionPolicy::production_default().unwrap(),
             enable_readable_api_routes: false,
         };

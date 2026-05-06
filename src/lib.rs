@@ -36,7 +36,7 @@ use tracing_subscriber::EnvFilter;
 use crate::{
     config::{Config, RequestBodyLimits},
     state::AppState,
-    wire_api::{DEFAULT_WARDEN_WIRE_VARIANT_ID, WireApiRoute},
+    wire_api::WireApiRoute,
 };
 
 pub async fn serve() -> Result<(), error::BackendError> {
@@ -70,22 +70,17 @@ fn router(state: Arc<AppState>) -> Router {
     if state.config.enable_readable_api_routes {
         api = api.push(api_router(body_limits, wire_api::readable_path));
     }
-    for variant in wire_api::warden_wire_variants() {
-        if variant.id == DEFAULT_WARDEN_WIRE_VARIANT_ID {
-            continue;
-        }
-        let variant_id = variant.id;
-        api = api.push(warden_variant_api_router(body_limits, |route| {
-            wire_api::warden_variant_path(route, variant_id)
-                .expect("generated Warden variant must contain every Warden route")
-        }));
-    }
 
     Router::new()
         .hoop(affix_state::inject(state))
         .hoop(observability::RequestObservability)
         .push(Router::with_path("metrics").get(http::metrics))
         .push(api)
+        .push(
+            Router::with_path("{**wire_path}")
+                .get(wire_api::dispatch_warden_wire_route)
+                .post(wire_api::dispatch_warden_wire_route),
+        )
         .push(frontend::router())
 }
 
@@ -119,7 +114,6 @@ fn api_router(
             Router::with_path(path(WireApiRoute::WardenWireRoutes))
                 .get(wire_api::issue_warden_wire_routes),
         )
-        .push(warden_variant_api_router(body_limits, path))
         .push(
             Router::with_path(path(WireApiRoute::AdminUserRoleGrant))
                 .post(admin_roles::grant_user_role),
@@ -127,93 +121,5 @@ fn api_router(
         .push(
             Router::with_path(path(WireApiRoute::AdminUserRoleRevoke))
                 .delete(admin_roles::revoke_user_role),
-        )
-}
-
-fn warden_variant_api_router(
-    body_limits: RequestBodyLimits,
-    path: impl Fn(WireApiRoute) -> &'static str + Copy,
-) -> Router {
-    Router::new()
-        .hoop(SecureMaxSize::new(body_limits.max_json_body_bytes()))
-        .push(
-            Router::with_path(path(WireApiRoute::WardenChallenge))
-                .post(warden::challenge::issue_challenge),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::WardenAttest))
-                .post(warden::attest::submit_attestation),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::WardenVariantCatalog))
-                .post(warden::variant_service::issue_variant_catalog),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::WardenVariantTicket))
-                .post(warden::variant_service::issue_variant_ticket),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::WardenVmProgramUnlock))
-                .post(warden::variant_service::issue_vm_program_unlock),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::WardenVmProgramBundle))
-                .get(warden::variant_service::get_vm_program_bundle),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::WardenEquivalenceReport))
-                .post(warden::variant_service::submit_equivalence_report),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::WardenRuntimeEvidence))
-                .post(warden::variant_service::submit_runtime_evidence),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminWardenUsersList))
-                .get(warden::admin::list_users),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminWardenUserDetail))
-                .get(warden::admin::get_user),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminWardenUserBlock))
-                .post(warden::admin::block_account),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminWardenAccountBlock))
-                .post(warden::admin::block_account),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminWardenDeviceDetail))
-                .get(warden::device_subjects::get_device),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminWardenDeviceBlock))
-                .post(warden::admin::block_device),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminWardenDeviceUnblock))
-                .post(warden::admin::unblock_device),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminWardenDeviceUnblockRequest))
-                .post(warden::admin::request_device_unblock),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminWardenFlagResolve))
-                .post(warden::admin::resolve_flag),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminWardenArtifactsCollection))
-                .hoop(SecureMaxSize::new(
-                    body_limits.max_artifact_json_body_bytes(),
-                ))
-                .post(warden::artifacts::upload_artifact)
-                .get(warden::artifacts::list_artifacts),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminWardenArtifactDetail))
-                .get(warden::artifacts::get_artifact),
         )
 }

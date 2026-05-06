@@ -64,6 +64,16 @@ impl BackendError {
     }
 
     #[must_use]
+    pub const fn not_found(code: &'static str, message: &'static str) -> Self {
+        Self::Api {
+            status: StatusCode::NOT_FOUND,
+            code,
+            message,
+            retry_after_seconds: None,
+        }
+    }
+
+    #[must_use]
     pub const fn rate_limited(retry_after_seconds: u64) -> Self {
         Self::Api {
             status: StatusCode::TOO_MANY_REQUESTS,

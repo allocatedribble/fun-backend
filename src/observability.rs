@@ -347,21 +347,18 @@ mod tests {
 
     #[test]
     fn request_origin_is_bounded_to_safe_labels() {
-        let direct_path = format!(
-            "/{}",
-            crate::wire_api::public_path(crate::wire_api::WireApiRoute::WardenChallenge)
-        );
         let admin_path = format!(
             "/{}",
-            crate::wire_api::public_path(crate::wire_api::WireApiRoute::AdminWardenUsersList)
+            crate::wire_api::public_path(crate::wire_api::WireApiRoute::AdminUserRoleGrant)
+                .replace("<subject_id>", "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa")
         );
-        let direct = TestClient::get(format!("http://127.0.0.1{direct_path}")).build();
+        let direct = TestClient::get("http://127.0.0.1/x1111111111111111").build();
         let admin = TestClient::get(format!("http://127.0.0.1{admin_path}")).build();
         let probe = TestClient::get(format!("http://127.0.0.1{admin_path}"))
             .add_header("x-fun-request-origin", "frontend_probe", true)
             .build();
 
-        assert_eq!(request_origin(&direct, &direct_path), "direct_api");
+        assert_eq!(request_origin(&direct, "/x1111111111111111"), "direct_api");
         assert_eq!(request_origin(&admin, &admin_path), "admin_action");
         assert_eq!(request_origin(&probe, &admin_path), "frontend_probe");
     }

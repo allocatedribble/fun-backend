@@ -18,6 +18,22 @@ export type ApiFailure = {
 
 export type WardenWireRouteMapResponse = {
   release_id: string;
+  release_epoch: number;
+  seed_id: number;
+  seed_version: number;
+  not_before_epoch_ms: number;
+  expires_at_epoch_ms: number;
+  date_bucket: {
+    utc_day: number;
+    bucket_kind: string;
+  };
+  route_date_buckets: Record<
+    WardenWireRoute,
+    {
+      utc_day: number;
+      bucket_kind: string;
+    }
+  >;
   routes: Record<WardenWireRoute, string>;
 };
 

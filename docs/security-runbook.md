@@ -12,18 +12,23 @@ incident notes.
 
 HTTP examples use semantic wire-route placeholders such as
 `<AdminWardenDeviceBlock wire path>`. Resolve the active opaque path from
-`src/wire_api.rs` or the authenticated Warden route-map response. Do not enable
-readable development aliases for production operations.
+`src/wire_api.rs` for bootstrap routes or from the authenticated Warden
+route-map response for Warden routes. Do not enable readable development aliases
+for production operations.
 
-To create a new opaque wire release, update `wire-api/routes.json` only when
-semantic routes change, then run
-`node tools/generate-wire-api.mjs --release <release_id> --count 1000`. The
-generator updates backend macro input, the complete release manifest, frontend
-bootstrap route tables, and k6 load-test helpers together. The hosted frontend
+Warden routes are derived on demand, not generated into a shared static release
+catalog. For a route-shape rotation, update the Warden route variant seed
+metadata and release epoch in the deployment secret/release record:
+`FUN_BACKEND_WARDEN_VARIANT_SEED_BASE64`,
+`FUN_BACKEND_WARDEN_VARIANT_SEED_ID`,
+`FUN_BACKEND_WARDEN_VARIANT_SEED_VERSION`,
+`FUN_BACKEND_WARDEN_ROUTE_RELEASE_EPOCH`,
+`FUN_BACKEND_WARDEN_ROUTE_PACKAGE_DIGEST_BASE64`, and
+`FUN_BACKEND_WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_BASE64`. The hosted frontend
 must not bundle Warden variant IDs, the Warden variant catalog, or concrete
-Warden variant paths; it loads the actor's assigned Warden route map only after
-authenticated capability discovery. That route-map bootstrap currently requires
-the `developer` account role.
+Warden variant paths; it loads the actor's route map only after authenticated
+capability discovery. That route-map bootstrap currently requires the
+`developer` account role.
 
 ## Emergency Process Placeholder
 

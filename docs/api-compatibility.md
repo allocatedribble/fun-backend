@@ -10,29 +10,24 @@ contract immediately and treat deprecated fields as secrets until removed.
 ## Opaque Wire Routes
 
 Client-facing paths are intentionally nonsensical. Backend code uses readable
-semantic route IDs in `src/wire_api.rs`; generated macro invocations live in
-`src/wire_api_generated.rs`, the hosted frontend bundles only bootstrap
-non-Warden route paths in `frontend/src/wireApi.ts`, and the complete release
-manifest lives under `wire-api/releases/`.
+semantic route IDs in `src/wire_api.rs`. Bootstrap non-Warden route paths are
+committed in `frontend/src/wireApi.ts`; Warden route paths are derived only
+after account authentication and are cached in memory by the hosted frontend.
 
 Readable semantic route aliases are disabled by default. They can be mounted
 only for local development with `FUN_BACKEND_ENABLE_READABLE_API_ROUTES=true`,
 `FUN_BACKEND_DEV_MODE=true`, loopback bind, and loopback public base URL. Do
 not enable readable aliases in production or production-like staging.
 
-Warden routes are additionally version-shaped. Run
-`node tools/generate-wire-api.mjs --release <release_id> --count 1000` to
-generate a release on demand. The generator emits exactly 1,000 Warden wire
-variants per release into the backend and release manifest. The hosted UI does
-not include variant IDs, the variant catalog, or concrete Warden variant paths;
-after capability discovery it calls an authenticated bootstrap route that
-currently requires the `developer` account role and installs the actor's Warden
-route map in memory. k6 helpers carry a default concrete route map for local
-measurement only. Native Warden clients load their assigned variant on demand
-from the release manifest/distribution path. Each generated variant has
-distinct opaque path material for every Warden route, so different Warden client
-versions do not present the same observable route structure. These variants
-change routing shape only;
+Warden routes are account-version-shaped. There is no shared static Warden
+route catalog and no release file with a fixed family of 1,000 routes. The
+backend derives the actor's active route family from the route variant seed,
+release epoch, backend-authoritative date bucket, package digest, runtime
+binary digest, account policy scope, token binding, token generation epoch, and
+linked hardware subject. After capability discovery the hosted UI calls an
+authenticated bootstrap route that currently requires the `developer` account
+role and installs the actor's route map in memory. k6 helpers fetch that same
+route map during setup. These variants change routing shape only;
 authorization, capability, token, and response-schema checks remain the
 security boundary.
 

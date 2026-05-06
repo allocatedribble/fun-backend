@@ -37,30 +37,34 @@ export const options = {
 };
 
 export function setup() {
-  const ticketToken = resolveTicketToken();
-  const seed = initialList(ticketToken);
-  return { ticketToken, seed };
+  const auth = resolveTicketToken();
+  const routes = loadWardenRoutes(auth.routeBearerToken);
+  const seed = initialList(auth.ticketToken, routes);
+  return { ticketToken: auth.ticketToken, routes, seed };
 }
 
 export function adminSearch(data) {
   const draw = Math.random();
   if (draw < 0.20) {
-    emptyList(data.ticketToken);
+    emptyList(data.ticketToken, data.routes);
   } else if (draw < 0.45) {
-    displayNameSearch(data.ticketToken);
+    displayNameSearch(data.ticketToken, data.routes);
   } else if (draw < 0.65) {
-    exactEmailSearch(data.ticketToken);
+    exactEmailSearch(data.ticketToken, data.routes);
   } else if (draw < 0.85) {
-    statusFilter(data.ticketToken);
+    statusFilter(data.ticketToken, data.routes);
   } else {
-    detailLookup(data.ticketToken, data.seed.subjectId);
+    detailLookup(data.ticketToken, data.routes, data.seed.subjectId);
   }
   sleep(0.05);
 }
 
 function resolveTicketToken() {
   if (__ENV.FUN_BACKEND_WARDEN_TICKET_TOKEN) {
-    return __ENV.FUN_BACKEND_WARDEN_TICKET_TOKEN;
+    return {
+      ticketToken: __ENV.FUN_BACKEND_WARDEN_TICKET_TOKEN,
+      routeBearerToken: __ENV.FUN_BACKEND_WARDEN_ROUTE_TOKEN || __ENV.FUN_BACKEND_WARDEN_TICKET_TOKEN
+    };
   }
   const email = __ENV.FUN_BACKEND_ADMIN_EMAIL;
   const password = __ENV.FUN_BACKEND_ADMIN_PASSWORD;
@@ -84,11 +88,19 @@ function resolveTicketToken() {
   if (ticket.status !== 200) {
     fail(`warden_read ticket request failed: ${ticket.status}`);
   }
-  return ticket.json().ticket_token;
+  return { ticketToken: ticket.json().ticket_token, routeBearerToken: login.json().session_token };
 }
 
-function initialList(ticketToken) {
-  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25' }), { route: 'admin_list_seed' });
+function loadWardenRoutes(bearerToken) {
+  const response = getJson(bearerToken, wirePath('wardenWireRoutes'), { route: 'warden_route_manifest' });
+  if (response.status !== 200) {
+    fail(`warden route manifest failed: ${response.status}`);
+  }
+  return response.json().routes;
+}
+
+function initialList(ticketToken, routes) {
+  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25' }, {}, routes), { route: 'admin_list_seed' });
   if (response.status !== 200) {
     fail(`initial admin list failed: ${response.status}`);
   }
@@ -98,45 +110,45 @@ function initialList(ticketToken) {
   };
 }
 
-function emptyList(ticketToken) {
-  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25' }), { route: 'admin_list_empty' });
+function emptyList(ticketToken, routes) {
+  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25' }, {}, routes), { route: 'admin_list_empty' });
   recordList(response);
   emptyListTotal.add(1);
 }
 
-function displayNameSearch(ticketToken) {
+function displayNameSearch(ticketToken, routes) {
   const term = __ENV.FUN_BACKEND_WARDEN_DISPLAY_QUERY || 'Perf Operator 9';
-  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25', q: term }), {
+  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25', q: term }, {}, routes), {
     route: 'admin_list_display_search'
   });
   recordList(response);
   displaySearchTotal.add(1);
 }
 
-function exactEmailSearch(ticketToken) {
+function exactEmailSearch(ticketToken, routes) {
   const email = __ENV.FUN_BACKEND_WARDEN_EMAIL_QUERY || 'perf-operator-500@load.fun.test';
-  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25', q: email }), {
+  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25', q: email }, {}, routes), {
     route: 'admin_list_exact_email'
   });
   recordList(response);
   exactEmailSearchTotal.add(1);
 }
 
-function statusFilter(ticketToken) {
+function statusFilter(ticketToken, routes) {
   const status = __ENV.FUN_BACKEND_WARDEN_STATUS_QUERY || 'active';
-  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25', status }), {
+  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25', status }, {}, routes), {
     route: 'admin_list_status'
   });
   recordList(response);
   statusFilterTotal.add(1);
 }
 
-function detailLookup(ticketToken, subjectId) {
+function detailLookup(ticketToken, routes, subjectId) {
   if (!subjectId) {
-    emptyList(ticketToken);
+    emptyList(ticketToken, routes);
     return;
   }
-  const response = getJson(ticketToken, wirePath('adminWardenUserDetail', { subject_id: subjectId }), { route: 'admin_detail' });
+  const response = getJson(ticketToken, wirePath('adminWardenUserDetail', { subject_id: subjectId }, routes), { route: 'admin_detail' });
   detailLatency.add(response.timings.duration);
   check(response, {
     'detail returned OK': (res) => res.status === 200

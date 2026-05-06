@@ -54,27 +54,24 @@ hardening acceptance matrix lives in
 ## Services
 
 - Public client route paths are intentionally opaque. Code uses semantic route
-  IDs from `src/wire_api.rs`; `src/wire_api_generated.rs`,
-  `frontend/src/wireApi.ts`, `load-tests/wire-api.js`, and
-  `wire-api/releases/<release_id>.json` are generated from `wire-api/routes.json`.
+  IDs from `src/wire_api.rs`. Bootstrap routes are committed in Rust/TypeScript;
+  Warden routes are derived on demand per authenticated account token.
 - The external bootstrap route set exposes account registration, email
   verification, login, ticket issue/verify/revoke, logout, profile/capability
   discovery, authenticated Warden route-map loading, health, metrics, and admin
   role mutation under nonsensical path segments. Warden challenge/attestation,
   variant catalog/ticket/unlock/bundle, runtime evidence, admin
-  search/detail/action, and artifact routes are served only through generated
-  Warden variant paths.
-- `node tools/generate-wire-api.mjs --release <release_id> --count 1000`
-  generates the on-demand route release. Each release must contain exactly
-  1,000 Warden wire variants in the backend and release manifest. The hosted UI
-  bundles no Warden variant IDs, no Warden variant catalog, and no concrete
-  Warden variant paths; it loads the actor's assigned Warden route map on demand
-  through an authenticated bootstrap route after capability discovery. Load-test
-  helpers carry a default concrete route map for local measurement only. Native
-  Warden clients load their assigned variant on demand from the release
-  manifest/distribution path. Every generated variant uses a different external
-  path structure for every Warden route so Warden client versions do not share
-  the same observable API shape.
+  search/detail/action, and artifact routes are served only through
+  account-specific Warden variant paths.
+- Warden route variants are not pre-generated into a shared route catalog.
+  The backend deterministically derives the active route family from the route
+  variant seed, release epoch, backend-authoritative date bucket, package and
+  runtime digests, account policy scope, token binding, and linked hardware
+  subject. The hosted UI bundles no Warden variant IDs, no Warden variant
+  catalog, and no concrete Warden variant paths; it loads the actor's active
+  Warden route map on demand through an authenticated bootstrap route after
+  capability discovery. That bootstrap route currently requires the
+  `developer` account role.
 - Readable semantic aliases are disabled by default. `FUN_BACKEND_ENABLE_READABLE_API_ROUTES=true`
   is accepted only with `FUN_BACKEND_DEV_MODE=true`, loopback bind, and loopback
   public base URL; unsafe combinations fail startup.

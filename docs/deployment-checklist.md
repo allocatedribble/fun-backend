@@ -13,11 +13,14 @@ ticket references. Do not paste secrets into the checklist record.
 - [ ] `FUN_BACKEND_ADDR` is the intended service bind address.
 - [ ] `FUN_BACKEND_PUBLIC_BASE_URL` is HTTPS for non-loopback deployments.
 - [ ] `FUN_BACKEND_ENABLE_READABLE_API_ROUTES=false` or unset.
-- [ ] The active opaque wire API release was generated with
-  `node tools/generate-wire-api.mjs --release <release_id> --count 1000`.
-- [ ] `src/wire_api_generated.rs`, `frontend/src/wireApi.ts`,
-  `load-tests/wire-api.js`, and `wire-api/releases/<release_id>.json` are in
-  sync with the committed route spec.
+- [ ] `FUN_BACKEND_WARDEN_VARIANT_SEED_BASE64` is present in the deployment
+  secret store and is not reused across unrelated environments.
+- [ ] `FUN_BACKEND_WARDEN_VARIANT_SEED_ID`,
+  `FUN_BACKEND_WARDEN_VARIANT_SEED_VERSION`, and
+  `FUN_BACKEND_WARDEN_ROUTE_RELEASE_EPOCH` match the release record.
+- [ ] `FUN_BACKEND_WARDEN_ROUTE_PACKAGE_DIGEST_BASE64` and
+  `FUN_BACKEND_WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_BASE64` match the deployed
+  Warden package/runtime.
 - [ ] Hosted frontend bundles no Warden route variants; Warden route maps load
   only after account authentication and `developer` role discovery.
 - [ ] Hosted frontend development servers are not exposed to the public

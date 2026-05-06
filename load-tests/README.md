@@ -5,9 +5,9 @@ Warden admin search, and Warden artifact upload paths. They are intended for
 local disposable environments and controlled staging only. Do not run them
 against production without an explicit capacity window and test accounts.
 The scripts use the same opaque wire route contract as production clients; keep
-`load-tests/wire-api.js` in sync by running
-`node tools/generate-wire-api.mjs --release <release_id> --count 1000` when
-route shapes change.
+`load-tests/wire-api.js` limited to static bootstrap routes. Warden admin and
+artifact paths are fetched from `/p8/w9` at setup time and are derived
+per account/session token by the backend.
 
 ## Tool
 
@@ -79,10 +79,12 @@ $env:FUN_BACKEND_AUTH_PREFIX="auth-smoke-local"
 - Detail endpoint for the first listed subject, or
   `FUN_BACKEND_WARDEN_SUBJECT_ID`.
 
-Provide either a narrow Warden ticket or fake local admin credentials:
+Provide either a narrow Warden ticket plus a route-manifest bearer for the same
+developer account, or fake local admin credentials:
 
 ```powershell
 $env:FUN_BACKEND_WARDEN_TICKET_TOKEN="<redacted local warden_read ticket>"
+$env:FUN_BACKEND_WARDEN_ROUTE_TOKEN="<redacted local developer session or ticket>"
 k6 run load-tests/warden-admin-search.js
 ```
 
@@ -113,10 +115,12 @@ $env:FUN_BACKEND_WARDEN_STATUS_QUERY="active"
 - 8 MiB.
 - One over-limit payload, expected to return `413` or `429`.
 
-Provide either a narrow artifact upload ticket or fake local admin credentials:
+Provide either a narrow artifact upload ticket plus a route-manifest bearer for
+the same developer account, or fake local admin credentials:
 
 ```powershell
 $env:FUN_BACKEND_ARTIFACT_TICKET_TOKEN="<redacted local warden_artifact_upload ticket>"
+$env:FUN_BACKEND_WARDEN_ROUTE_TOKEN="<redacted local developer session or ticket>"
 k6 run load-tests/artifact-upload.js
 ```
 

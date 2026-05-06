@@ -102,6 +102,8 @@ pub struct AuthorizedBackendActor {
     pub auth_kind: BackendAuthKind,
     pub ticket_id: Option<Uuid>,
     pub ticket_issued_at: Option<OffsetDateTime>,
+    pub token_binding_digest: [u8; 32],
+    pub token_generation_epoch: u64,
 }
 
 const FRESH_DANGEROUS_TICKET_MAX_AGE: Duration = Duration::minutes(5);
@@ -557,15 +559,28 @@ async fn load_backend_actor_from_session(
     state: &AppState,
     token: &SecretString,
 ) -> Result<Option<AuthorizedBackendActor>, BackendError> {
+    #[derive(sqlx::FromRow)]
+    struct BackendSessionActorRow {
+        account_id: Uuid,
+        session_id: Uuid,
+        created_at: OffsetDateTime,
+        subject_id: Uuid,
+        status: AccountStatus,
+        display_name: String,
+        handle: String,
+    }
+
     let token_hash = state.token_hasher.hash_secret(token)?;
-    let Some(row) = sqlx::query!(
+    let Some(row) = sqlx::query_as::<_, BackendSessionActorRow>(
         r#"
         SELECT
-          s.account_id AS "account_id!",
-          a.subject_id AS "subject_id!",
-          a.status AS "status: AccountStatus",
-          p.display_name AS "display_name!",
-          p.handle AS "handle!"
+          s.account_id,
+          s.id AS session_id,
+          s.created_at,
+          a.subject_id,
+          a.status,
+          p.display_name,
+          p.handle
         FROM sessions s
         JOIN accounts a ON a.id = s.account_id
         JOIN account_profiles p ON p.account_id = a.id
@@ -574,8 +589,8 @@ async fn load_backend_actor_from_session(
           AND s.revoked_at IS NULL
           AND a.deleted_at IS NULL
         "#,
-        token_hash.as_slice()
     )
+    .bind(token_hash.as_slice())
     .fetch_optional(&state.pool)
     .await?
     else {
@@ -588,6 +603,7 @@ async fn load_backend_actor_from_session(
         ));
     }
     let capabilities = load_account_capabilities(&state.pool, row.account_id).await?;
+    let token_binding_digest = state.token_hasher.hash_bytes(row.session_id.as_bytes())?;
     Ok(Some(AuthorizedBackendActor {
         account_id: row.account_id,
         subject_id: row.subject_id,
@@ -597,6 +613,8 @@ async fn load_backend_actor_from_session(
         auth_kind: BackendAuthKind::Session,
         ticket_id: None,
         ticket_issued_at: None,
+        token_binding_digest,
+        token_generation_epoch: unix_epoch_seconds(row.created_at)?,
     }))
 }
 
@@ -604,16 +622,28 @@ async fn load_backend_actor_from_ticket(
     state: &AppState,
     token: &SecretString,
 ) -> Result<Option<AuthorizedBackendActor>, BackendError> {
+    #[derive(sqlx::FromRow)]
+    struct BackendTicketActorRow {
+        ticket_id: Uuid,
+        account_id: Uuid,
+        session_id: Option<Uuid>,
+        created_at: OffsetDateTime,
+        subject_id: Uuid,
+        display_name: String,
+        handle: String,
+    }
+
     let token_hash = state.token_hasher.hash_secret(token)?;
-    let Some(row) = sqlx::query!(
+    let Some(row) = sqlx::query_as::<_, BackendTicketActorRow>(
         r#"
         SELECT
-          t.id AS "ticket_id!",
-          t.account_id AS "account_id!",
-          t.created_at AS "created_at!",
-          a.subject_id AS "subject_id!",
-          p.display_name AS "display_name!",
-          p.handle AS "handle!"
+          t.id AS ticket_id,
+          t.account_id,
+          t.session_id,
+          t.created_at,
+          a.subject_id,
+          p.display_name,
+          p.handle
         FROM auth_tickets t
         JOIN accounts a ON a.id = t.account_id
         JOIN account_profiles p ON p.account_id = a.id
@@ -624,14 +654,19 @@ async fn load_backend_actor_from_ticket(
           AND a.status = 'active'::account_status
           AND a.deleted_at IS NULL
         "#,
-        token_hash.as_slice()
     )
+    .bind(token_hash.as_slice())
     .fetch_optional(&state.pool)
     .await?
     else {
         return Ok(None);
     };
     let capabilities = load_ticket_capabilities(&state.pool, row.ticket_id).await?;
+    let token_binding_digest = if let Some(session_id) = row.session_id {
+        state.token_hasher.hash_bytes(session_id.as_bytes())?
+    } else {
+        token_hash
+    };
     Ok(Some(AuthorizedBackendActor {
         account_id: row.account_id,
         subject_id: row.subject_id,
@@ -641,6 +676,8 @@ async fn load_backend_actor_from_ticket(
         auth_kind: BackendAuthKind::FunBackendTicket,
         ticket_id: Some(row.ticket_id),
         ticket_issued_at: Some(row.created_at),
+        token_binding_digest,
+        token_generation_epoch: unix_epoch_seconds(row.created_at)?,
     }))
 }
 
@@ -696,6 +733,10 @@ fn ensure_fresh_ticket_for_capability(
         ));
     }
     Ok(())
+}
+
+fn unix_epoch_seconds(value: OffsetDateTime) -> Result<u64, BackendError> {
+    u64::try_from(value.unix_timestamp()).map_err(|_| BackendError::Crypto)
 }
 
 async fn audit_denied_backend_capability(
@@ -792,6 +833,8 @@ mod tests {
             auth_kind,
             ticket_id: Some(Uuid::new_v4()),
             ticket_issued_at: issued_at,
+            token_binding_digest: [8; 32],
+            token_generation_epoch: 1,
         }
     }
 
@@ -1005,6 +1048,8 @@ mod tests {
             capabilities: vec![AuthCapability::WardenRead],
             ticket_id: Some(Uuid::new_v4()),
             ticket_issued_at: Some(OffsetDateTime::now_utc()),
+            token_binding_digest: [8; 32],
+            token_generation_epoch: 1,
         };
         let expected_request_id = Uuid::new_v4();
         let mut req =
