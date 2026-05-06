@@ -64,6 +64,27 @@ clear their in-memory Warden manifest, stop protected Warden requests, and let
 the launcher/session gate update or re-authenticate before protected mode
 continues.
 
+Release invalidation is intentionally broad. A new backend release must bump
+the release epoch and client build ID, and may also bump the route release salt,
+codec set epoch, body-shape set epoch, or backend route policy epoch. Those
+fields are included in the account variant root and signed manifest contract, so
+old concrete paths, query names, cookie-style bindings, body-shape plans, and
+protobuf descriptor commitments no longer match the server verifier. Unknown
+opaque Warden routes now return `update_required`, not a reusable route error.
+Code variant catalog/ticket/unlock requests must match the current build ID,
+package digest, runtime digest, and backend route policy epoch unless
+`FUN_BACKEND_WARDEN_ALLOW_PREVIOUS_CODE_VARIANTS_FOR_ROLLBACK=true` is set for
+an explicit rollback window.
+
+Emergency route revocation is configured with
+`FUN_BACKEND_WARDEN_MIN_SEED_VERSION`,
+`FUN_BACKEND_WARDEN_MIN_RELEASE_EPOCH`,
+`FUN_BACKEND_WARDEN_MIN_TOKEN_GENERATION_EPOCH`,
+`FUN_BACKEND_WARDEN_MIN_HARDWARE_REVOCATION_EPOCH`, and
+`FUN_BACKEND_WARDEN_REVOKED_ROUTE_FAMILY_DIGESTS_BASE64`. Requests below those
+floors, or matching a revoked route-family digest, receive `update_required` and
+must fetch a new manifest after update or re-authentication.
+
 Protected Warden POST bodies are also manifest-derived. The manifest includes a
 per-endpoint body-shape plan with account/date/release/endpoint-specific field
 name seeds, fragment wrapper families, proof slot placement, and descriptor

@@ -7,6 +7,11 @@ const wireApi = readFileSync(new URL('../src/wireApi.ts', import.meta.url), 'utf
 const requiredWireApiNeedles = [
   "export const wardenClientBuildHeader = 'x-fun-warden-client-build'",
   'export const wardenClientBuildId',
+  'VITE_FUN_WARDEN_BACKEND_ROUTE_POLICY_EPOCH',
+  'release_salt_digest',
+  'codec_set_epoch',
+  'body_shape_set_epoch',
+  'backend_route_policy_epoch',
   'function verifyWardenRouteManifest(',
   'function verifyWardenRouteManifestSignature(',
   'function isWardenRouteManifestCurrent(',

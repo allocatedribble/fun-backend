@@ -23,6 +23,11 @@ metadata and release epoch in the deployment secret/release record:
 `FUN_BACKEND_WARDEN_VARIANT_SEED_ID`,
 `FUN_BACKEND_WARDEN_VARIANT_SEED_VERSION`,
 `FUN_BACKEND_WARDEN_ROUTE_RELEASE_EPOCH`,
+`FUN_BACKEND_WARDEN_ROUTE_RELEASE_SALT_BASE64`,
+`FUN_BACKEND_WARDEN_CLIENT_BUILD_ID`,
+`FUN_BACKEND_WARDEN_CODEC_SET_EPOCH`,
+`FUN_BACKEND_WARDEN_BODY_SHAPE_SET_EPOCH`,
+`FUN_BACKEND_WARDEN_BACKEND_ROUTE_POLICY_EPOCH`,
 `FUN_BACKEND_WARDEN_ROUTE_PACKAGE_DIGEST_BASE64`, and
 `FUN_BACKEND_WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_BASE64`. The hosted frontend
 must not bundle Warden variant IDs, the Warden variant catalog, or concrete
@@ -34,6 +39,19 @@ request-counter proofs only; do not treat them as bearer credentials or paste
 them into incident notes. High-risk variant-ticket and VM-program routes carry
 a fresh derived-header nonce and the backend rejects replay. That manifest
 bootstrap currently requires the `developer` account role.
+
+For emergency route invalidation, raise only the narrow floor needed in the
+deployment secret record: `FUN_BACKEND_WARDEN_MIN_SEED_VERSION`,
+`FUN_BACKEND_WARDEN_MIN_RELEASE_EPOCH`,
+`FUN_BACKEND_WARDEN_MIN_TOKEN_GENERATION_EPOCH`, or
+`FUN_BACKEND_WARDEN_MIN_HARDWARE_REVOCATION_EPOCH`. To revoke one known account
+route family, add its 32-byte base64 digest to
+`FUN_BACKEND_WARDEN_REVOKED_ROUTE_FAMILY_DIGESTS_BASE64`. Old route material
+then receives `update_required` and must re-authenticate or update before
+protected mode continues. Keep
+`FUN_BACKEND_WARDEN_ALLOW_PREVIOUS_CODE_VARIANTS_FOR_ROLLBACK=false` except
+during a reviewed rollback window; enabling it permits previous package/runtime
+or backend-policy code variant material temporarily.
 
 Protected Warden POST bodies are not plain public API JSON. The manifest carries
 per-account body-shape plans; clients derive field names, fragment wrappers, and

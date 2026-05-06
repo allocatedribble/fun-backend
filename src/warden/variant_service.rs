@@ -1237,6 +1237,8 @@ async fn issue_variant_catalog_inner(
     state: &AppState,
     body: WardenVariantCatalogRequest,
 ) -> Result<WardenVariantCatalogResponse, BackendError> {
+    ensure_variant_authority_release_current(state, &body.authority)?;
+    ensure_variant_backend_policy_current(state, body.selection_input.backend_policy_epoch)?;
     validate_public_payload(
         "signed_package_metadata",
         body.signed_package_metadata.as_ref(),
@@ -1327,6 +1329,11 @@ async fn issue_variant_ticket_inner(
     state: &AppState,
     body: WardenVariantTicketRequest,
 ) -> Result<WardenVariantTicketResponse, BackendError> {
+    ensure_variant_authority_release_current(state, &body.authority)?;
+    ensure_variant_backend_policy_current(
+        state,
+        body.selected_code_variant.selected_by_backend_policy_epoch,
+    )?;
     let ticket_key = authority_signing_key(state, b"fun.backend.warden.ticket_signing_key.v1");
     let catalog_key = authority_signing_key(state, b"fun.backend.warden.catalog_signing_key.v1");
     let request = body.authority.as_authority_request();
@@ -1394,6 +1401,16 @@ async fn issue_vm_program_unlock_inner(
     let function_descriptor_digest = decode_digest_hex(&body.function_descriptor_digest)?;
     let package_digest = body.run_gate.package_status.package_id.as_bytes();
     let strategy_digest = body.run_gate.variant_strategy_digest.as_bytes();
+    ensure_variant_package_runtime_current(
+        state,
+        package_digest,
+        body.run_gate.runtime_binary_digest.as_bytes(),
+    )?;
+    ensure_variant_backend_policy_current(state, body.policy_epoch)?;
+    ensure_variant_backend_policy_current(
+        state,
+        body.selected_code_variant.selected_by_backend_policy_epoch,
+    )?;
     service
         .ensure_catalog_known(
             strategy_digest,
@@ -1879,6 +1896,79 @@ fn authority_signing_key(state: &AppState, label: &[u8]) -> SigningKey {
     SigningKey::from_bytes(&derive_authority_key(&state.config.warden_root_key, label))
 }
 
+fn ensure_variant_authority_release_current(
+    state: &AppState,
+    authority: &WardenVariantAuthorityIssueRequestOwned,
+) -> Result<(), BackendError> {
+    ensure_variant_package_runtime_current(
+        state,
+        authority.package_digest.as_bytes(),
+        authority.runtime_binary_digest.as_bytes(),
+    )?;
+    if !state
+        .config
+        .warden_route_variants
+        .allow_previous_code_variants_for_rollback
+        && variant_build_requires_update(&state.config.warden_route_variants, &authority.build_id)
+    {
+        return Err(BackendError::update_required());
+    }
+    Ok(())
+}
+
+fn ensure_variant_package_runtime_current(
+    state: &AppState,
+    package_digest: [u8; 32],
+    runtime_binary_digest: [u8; 32],
+) -> Result<(), BackendError> {
+    if variant_package_runtime_requires_update(
+        &state.config.warden_route_variants,
+        package_digest,
+        runtime_binary_digest,
+    ) {
+        return Err(BackendError::update_required());
+    }
+    Ok(())
+}
+
+fn ensure_variant_backend_policy_current(
+    state: &AppState,
+    backend_policy_epoch: u64,
+) -> Result<(), BackendError> {
+    if variant_backend_policy_requires_update(
+        &state.config.warden_route_variants,
+        backend_policy_epoch,
+    ) {
+        return Err(BackendError::update_required());
+    }
+    Ok(())
+}
+
+fn variant_build_requires_update(
+    config: &crate::config::WardenRouteVariantConfig,
+    build_id: &str,
+) -> bool {
+    !config.allow_previous_code_variants_for_rollback && build_id != config.min_client_build_id
+}
+
+fn variant_package_runtime_requires_update(
+    config: &crate::config::WardenRouteVariantConfig,
+    package_digest: [u8; 32],
+    runtime_binary_digest: [u8; 32],
+) -> bool {
+    !config.allow_previous_code_variants_for_rollback
+        && (package_digest != config.package_digest
+            || runtime_binary_digest != config.runtime_binary_digest)
+}
+
+fn variant_backend_policy_requires_update(
+    config: &crate::config::WardenRouteVariantConfig,
+    backend_policy_epoch: u64,
+) -> bool {
+    !config.allow_previous_code_variants_for_rollback
+        && backend_policy_epoch != config.backend_route_policy_epoch
+}
+
 fn derive_authority_key(root_key: &[u8; 32], label: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_keyed(root_key);
     hasher.update(label);
@@ -2130,9 +2220,10 @@ mod tests {
         WardenServerRunSecretShareHandle, WardenServerSelectedCodeVariant,
         WardenServerSelectedVariantFamily, WardenVariantServiceState, ensure_hardware_proof_fresh,
         ensure_unlock_material_ttl_fits_ticket, json_contains_forbidden_field,
-        validate_code_variant_coverage, variant_coverage_allowed_for_selection,
+        validate_code_variant_coverage, variant_backend_policy_requires_update,
+        variant_build_requires_update, variant_coverage_allowed_for_selection,
         variant_family_allowed_by_authority, variant_family_allowed_by_platform,
-        variant_selection_score,
+        variant_package_runtime_requires_update, variant_selection_score,
     };
     use fun_warden_core::{
         ChallengeNonceDigest, DeviceSubjectConfidenceClass, DeviceVariantAotArtifactDigests,
@@ -2141,6 +2232,8 @@ mod tests {
         WardenProtectionCoverageRequirement, WardenRuntimeBinaryDigest, WardenVmProgramUnlockClass,
     };
     use fun_warden_vm::{WARDEN_VM_PROGRAM_GATE_SCHEMA_VERSION, WardenHardwareRunProof};
+
+    use crate::config::WardenRouteVariantConfig;
 
     fn stored_entry(
         function_id: ProtectedFunctionId,
@@ -2274,6 +2367,45 @@ mod tests {
 
         assert!(debug.contains("backend_held_short_lived"));
         assert!(!debug.contains("unlock-share-secret-handle"));
+    }
+
+    #[test]
+    fn code_variant_release_material_is_current_unless_rollback_is_explicit() {
+        let mut config = WardenRouteVariantConfig::test_default();
+
+        assert!(!variant_build_requires_update(
+            &config,
+            &config.min_client_build_id
+        ));
+        assert!(variant_build_requires_update(&config, "previous-client"));
+        assert!(!variant_package_runtime_requires_update(
+            &config,
+            config.package_digest,
+            config.runtime_binary_digest,
+        ));
+        assert!(variant_package_runtime_requires_update(
+            &config,
+            [99; 32],
+            config.runtime_binary_digest,
+        ));
+        assert!(!variant_backend_policy_requires_update(
+            &config,
+            config.backend_route_policy_epoch
+        ));
+        assert!(variant_backend_policy_requires_update(
+            &config,
+            config.backend_route_policy_epoch + 1
+        ));
+
+        config.allow_previous_code_variants_for_rollback = true;
+        assert!(!variant_build_requires_update(&config, "previous-client"));
+        assert!(!variant_package_runtime_requires_update(
+            &config, [99; 32], [98; 32],
+        ));
+        assert!(!variant_backend_policy_requires_update(
+            &config,
+            config.backend_route_policy_epoch + 1
+        ));
     }
 
     #[tokio::test]

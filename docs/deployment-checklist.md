@@ -18,9 +18,23 @@ ticket references. Do not paste secrets into the checklist record.
 - [ ] `FUN_BACKEND_WARDEN_VARIANT_SEED_ID`,
   `FUN_BACKEND_WARDEN_VARIANT_SEED_VERSION`, and
   `FUN_BACKEND_WARDEN_ROUTE_RELEASE_EPOCH` match the release record.
+- [ ] `FUN_BACKEND_WARDEN_ROUTE_RELEASE_SALT_BASE64`,
+  `FUN_BACKEND_WARDEN_CLIENT_BUILD_ID`,
+  `FUN_BACKEND_WARDEN_CODEC_SET_EPOCH`,
+  `FUN_BACKEND_WARDEN_BODY_SHAPE_SET_EPOCH`, and
+  `FUN_BACKEND_WARDEN_BACKEND_ROUTE_POLICY_EPOCH` match the release record and
+  are bumped when their corresponding release surface changes.
 - [ ] `FUN_BACKEND_WARDEN_ROUTE_PACKAGE_DIGEST_BASE64` and
   `FUN_BACKEND_WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_BASE64` match the deployed
   Warden package/runtime.
+- [ ] Emergency revocation floors are reviewed:
+  `FUN_BACKEND_WARDEN_MIN_SEED_VERSION`,
+  `FUN_BACKEND_WARDEN_MIN_RELEASE_EPOCH`,
+  `FUN_BACKEND_WARDEN_MIN_TOKEN_GENERATION_EPOCH`,
+  `FUN_BACKEND_WARDEN_MIN_HARDWARE_REVOCATION_EPOCH`, and
+  `FUN_BACKEND_WARDEN_REVOKED_ROUTE_FAMILY_DIGESTS_BASE64`.
+- [ ] `FUN_BACKEND_WARDEN_ALLOW_PREVIOUS_CODE_VARIANTS_FOR_ROLLBACK=false`
+  unless an explicitly approved rollback window is active.
 - [ ] Hosted frontend bundles no Warden route variants or concrete Warden
   paths; compact Warden route manifests load only after account authentication
   and `developer` role discovery.

@@ -42,6 +42,20 @@ const WARDEN_VARIANT_SEED_ENV: &str = "FUN_BACKEND_WARDEN_VARIANT_SEED_BASE64";
 const WARDEN_VARIANT_SEED_ID_ENV: &str = "FUN_BACKEND_WARDEN_VARIANT_SEED_ID";
 const WARDEN_VARIANT_SEED_VERSION_ENV: &str = "FUN_BACKEND_WARDEN_VARIANT_SEED_VERSION";
 const WARDEN_ROUTE_RELEASE_EPOCH_ENV: &str = "FUN_BACKEND_WARDEN_ROUTE_RELEASE_EPOCH";
+const WARDEN_ROUTE_RELEASE_SALT_ENV: &str = "FUN_BACKEND_WARDEN_ROUTE_RELEASE_SALT_BASE64";
+const WARDEN_CLIENT_BUILD_ID_ENV: &str = "FUN_BACKEND_WARDEN_CLIENT_BUILD_ID";
+const WARDEN_CODEC_SET_EPOCH_ENV: &str = "FUN_BACKEND_WARDEN_CODEC_SET_EPOCH";
+const WARDEN_BODY_SHAPE_SET_EPOCH_ENV: &str = "FUN_BACKEND_WARDEN_BODY_SHAPE_SET_EPOCH";
+const WARDEN_BACKEND_ROUTE_POLICY_EPOCH_ENV: &str = "FUN_BACKEND_WARDEN_BACKEND_ROUTE_POLICY_EPOCH";
+const WARDEN_ALLOW_PREVIOUS_CODE_VARIANTS_FOR_ROLLBACK_ENV: &str =
+    "FUN_BACKEND_WARDEN_ALLOW_PREVIOUS_CODE_VARIANTS_FOR_ROLLBACK";
+const WARDEN_MIN_SEED_VERSION_ENV: &str = "FUN_BACKEND_WARDEN_MIN_SEED_VERSION";
+const WARDEN_MIN_RELEASE_EPOCH_ENV: &str = "FUN_BACKEND_WARDEN_MIN_RELEASE_EPOCH";
+const WARDEN_MIN_TOKEN_GENERATION_EPOCH_ENV: &str = "FUN_BACKEND_WARDEN_MIN_TOKEN_GENERATION_EPOCH";
+const WARDEN_MIN_HARDWARE_REVOCATION_EPOCH_ENV: &str =
+    "FUN_BACKEND_WARDEN_MIN_HARDWARE_REVOCATION_EPOCH";
+const WARDEN_REVOKED_ROUTE_FAMILY_DIGESTS_ENV: &str =
+    "FUN_BACKEND_WARDEN_REVOKED_ROUTE_FAMILY_DIGESTS_BASE64";
 const WARDEN_ROUTE_PACKAGE_DIGEST_ENV: &str = "FUN_BACKEND_WARDEN_ROUTE_PACKAGE_DIGEST_BASE64";
 const WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_ENV: &str =
     "FUN_BACKEND_WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_BASE64";
@@ -57,14 +71,77 @@ const DATA_KEY_ENV_PREFIX: &str = "FUN_BACKEND_DATA_KEY_";
 const DATA_KEY_ENV_SUFFIX: &str = "_BASE64";
 const MAX_RETENTION_DAYS: u32 = 10 * 365;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
+pub struct WardenRouteEmergencyRevocations {
+    pub min_seed_version: u64,
+    pub min_release_epoch: u64,
+    pub min_token_generation_epoch: u64,
+    pub min_hardware_revocation_epoch: u64,
+    pub revoked_route_family_digests: Vec<[u8; KEY_BYTES]>,
+}
+
+impl fmt::Debug for WardenRouteEmergencyRevocations {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WardenRouteEmergencyRevocations")
+            .field("min_seed_version", &self.min_seed_version)
+            .field("min_release_epoch", &self.min_release_epoch)
+            .field(
+                "min_token_generation_epoch",
+                &self.min_token_generation_epoch,
+            )
+            .field(
+                "min_hardware_revocation_epoch",
+                &self.min_hardware_revocation_epoch,
+            )
+            .field(
+                "revoked_route_family_digest_count",
+                &self.revoked_route_family_digests.len(),
+            )
+            .finish()
+    }
+}
+
+impl WardenRouteEmergencyRevocations {
+    pub fn new(
+        min_seed_version: u64,
+        min_release_epoch: u64,
+        min_token_generation_epoch: u64,
+        min_hardware_revocation_epoch: u64,
+        revoked_route_family_digests: Vec<[u8; KEY_BYTES]>,
+    ) -> Result<Self, BackendError> {
+        for digest in &revoked_route_family_digests {
+            validate_nonzero_bytes(WARDEN_REVOKED_ROUTE_FAMILY_DIGESTS_ENV, digest)?;
+        }
+        Ok(Self {
+            min_seed_version,
+            min_release_epoch,
+            min_token_generation_epoch,
+            min_hardware_revocation_epoch,
+            revoked_route_family_digests,
+        })
+    }
+
+    pub fn none() -> Self {
+        Self::new(0, 0, 0, 0, Vec::new()).expect("empty route revocation policy is valid")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct WardenRouteVariantConfig {
     pub global_seed: [u8; KEY_BYTES],
     pub seed_id: u64,
     pub seed_version: u64,
     pub release_epoch: u64,
+    pub release_salt_digest: [u8; KEY_BYTES],
+    pub min_client_build_id: String,
+    pub codec_set_epoch: u64,
+    pub body_shape_set_epoch: u64,
+    pub backend_route_policy_epoch: u64,
     pub package_digest: [u8; KEY_BYTES],
     pub runtime_binary_digest: [u8; KEY_BYTES],
+    pub allow_previous_code_variants_for_rollback: bool,
+    pub emergency_revocations: WardenRouteEmergencyRevocations,
 }
 
 impl fmt::Debug for WardenRouteVariantConfig {
@@ -75,40 +152,92 @@ impl fmt::Debug for WardenRouteVariantConfig {
             .field("seed_id", &self.seed_id)
             .field("seed_version", &self.seed_version)
             .field("release_epoch", &self.release_epoch)
+            .field(
+                "release_salt_digest_prefix",
+                &&self.release_salt_digest[..4],
+            )
+            .field("min_client_build_id", &self.min_client_build_id)
+            .field("codec_set_epoch", &self.codec_set_epoch)
+            .field("body_shape_set_epoch", &self.body_shape_set_epoch)
+            .field(
+                "backend_route_policy_epoch",
+                &self.backend_route_policy_epoch,
+            )
             .field("package_digest_prefix", &&self.package_digest[..4])
             .field(
                 "runtime_binary_digest_prefix",
                 &&self.runtime_binary_digest[..4],
             )
+            .field(
+                "allow_previous_code_variants_for_rollback",
+                &self.allow_previous_code_variants_for_rollback,
+            )
+            .field("emergency_revocations", &self.emergency_revocations)
             .finish()
     }
 }
 
 impl WardenRouteVariantConfig {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "validated route-release config intentionally mirrors deployment secret fields"
+    )]
     pub fn new(
         global_seed: [u8; KEY_BYTES],
         seed_id: u64,
         seed_version: u64,
         release_epoch: u64,
+        release_salt_digest: [u8; KEY_BYTES],
+        min_client_build_id: String,
+        codec_set_epoch: u64,
+        body_shape_set_epoch: u64,
+        backend_route_policy_epoch: u64,
         package_digest: [u8; KEY_BYTES],
         runtime_binary_digest: [u8; KEY_BYTES],
+        allow_previous_code_variants_for_rollback: bool,
+        emergency_revocations: WardenRouteEmergencyRevocations,
     ) -> Result<Self, BackendError> {
         validate_nonzero_u64(WARDEN_VARIANT_SEED_ID_ENV, seed_id)?;
         validate_nonzero_u64(WARDEN_VARIANT_SEED_VERSION_ENV, seed_version)?;
         validate_nonzero_u64(WARDEN_ROUTE_RELEASE_EPOCH_ENV, release_epoch)?;
+        validate_nonzero_u64(WARDEN_CODEC_SET_EPOCH_ENV, codec_set_epoch)?;
+        validate_nonzero_u64(WARDEN_BODY_SHAPE_SET_EPOCH_ENV, body_shape_set_epoch)?;
+        validate_nonzero_u64(
+            WARDEN_BACKEND_ROUTE_POLICY_EPOCH_ENV,
+            backend_route_policy_epoch,
+        )?;
+        validate_client_build_id(&min_client_build_id)?;
         validate_nonzero_bytes(WARDEN_VARIANT_SEED_ENV, &global_seed)?;
+        validate_nonzero_bytes(WARDEN_ROUTE_RELEASE_SALT_ENV, &release_salt_digest)?;
         validate_nonzero_bytes(WARDEN_ROUTE_PACKAGE_DIGEST_ENV, &package_digest)?;
         validate_nonzero_bytes(
             WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_ENV,
             &runtime_binary_digest,
         )?;
+        if emergency_revocations.min_seed_version > seed_version {
+            return Err(BackendError::Config(format!(
+                "{WARDEN_MIN_SEED_VERSION_ENV} must be less than or equal to {WARDEN_VARIANT_SEED_VERSION_ENV}."
+            )));
+        }
+        if emergency_revocations.min_release_epoch > release_epoch {
+            return Err(BackendError::Config(format!(
+                "{WARDEN_MIN_RELEASE_EPOCH_ENV} must be less than or equal to {WARDEN_ROUTE_RELEASE_EPOCH_ENV}."
+            )));
+        }
         Ok(Self {
             global_seed,
             seed_id,
             seed_version,
             release_epoch,
+            release_salt_digest,
+            min_client_build_id,
+            codec_set_epoch,
+            body_shape_set_epoch,
+            backend_route_policy_epoch,
             package_digest,
             runtime_binary_digest,
+            allow_previous_code_variants_for_rollback,
+            emergency_revocations,
         })
     }
 
@@ -118,8 +247,15 @@ impl WardenRouteVariantConfig {
             1,
             1,
             2_026_050_501,
+            default_release_salt_digest(2_026_050_501),
+            "developer-current".to_owned(),
+            1,
+            1,
+            1,
             *b"fun-warden-package-digest-000001",
             *b"fun-warden-runtime-digest-000001",
+            false,
+            WardenRouteEmergencyRevocations::none(),
         )
         .expect("test route variant config must be valid")
     }
@@ -403,14 +539,57 @@ fn env_bool(name: &str) -> Result<bool, BackendError> {
 }
 
 fn warden_route_variant_config_from_env() -> Result<WardenRouteVariantConfig, BackendError> {
+    let release_epoch = env_u64(WARDEN_ROUTE_RELEASE_EPOCH_ENV, 1)?;
     WardenRouteVariantConfig::new(
         decode_key(WARDEN_VARIANT_SEED_ENV)?,
         env_u64(WARDEN_VARIANT_SEED_ID_ENV, 1)?,
         env_u64(WARDEN_VARIANT_SEED_VERSION_ENV, 1)?,
-        env_u64(WARDEN_ROUTE_RELEASE_EPOCH_ENV, 1)?,
+        release_epoch,
+        warden_release_salt_digest_from_env(release_epoch)?,
+        env::var(WARDEN_CLIENT_BUILD_ID_ENV).unwrap_or_else(|_| "developer-current".to_owned()),
+        env_u64(WARDEN_CODEC_SET_EPOCH_ENV, 1)?,
+        env_u64(WARDEN_BODY_SHAPE_SET_EPOCH_ENV, 1)?,
+        env_u64(WARDEN_BACKEND_ROUTE_POLICY_EPOCH_ENV, 1)?,
         decode_key(WARDEN_ROUTE_PACKAGE_DIGEST_ENV)?,
         decode_key(WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_ENV)?,
+        env_bool(WARDEN_ALLOW_PREVIOUS_CODE_VARIANTS_FOR_ROLLBACK_ENV)?,
+        WardenRouteEmergencyRevocations::new(
+            env_u64(WARDEN_MIN_SEED_VERSION_ENV, 0)?,
+            env_u64(WARDEN_MIN_RELEASE_EPOCH_ENV, 0)?,
+            env_u64(WARDEN_MIN_TOKEN_GENERATION_EPOCH_ENV, 0)?,
+            env_u64(WARDEN_MIN_HARDWARE_REVOCATION_EPOCH_ENV, 0)?,
+            revoked_route_family_digests_from_env()?,
+        )?,
     )
+}
+
+fn warden_release_salt_digest_from_env(
+    release_epoch: u64,
+) -> Result<[u8; KEY_BYTES], BackendError> {
+    match optional_decode_key(WARDEN_ROUTE_RELEASE_SALT_ENV)? {
+        Some(salt) => {
+            validate_nonzero_bytes(WARDEN_ROUTE_RELEASE_SALT_ENV, &salt)?;
+            Ok(*blake3::hash(&salt).as_bytes())
+        }
+        None => Ok(default_release_salt_digest(release_epoch)),
+    }
+}
+
+fn default_release_salt_digest(release_epoch: u64) -> [u8; KEY_BYTES] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"fun-backend:warden:default-route-release-salt:v1");
+    hasher.update(&release_epoch.to_le_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+fn revoked_route_family_digests_from_env() -> Result<Vec<[u8; KEY_BYTES]>, BackendError> {
+    match env::var(WARDEN_REVOKED_ROUTE_FAMILY_DIGESTS_ENV) {
+        Ok(value) => decode_key_list(WARDEN_REVOKED_ROUTE_FAMILY_DIGESTS_ENV, &value),
+        Err(env::VarError::NotPresent) => Ok(Vec::new()),
+        Err(env::VarError::NotUnicode(_)) => Err(BackendError::Config(format!(
+            "{WARDEN_REVOKED_ROUTE_FAMILY_DIGESTS_ENV} must be valid Unicode."
+        ))),
+    }
 }
 
 fn password_work_config_from_env() -> Result<PasswordWorkConfig, BackendError> {
@@ -844,9 +1023,61 @@ fn validate_nonzero_bytes(name: &'static str, value: &[u8; KEY_BYTES]) -> Result
     Ok(())
 }
 
+fn validate_client_build_id(value: &str) -> Result<(), BackendError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 96
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(BackendError::Config(format!(
+            "{WARDEN_CLIENT_BUILD_ID_ENV} must be 1-96 ASCII letters, digits, dot, underscore, or hyphen."
+        )));
+    }
+    if trimmed != value {
+        return Err(BackendError::Config(format!(
+            "{WARDEN_CLIENT_BUILD_ID_ENV} must not contain leading or trailing whitespace."
+        )));
+    }
+    Ok(())
+}
+
+fn optional_decode_key(name: &str) -> Result<Option<[u8; KEY_BYTES]>, BackendError> {
+    match env::var(name) {
+        Ok(encoded) => decode_key_value(name, &encoded).map(Some),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(BackendError::Config(format!(
+            "{name} must be valid Unicode."
+        ))),
+    }
+}
+
 fn decode_key(name: &str) -> Result<[u8; KEY_BYTES], BackendError> {
     let encoded = required_env(name)?;
     decode_key_value(name, &encoded)
+}
+
+fn decode_key_list(
+    name: &'static str,
+    encoded_list: &str,
+) -> Result<Vec<[u8; KEY_BYTES]>, BackendError> {
+    let mut keys = Vec::new();
+    for encoded in encoded_list
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let key = decode_key_value(name, encoded)?;
+        validate_nonzero_bytes(name, &key)?;
+        if keys.contains(&key) {
+            return Err(BackendError::Config(format!(
+                "{name} must not contain duplicate digests."
+            )));
+        }
+        keys.push(key);
+    }
+    Ok(keys)
 }
 
 fn decode_key_value(name: &str, encoded: &str) -> Result<[u8; KEY_BYTES], BackendError> {
@@ -868,11 +1099,12 @@ mod tests {
 
     use super::{
         AbuseRateLimiterConfig, ClientIdentityConfig, DataRetentionPolicy, DbPoolConfig,
-        RateLimiterBackend, RegistrationDefaultRole, RequestBodyLimits, WardenRouteVariantConfig,
-        artifact_base64_wire_bytes, data_retention_policy_from_env_iter,
-        db_pool_config_from_env_iter, duration_millis, load_data_keys_from_env_iter,
-        normalize_data_key_id, public_url_is_loopback, registration_default_role_from_env,
-        request_body_limits_from_env_iter, validate_data_keys, validate_production_guards,
+        RateLimiterBackend, RegistrationDefaultRole, RequestBodyLimits,
+        WardenRouteEmergencyRevocations, WardenRouteVariantConfig, artifact_base64_wire_bytes,
+        data_retention_policy_from_env_iter, db_pool_config_from_env_iter, duration_millis,
+        load_data_keys_from_env_iter, normalize_data_key_id, public_url_is_loopback,
+        registration_default_role_from_env, request_body_limits_from_env_iter, validate_data_keys,
+        validate_production_guards,
     };
 
     #[test]
@@ -889,6 +1121,101 @@ mod tests {
         ] {
             assert_eq!(STANDARD.decode(encoded).unwrap().len(), 32);
         }
+    }
+
+    #[test]
+    fn route_variant_config_tracks_release_invalidation_epochs() {
+        let release_salt = [9; 32];
+        let release_salt_digest = *blake3::hash(&release_salt).as_bytes();
+        let revoked_family = [8; 32];
+        let emergency =
+            WardenRouteEmergencyRevocations::new(4, 7, 1_714_000_000, 3, vec![revoked_family])
+                .unwrap();
+
+        let config = WardenRouteVariantConfig::new(
+            [1; 32],
+            2,
+            4,
+            7,
+            release_salt_digest,
+            "release-7".to_owned(),
+            11,
+            13,
+            17,
+            [3; 32],
+            [4; 32],
+            false,
+            emergency,
+        )
+        .unwrap();
+
+        assert_eq!(config.release_salt_digest, release_salt_digest);
+        assert_eq!(config.min_client_build_id, "release-7");
+        assert_eq!(config.codec_set_epoch, 11);
+        assert_eq!(config.body_shape_set_epoch, 13);
+        assert_eq!(config.backend_route_policy_epoch, 17);
+        assert_eq!(
+            config.emergency_revocations.revoked_route_family_digests,
+            vec![revoked_family]
+        );
+    }
+
+    #[test]
+    fn route_variant_config_rejects_unsafe_invalidation_values() {
+        let emergency_seed_too_new =
+            WardenRouteEmergencyRevocations::new(5, 0, 0, 0, Vec::new()).unwrap();
+        assert!(
+            WardenRouteVariantConfig::new(
+                [1; 32],
+                2,
+                4,
+                7,
+                [2; 32],
+                "release-7".to_owned(),
+                1,
+                1,
+                1,
+                [3; 32],
+                [4; 32],
+                false,
+                emergency_seed_too_new,
+            )
+            .is_err()
+        );
+
+        let bad_client_build = WardenRouteVariantConfig::new(
+            [1; 32],
+            2,
+            4,
+            7,
+            [2; 32],
+            " release 7 ".to_owned(),
+            1,
+            1,
+            1,
+            [3; 32],
+            [4; 32],
+            false,
+            WardenRouteEmergencyRevocations::none(),
+        );
+        assert!(bad_client_build.is_err());
+    }
+
+    #[test]
+    fn release_salt_digest_and_revoked_family_lists_are_validated() {
+        assert_ne!(
+            super::default_release_salt_digest(10),
+            super::default_release_salt_digest(11)
+        );
+
+        let encoded = STANDARD.encode([7; 32]);
+        let decoded = super::decode_key_list("TEST_KEY_LIST", &encoded).unwrap();
+        assert_eq!(decoded, vec![[7; 32]]);
+
+        let duplicate = format!("{encoded},{encoded}");
+        assert!(super::decode_key_list("TEST_KEY_LIST", &duplicate).is_err());
+        assert!(super::validate_client_build_id("client_2026.05-7").is_ok());
+        assert!(super::validate_client_build_id("client 2026").is_err());
     }
 
     #[test]

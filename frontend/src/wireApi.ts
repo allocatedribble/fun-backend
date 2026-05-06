@@ -127,6 +127,10 @@ export type WardenAccountRouteManifest = {
   release_epoch: number;
   seed_id: number;
   seed_version: number;
+  release_salt_digest: number[];
+  codec_set_epoch: number;
+  body_shape_set_epoch: number;
+  backend_route_policy_epoch: number;
   date_bucket: WardenDateBucket;
   account_policy_scope_digest: number[];
   hardware_subject_digest: number[];
@@ -302,6 +306,21 @@ const expectedWardenReleaseEpoch = parsePositiveIntegerEnv(
   import.meta.env.VITE_FUN_WARDEN_RELEASE_EPOCH,
   defaultWardenReleaseEpoch
 );
+const expectedWardenCodecSetEpoch = parsePositiveIntegerEnv(
+  import.meta.env.VITE_FUN_WARDEN_CODEC_SET_EPOCH,
+  1
+);
+const expectedWardenBodyShapeSetEpoch = parsePositiveIntegerEnv(
+  import.meta.env.VITE_FUN_WARDEN_BODY_SHAPE_SET_EPOCH,
+  1
+);
+const expectedWardenBackendRoutePolicyEpoch = parsePositiveIntegerEnv(
+  import.meta.env.VITE_FUN_WARDEN_BACKEND_ROUTE_POLICY_EPOCH,
+  1
+);
+const expectedReleaseSaltDigestHex = normalizeOptionalDigestHex(
+  import.meta.env.VITE_FUN_WARDEN_RELEASE_SALT_DIGEST_HEX
+);
 const expectedPackageDigestHex = normalizeOptionalDigestHex(
   import.meta.env.VITE_FUN_WARDEN_PACKAGE_DIGEST_HEX
 );
@@ -433,6 +452,16 @@ function verifyWardenRouteManifest(manifest: WardenAccountRouteManifest): void {
       'Client update is required for this Warden release.'
     );
   }
+  if (
+    manifest.codec_set_epoch !== expectedWardenCodecSetEpoch ||
+    manifest.body_shape_set_epoch !== expectedWardenBodyShapeSetEpoch ||
+    manifest.backend_route_policy_epoch !== expectedWardenBackendRoutePolicyEpoch
+  ) {
+    throw new WardenRouteManifestError(
+      'update_required',
+      'Client update is required for this Warden route policy.'
+    );
+  }
   if (manifest.min_client_build_id !== wardenClientBuildId) {
     throw new WardenRouteManifestError(
       'update_required',
@@ -447,9 +476,11 @@ function verifyWardenRouteManifest(manifest: WardenAccountRouteManifest): void {
   }
   verifyDigestArray('account_policy_scope_digest', manifest.account_policy_scope_digest);
   verifyDigestArray('hardware_subject_digest', manifest.hardware_subject_digest);
+  verifyDigestArray('release_salt_digest', manifest.release_salt_digest);
   verifyDigestArray('package_digest', manifest.package_digest);
   verifyDigestArray('runtime_binary_digest', manifest.runtime_binary_digest);
   verifyDigestArray('account_route_family_digest', manifest.account_route_family_digest);
+  verifyExpectedDigest('release_salt_digest', manifest.release_salt_digest, expectedReleaseSaltDigestHex);
   verifyExpectedDigest('package_digest', manifest.package_digest, expectedPackageDigestHex);
   verifyExpectedDigest('runtime_binary_digest', manifest.runtime_binary_digest, expectedRuntimeDigestHex);
   verifyWardenRouteManifestSignature(manifest);
@@ -461,6 +492,9 @@ function isWardenRouteManifestCurrent(manifest: WardenAccountRouteManifest): boo
   return (
     manifest.schema_version === accountVariantSchemaVersion &&
     manifest.release_epoch === expectedWardenReleaseEpoch &&
+    manifest.codec_set_epoch === expectedWardenCodecSetEpoch &&
+    manifest.body_shape_set_epoch === expectedWardenBodyShapeSetEpoch &&
+    manifest.backend_route_policy_epoch === expectedWardenBackendRoutePolicyEpoch &&
     manifest.min_client_build_id === wardenClientBuildId &&
     dateBucketKindDiscriminants[manifest.date_bucket.bucket_kind] !== undefined &&
     manifest.not_before_epoch_ms <= now + manifestClockSkewMs &&

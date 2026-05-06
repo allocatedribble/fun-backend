@@ -97,6 +97,14 @@ hardening acceptance matrix lives in
   material. Each protected Warden response is stamped with a compact response
   schema, SHA-256 body digest, and Ed25519 response signature that the client
   verifies before using the JSON.
+- Every Warden release changes the manifest release epoch, client build ID,
+  release salt digest, codec/body-shape epochs, and backend route policy epoch.
+  Previous release paths, query names, cookie-style bindings, protobuf
+  descriptors, and code variant requests fail closed with `update_required`
+  unless the operator explicitly enables the rollback-only code variant flag.
+  Emergency revocation floors can invalidate route seed versions, release
+  epochs, token generation epochs, hardware revocation epochs, or specific
+  account route-family digests.
 - Readable semantic aliases are disabled by default. `FUN_BACKEND_ENABLE_READABLE_API_ROUTES=true`
   is accepted only with `FUN_BACKEND_DEV_MODE=true`, loopback bind, and loopback
   public base URL; unsafe combinations fail startup.

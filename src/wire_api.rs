@@ -31,6 +31,7 @@ use crate::{
         AssignableRole, AuthorizedBackendActor, load_account_capabilities, load_account_role_names,
         require_backend_actor, require_backend_role,
     },
+    config::WardenRouteVariantConfig,
     error::{BackendError, render_error, render_result},
     http::state_from_depot,
     request_body::install_canonical_json_payload,
@@ -41,7 +42,6 @@ use crate::{
 const WARDEN_ROUTE_MANIFEST_TTL: Duration = Duration::minutes(10);
 const WARDEN_ROUTE_MANIFEST_SKEW: Duration = Duration::seconds(30);
 const WARDEN_ROUTE_MANIFEST_SIGNATURE_ALGORITHM: &str = "blake3_keyed_route_manifest_mac_v1";
-const MIN_CLIENT_BUILD_ID: &str = "developer-current";
 const WARDEN_CLIENT_BUILD_ID_HEADER: &str = "x-fun-warden-client-build";
 const WARDEN_RESPONSE_SCHEMA_HEADER: &str = "x-fun-warden-response-schema";
 const WARDEN_RESPONSE_DIGEST_HEADER: &str = "x-fun-warden-response-digest";
@@ -156,7 +156,10 @@ pub async fn issue_warden_wire_routes(depot: &Depot, req: &mut Request, res: &mu
     };
     let result = async {
         let actor = require_backend_role(state, req, AssignableRole::Developer).await?;
-        ensure_current_warden_client_build(&request_header_values(req))?;
+        ensure_current_warden_client_build(
+            &state.config.warden_route_variants.min_client_build_id,
+            &request_header_values(req),
+        )?;
         warden_wire_route_map(state, &actor, OffsetDateTime::now_utc()).await
     }
     .await;
@@ -378,11 +381,16 @@ struct WardenRouteContext {
     runtime_binary_digest: WardenRuntimeBinaryDigest,
     account_policy_scope_digest: AccountPolicyScopeDigest,
     hardware_subject_digest: PairwiseDeviceSubjectDigest,
+    hardware_revocation_epoch: u64,
     account_variant_root: WardenAccountVariantRoot,
     account_route_family_digest: [u8; 32],
     cache_key: WardenRouteCacheKey,
     date_bucket: WardenDateBucket,
     release_epoch: u64,
+    release_salt_digest: [u8; 32],
+    codec_set_epoch: u64,
+    body_shape_set_epoch: u64,
+    backend_route_policy_epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -493,10 +501,7 @@ async fn resolve_warden_wire_route(
             });
         }
     }
-    Err(BackendError::not_found(
-        "unknown_warden_route_variant",
-        "Warden route variant is not active.",
-    ))
+    Err(BackendError::update_required())
 }
 
 async fn warden_route_context(
@@ -512,11 +517,19 @@ async fn warden_route_context(
             .map_err(|_| BackendError::Crypto)?;
     let account_policy_scope_digest = account_policy_scope_digest(state, actor).await?;
     let hardware_subject_digest = hardware_subject_digest(state, actor).await?;
+    let hardware_revocation_epoch = 0;
     let input = WardenAccountVariantInput {
         schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
         seed_id: state.config.warden_route_variants.seed_id,
         seed_version: state.config.warden_route_variants.seed_version,
         release_epoch: state.config.warden_route_variants.release_epoch,
+        release_salt_digest: state.config.warden_route_variants.release_salt_digest,
+        codec_set_epoch: state.config.warden_route_variants.codec_set_epoch,
+        body_shape_set_epoch: state.config.warden_route_variants.body_shape_set_epoch,
+        backend_route_policy_epoch: state
+            .config
+            .warden_route_variants
+            .backend_route_policy_epoch,
         date_bucket,
         package_digest,
         runtime_binary_digest,
@@ -524,7 +537,7 @@ async fn warden_route_context(
         token_binding_digest: actor.token_binding_digest,
         token_generation_epoch: actor.token_generation_epoch,
         hardware_subject_digest,
-        hardware_revocation_epoch: 0,
+        hardware_revocation_epoch,
         route_purpose: WardenVariantPurpose::HttpRouteFamily,
     };
     let cache_key = route_variant_cache_key(
@@ -534,6 +547,7 @@ async fn warden_route_context(
         account_policy_scope_digest,
         actor.token_generation_epoch,
         hardware_subject_digest,
+        hardware_revocation_epoch,
         None,
         "",
     );
@@ -550,17 +564,27 @@ async fn warden_route_context(
             }
         },
     )?;
-    Ok(WardenRouteContext {
+    let context = WardenRouteContext {
         package_digest,
         runtime_binary_digest,
         account_policy_scope_digest,
         hardware_subject_digest,
+        hardware_revocation_epoch,
         account_variant_root: cached_root.account_variant_root,
         account_route_family_digest: cached_root.account_route_family_digest,
         cache_key,
         date_bucket,
         release_epoch: state.config.warden_route_variants.release_epoch,
-    })
+        release_salt_digest: state.config.warden_route_variants.release_salt_digest,
+        codec_set_epoch: state.config.warden_route_variants.codec_set_epoch,
+        body_shape_set_epoch: state.config.warden_route_variants.body_shape_set_epoch,
+        backend_route_policy_epoch: state
+            .config
+            .warden_route_variants
+            .backend_route_policy_epoch,
+    };
+    ensure_route_revocation_current(state, &context, actor)?;
+    Ok(context)
 }
 
 fn build_warden_route_manifest(
@@ -586,6 +610,10 @@ fn build_warden_route_manifest(
         release_epoch: state.config.warden_route_variants.release_epoch,
         seed_id: state.config.warden_route_variants.seed_id,
         seed_version: state.config.warden_route_variants.seed_version,
+        release_salt_digest: context.release_salt_digest,
+        codec_set_epoch: context.codec_set_epoch,
+        body_shape_set_epoch: context.body_shape_set_epoch,
+        backend_route_policy_epoch: context.backend_route_policy_epoch,
         date_bucket: context.date_bucket,
         account_policy_scope_digest: context.account_policy_scope_digest,
         hardware_subject_digest: context.hardware_subject_digest,
@@ -594,7 +622,11 @@ fn build_warden_route_manifest(
         runtime_binary_digest: context.runtime_binary_digest,
         not_before_epoch_ms: unix_ms(not_before)?,
         expires_at_epoch_ms: unix_ms(expires_at)?,
-        min_client_build_id: String::from(MIN_CLIENT_BUILD_ID),
+        min_client_build_id: state
+            .config
+            .warden_route_variants
+            .min_client_build_id
+            .clone(),
         account_route_family_digest: context.account_route_family_digest,
         endpoint_plans,
         body_shape_plans,
@@ -1013,6 +1045,10 @@ fn sign_warden_route_manifest(
     update_hash_u64(&mut hasher, manifest.release_epoch);
     update_hash_u64(&mut hasher, manifest.seed_id);
     update_hash_u64(&mut hasher, manifest.seed_version);
+    update_hash_part(&mut hasher, &manifest.release_salt_digest);
+    update_hash_u64(&mut hasher, manifest.codec_set_epoch);
+    update_hash_u64(&mut hasher, manifest.body_shape_set_epoch);
+    update_hash_u64(&mut hasher, manifest.backend_route_policy_epoch);
     update_hash_u32(&mut hasher, manifest.date_bucket.utc_day);
     update_hash_u16(&mut hasher, manifest.date_bucket.bucket_kind.discriminant());
     update_hash_part(
@@ -1221,24 +1257,12 @@ async fn dispatch_resolved_warden_route(
             Method::POST => {
                 Handler::handle(&warden::artifacts::upload_artifact, req, depot, res, ctrl).await
             }
-            _ => render_error(
-                res,
-                BackendError::not_found(
-                    "unknown_warden_route_variant",
-                    "Warden route variant is not active.",
-                ),
-            ),
+            _ => render_error(res, BackendError::update_required()),
         },
         WireApiRoute::AdminWardenArtifactDetail => {
             Handler::handle(&warden::artifacts::get_artifact, req, depot, res, ctrl).await
         }
-        _ => render_error(
-            res,
-            BackendError::not_found(
-                "unknown_warden_route_variant",
-                "Warden route variant is not active.",
-            ),
-        ),
+        _ => render_error(res, BackendError::update_required()),
     }
 }
 
@@ -1396,10 +1420,7 @@ fn parse_raw_query_pairs(raw: &str) -> Vec<(String, String)> {
 }
 
 fn unknown_warden_route_variant() -> BackendError {
-    BackendError::not_found(
-        "unknown_warden_route_variant",
-        "Warden route variant is not active.",
-    )
+    BackendError::update_required()
 }
 
 fn route_cache_unavailable() -> BackendError {
@@ -1410,12 +1431,13 @@ fn route_cache_unavailable() -> BackendError {
 }
 
 fn ensure_current_warden_client_build(
+    expected_client_build_id: &str,
     headers: &BTreeMap<String, String>,
 ) -> Result<(), BackendError> {
     if headers
         .get(WARDEN_CLIENT_BUILD_ID_HEADER)
         .map(String::as_str)
-        == Some(MIN_CLIENT_BUILD_ID)
+        == Some(expected_client_build_id)
     {
         return Ok(());
     }
@@ -1432,6 +1454,38 @@ fn ensure_active_release_epoch(
     Ok(())
 }
 
+fn ensure_route_revocation_current(
+    state: &AppState,
+    context: &WardenRouteContext,
+    actor: &AuthorizedBackendActor,
+) -> Result<(), BackendError> {
+    if route_revocation_requires_update(
+        &state.config.warden_route_variants,
+        actor.token_generation_epoch,
+        context.hardware_revocation_epoch,
+        context.account_route_family_digest,
+    ) {
+        return Err(BackendError::update_required());
+    }
+    Ok(())
+}
+
+fn route_revocation_requires_update(
+    config: &WardenRouteVariantConfig,
+    token_generation_epoch: u64,
+    hardware_revocation_epoch: u64,
+    account_route_family_digest: [u8; 32],
+) -> bool {
+    let revocations = &config.emergency_revocations;
+    config.seed_version < revocations.min_seed_version
+        || config.release_epoch < revocations.min_release_epoch
+        || token_generation_epoch < revocations.min_token_generation_epoch
+        || hardware_revocation_epoch < revocations.min_hardware_revocation_epoch
+        || revocations
+            .revoked_route_family_digests
+            .contains(&account_route_family_digest)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn route_variant_cache_key(
     state: &AppState,
@@ -1440,17 +1494,46 @@ fn route_variant_cache_key(
     account_policy_scope_digest: AccountPolicyScopeDigest,
     token_generation_epoch: u64,
     hardware_subject_digest: PairwiseDeviceSubjectDigest,
+    hardware_revocation_epoch: u64,
     logical_endpoint: Option<WardenBackendApiEndpoint>,
     request_nonce: &str,
 ) -> WardenRouteCacheKey {
     let mut hasher = blake3::Hasher::new_keyed(&state.config.warden_route_variants.global_seed);
     update_hash_part(&mut hasher, b"fun-backend:warden:route_variant_cache:v1");
     update_hash_u64(&mut hasher, release_epoch);
+    update_hash_part(
+        &mut hasher,
+        &state.config.warden_route_variants.release_salt_digest,
+    );
+    update_hash_u64(
+        &mut hasher,
+        state.config.warden_route_variants.codec_set_epoch,
+    );
+    update_hash_u64(
+        &mut hasher,
+        state.config.warden_route_variants.body_shape_set_epoch,
+    );
+    update_hash_u64(
+        &mut hasher,
+        state
+            .config
+            .warden_route_variants
+            .backend_route_policy_epoch,
+    );
+    update_hash_part(
+        &mut hasher,
+        state
+            .config
+            .warden_route_variants
+            .min_client_build_id
+            .as_bytes(),
+    );
     update_hash_u32(&mut hasher, date_bucket.utc_day);
     update_hash_u16(&mut hasher, date_bucket.bucket_kind.discriminant());
     update_hash_part(&mut hasher, &account_policy_scope_digest.as_bytes());
     update_hash_u64(&mut hasher, token_generation_epoch);
     update_hash_part(&mut hasher, &hardware_subject_digest.as_bytes());
+    update_hash_u64(&mut hasher, hardware_revocation_epoch);
     match logical_endpoint {
         Some(endpoint) => {
             update_hash_part(&mut hasher, endpoint.as_str().as_bytes());
@@ -1530,6 +1613,8 @@ mod tests {
     use sha2::{Digest as _, Sha256};
     use time::{Duration, OffsetDateTime};
 
+    use crate::config::WardenRouteVariantConfig;
+
     fn bytes(value: u8) -> [u8; 32] {
         [value; 32]
     }
@@ -1557,6 +1642,10 @@ mod tests {
                 seed_id: 1,
                 seed_version: 1,
                 release_epoch: 17,
+                release_salt_digest: bytes(7),
+                codec_set_epoch: 1,
+                body_shape_set_epoch: 1,
+                backend_route_policy_epoch: 1,
                 date_bucket,
                 package_digest,
                 runtime_binary_digest,
@@ -1573,11 +1662,16 @@ mod tests {
             runtime_binary_digest,
             account_policy_scope_digest,
             hardware_subject_digest,
+            hardware_revocation_epoch: 0,
             account_variant_root: root,
             account_route_family_digest: family,
             cache_key: super::WardenRouteCacheKey(bytes(6)),
             date_bucket,
             release_epoch: 17,
+            release_salt_digest: bytes(7),
+            codec_set_epoch: 1,
+            body_shape_set_epoch: 1,
+            backend_route_policy_epoch: 1,
         }
     }
 
@@ -1750,22 +1844,65 @@ mod tests {
     fn manifest_bootstrap_requires_current_client_build_header() {
         let mut headers = BTreeMap::new();
 
-        assert!(super::ensure_current_warden_client_build(&headers).is_err());
+        assert!(super::ensure_current_warden_client_build("developer-current", &headers).is_err());
 
         headers.insert(
             String::from(super::WARDEN_CLIENT_BUILD_ID_HEADER),
             String::from("old-client"),
         );
-        let stale = super::ensure_current_warden_client_build(&headers)
+        let stale = super::ensure_current_warden_client_build("developer-current", &headers)
             .expect_err("stale client build must not receive a manifest");
         assert_eq!(stale.code(), "update_required");
 
         headers.insert(
             String::from(super::WARDEN_CLIENT_BUILD_ID_HEADER),
-            String::from(super::MIN_CLIENT_BUILD_ID),
+            String::from("developer-current"),
         );
-        super::ensure_current_warden_client_build(&headers)
+        super::ensure_current_warden_client_build("developer-current", &headers)
             .expect("current client build may load the manifest");
+    }
+
+    #[test]
+    fn emergency_route_revocation_invalidates_old_route_material() {
+        let family_digest = bytes(42);
+        let mut config = WardenRouteVariantConfig::test_default();
+
+        assert!(!super::route_revocation_requires_update(
+            &config,
+            100,
+            0,
+            family_digest
+        ));
+
+        config.emergency_revocations =
+            crate::config::WardenRouteEmergencyRevocations::new(0, 0, 101, 0, Vec::new())
+                .expect("token floor revocation");
+        assert!(super::route_revocation_requires_update(
+            &config,
+            100,
+            0,
+            family_digest
+        ));
+
+        config.emergency_revocations =
+            crate::config::WardenRouteEmergencyRevocations::new(0, 0, 0, 1, Vec::new())
+                .expect("hardware floor revocation");
+        assert!(super::route_revocation_requires_update(
+            &config,
+            100,
+            0,
+            family_digest
+        ));
+
+        config.emergency_revocations =
+            crate::config::WardenRouteEmergencyRevocations::new(0, 0, 0, 0, vec![family_digest])
+                .expect("family digest revocation");
+        assert!(super::route_revocation_requires_update(
+            &config,
+            100,
+            0,
+            family_digest
+        ));
     }
 
     #[test]
