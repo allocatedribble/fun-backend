@@ -52,6 +52,13 @@ ticket references. Do not paste secrets into the checklist record.
   tickets/capabilities where applicable, hardware proof where applicable,
   package/runtime/VM ABI binding, signed variant catalogs, sealed-program
   gates, replay protection, and canonical request digest validation.
+- [ ] Warden codegen plans are account-derived from the same route variant root
+  and bind handler islands, opcode numbering, register remaps, block layout,
+  function inflation, sealed-program selection, AOT selection, and strategy
+  digest before catalog, ticket, bundle, or unlock material is accepted.
+- [ ] VM program bundle requests use the account-derived opaque `bundle_ref`
+  from the selected catalog response; no client route uses raw package/strategy
+  digest path segments for bundle fetches.
 - [ ] Warden logs and diagnostics contain only classes and short prefixes for
   route/security events, never raw tokens, raw hardware IDs, raw global seeds,
   account variant roots, raw route seeds, server unlock shares, device proof

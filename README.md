@@ -84,7 +84,9 @@ hardening acceptance matrix lives in
   before authorization or handler parsing. That bootstrap route currently
   requires the `developer` account role. Variant ticket, VM program bundle, and
   VM program unlock paths also bind a fresh per-request nonce carried in a
-  derived header and rejected on replay.
+  derived header and rejected on replay. VM program bundle delivery uses an
+  account-derived opaque `bundle_ref`, not raw package/strategy digest path
+  segments.
 - Protected Warden production traffic enters through the catch-all wire
   dispatcher, not static Warden route registrations. The dispatcher authenticates
   the actor, builds a compact route-variant cache key from release/date/policy/
@@ -169,7 +171,14 @@ and returns only a sealed bundle reference plus a redacted unlock policy
 summary. Variant entries bind package/runtime/VM ABI, protection coverage,
 optional function contract, sealed-program, handler-island, inflation,
 opcode-numbering, register-remap, block-layout, and superinstruction strategy
-digests. Runtime-policy JIT
+digests. The backend now derives the authoritative codegen plan from the
+account route variant root, covering handler island selection, opcode numbering,
+register remap, block layout, function inflation, superinstruction strategy,
+sealed-program selection, AOT artifact selection, and the strategy digest.
+Catalog entries, variant tickets, VM unlock run gates, and bundle delivery must
+match that account-derived plan, so account, hardware, token, date, and release
+changes produce different protected VM program variants and sealed bundle
+references. Runtime-policy JIT
 variants are selectable only when the signed backend policy and platform gates
 permit them; otherwise the service demotes to interpreter, quickened,
 superinstruction, AOT, cathedral-inflated, or observation-only families.

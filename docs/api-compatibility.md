@@ -41,7 +41,9 @@ because JavaScript cannot set `HttpOnly` cookies. Non-browser clients may send
 the equivalent cookie-style header. No shape field carries raw tokens, raw
 hardware IDs, account IDs, or full digest material. High-risk variant ticket,
 VM program bundle, and VM program unlock routes still include a fresh
-per-request nonce in a separately derived header. The backend recomputes the
+per-request nonce in a separately derived header. VM program bundle delivery
+uses an account-derived opaque `bundle_ref` path parameter, not raw
+package/strategy digest path segments. The backend recomputes the
 expected path and binding shapes before dispatch and rejects stale date buckets,
 old release epochs, malformed shape values, wrong ordering, and nonce replay.
 k6 helpers fetch the same manifest during setup. These variants change routing
@@ -97,9 +99,19 @@ old concrete paths, query names, cookie-style bindings, body-shape plans, and
 protobuf descriptor commitments no longer match the server verifier. Unknown
 opaque Warden routes now return `update_required`, not a reusable route error.
 Code variant catalog/ticket/unlock requests must match the current build ID,
-package digest, runtime digest, and backend route policy epoch unless
+package digest, runtime digest, account-derived codegen plan, opaque bundle
+reference, and backend route policy epoch unless
 `FUN_BACKEND_WARDEN_ALLOW_PREVIOUS_CODE_VARIANTS_FOR_ROLLBACK=true` is set for
 an explicit rollback window.
+
+The account codegen plan is derived from the same account variant root as route
+material. It binds handler island selection, opcode numbering, register remap,
+block layout, function inflation, superinstruction strategy, sealed-program
+selection, AOT artifact selection, and the resulting strategy digest. Catalog
+entries, variant tickets, VM unlock run gates, and bundle delivery must match
+that backend-derived plan. Different accounts, linked hardware subjects, token
+generations, date buckets, or releases therefore receive different protected VM
+program variants and different sealed bundle references.
 
 Emergency route revocation is configured with
 `FUN_BACKEND_WARDEN_MIN_SEED_VERSION`,

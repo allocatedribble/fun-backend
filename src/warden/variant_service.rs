@@ -12,8 +12,9 @@ use fun_warden_core::{
     DeviceVariantFallbackPolicy, DeviceVariantPolicyMode, DeviceVariantStrategyBinding,
     DeviceVariantSuperinstructionStrategyDigest, ExecutionMode, PackageValidationStatus,
     PolicyDecision, ProtectedFunctionId, ProtectedPackageId, SignedVariantSelectionReceipt,
-    ValidatedDeviceSubject, WardenProtectionCoverage, WardenProtectionCoverageRequirement,
-    WardenRuntimeBinaryDigest, WardenVmProgramUnlockCachePolicy, WardenVmProgramUnlockClass,
+    ValidatedDeviceSubject, WardenAccountCodegenVariantPlan, WardenProtectionCoverage,
+    WardenProtectionCoverageRequirement, WardenRuntimeBinaryDigest,
+    WardenVmProgramUnlockCachePolicy, WardenVmProgramUnlockClass,
 };
 use fun_warden_protocol::Digest32;
 use fun_warden_variant_authority::{
@@ -76,6 +77,7 @@ pub struct WardenVariantServiceState {
     equivalence: RwLock<BTreeMap<EquivalenceKey, StoredEquivalenceCertification>>,
     catalogs: RwLock<BTreeMap<[u8; 32], StoredVariantCatalog>>,
     bundles: RwLock<BTreeMap<BundleKey, StoredVmProgramBundle>>,
+    bundle_refs: RwLock<BTreeMap<String, BundleKey>>,
     unlock_material: RwLock<BTreeMap<String, WardenIssuedVmProgramUnlockMaterial>>,
     runtime_evidence_count: RwLock<u64>,
 }
@@ -97,6 +99,11 @@ impl fmt::Debug for WardenVariantServiceState {
             .try_read()
             .map(|bundles| bundles.len())
             .unwrap_or_default();
+        let bundle_reference_count = self
+            .bundle_refs
+            .try_read()
+            .map(|bundle_refs| bundle_refs.len())
+            .unwrap_or_default();
         let unlock_material_count = self
             .unlock_material
             .try_read()
@@ -113,6 +120,7 @@ impl fmt::Debug for WardenVariantServiceState {
             .field("equivalence_count", &equivalence_count)
             .field("catalog_count", &catalog_count)
             .field("bundle_count", &bundle_count)
+            .field("bundle_reference_count", &bundle_reference_count)
             .field("unlock_material_count", &unlock_material_count)
             .field("runtime_evidence_count", &runtime_evidence_count)
             .finish()
@@ -126,7 +134,7 @@ struct EquivalenceKey {
     function_descriptor_digest: [u8; 32],
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 struct BundleKey {
     package_digest: [u8; 32],
     strategy_digest: [u8; 32],
@@ -334,6 +342,26 @@ pub struct WardenVariantAuthorityIssueRequestOwned {
 }
 
 impl WardenVariantAuthorityIssueRequestOwned {
+    fn apply_account_codegen_plan(
+        &mut self,
+        codegen_plan: &WardenAccountCodegenVariantPlan,
+    ) -> Result<(), BackendError> {
+        let strategy_binding = codegen_plan
+            .strategy_binding()
+            .map_err(|_| BackendError::Crypto)?;
+        self.handler_island_plan = strategy_binding;
+        self.selected_superinstruction_strategy_digest = codegen_plan
+            .superinstruction_strategy
+            .superinstruction_strategy_digest;
+        self.signed_aot_artifact_digests = codegen_plan
+            .signed_aot_artifact_digests()
+            .map_err(|_| BackendError::Crypto)?;
+        self.jit_policy_epoch = codegen_plan
+            .aot_variant_selection
+            .runtime_jit_policy_epoch();
+        Ok(())
+    }
+
     fn as_authority_request(&self) -> WardenVariantAuthorityIssueRequest<'_> {
         WardenVariantAuthorityIssueRequest {
             subject: self.subject,
@@ -718,7 +746,9 @@ impl StoredCodeVariantEntry {
 fn validate_code_variant_catalog_entries(
     entries: &[WardenCodeVariantCatalogEntry],
     authority: &WardenVariantAuthorityIssueRequestOwned,
+    codegen_plan: &WardenAccountCodegenVariantPlan,
     strategy_digest: [u8; 32],
+    sealed_bundle_ref: &str,
 ) -> Result<BTreeMap<CodeVariantKey, StoredCodeVariantEntry>, BackendError> {
     if entries.is_empty() || entries.len() > MAX_WARDEN_CODE_VARIANT_CATALOG_ENTRIES {
         return Err(BackendError::bad_request(
@@ -729,7 +759,13 @@ fn validate_code_variant_catalog_entries(
 
     let mut stored = BTreeMap::new();
     for entry in entries {
-        let stored_entry = validate_code_variant_entry(entry, authority, strategy_digest)?;
+        let stored_entry = validate_code_variant_entry(
+            entry,
+            authority,
+            codegen_plan,
+            strategy_digest,
+            sealed_bundle_ref,
+        )?;
         if stored.insert(stored_entry.key(), stored_entry).is_some() {
             return Err(BackendError::bad_request(
                 "warden_code_variant_duplicate",
@@ -743,7 +779,9 @@ fn validate_code_variant_catalog_entries(
 fn validate_code_variant_entry(
     entry: &WardenCodeVariantCatalogEntry,
     authority: &WardenVariantAuthorityIssueRequestOwned,
+    codegen_plan: &WardenAccountCodegenVariantPlan,
     strategy_digest: [u8; 32],
+    sealed_bundle_ref: &str,
 ) -> Result<StoredCodeVariantEntry, BackendError> {
     if entry.variant_id == 0 {
         return Err(BackendError::bad_request(
@@ -781,9 +819,13 @@ fn validate_code_variant_entry(
     }
     validate_variant_profile_for_authority(entry.profile, authority.policy_mode)?;
     validate_variant_unlock_class(entry.family, entry.profile, entry.unlock_class)?;
-    if let Some(bundle_ref) = entry.sealed_bundle_ref.as_deref() {
-        validate_public_reference(bundle_ref)?;
+    if entry.sealed_bundle_ref.as_deref() != Some(sealed_bundle_ref) {
+        return Err(BackendError::forbidden(
+            "warden_account_bundle_ref_mismatch",
+            "Warden sealed bundle reference does not match the account-derived code variant.",
+        ));
     }
+    validate_public_reference(sealed_bundle_ref)?;
 
     let function_contract_digest =
         validate_code_variant_coverage(entry.coverage, entry.function_contract_digest.as_deref())?;
@@ -801,31 +843,24 @@ fn validate_code_variant_entry(
         decode_nonzero_digest_field(&entry.block_layout_digest, "block_layout_digest")?;
     let superinstruction_strategy_digest = entry.superinstruction_strategy_digest.as_bytes();
 
-    if handler_island_digest
-        != authority
-            .handler_island_plan
-            .handler_island_digest
-            .as_bytes()
+    if handler_island_digest != codegen_plan.handler_island.handler_island_digest.as_bytes()
+        || inflation_digest != codegen_plan.function_inflation.function_inflation_digest
         || opcode_numbering_digest
-            != authority
-                .handler_island_plan
+            != codegen_plan
+                .opcode_numbering
                 .opcode_numbering_digest
                 .as_bytes()
-        || register_remap_digest
-            != authority
-                .handler_island_plan
-                .register_remap_digest
-                .as_bytes()
-        || block_layout_digest != authority.handler_island_plan.block_layout_digest.as_bytes()
+        || register_remap_digest != codegen_plan.register_remap.register_remap_digest.as_bytes()
+        || block_layout_digest != codegen_plan.block_layout.block_layout_digest.as_bytes()
         || superinstruction_strategy_digest
-            != authority
-                .handler_island_plan
+            != codegen_plan
+                .superinstruction_strategy
                 .superinstruction_strategy_digest
                 .as_bytes()
     {
         return Err(BackendError::forbidden(
-            "warden_code_variant_strategy_mismatch",
-            "Warden code variant digest fields do not match the signed strategy.",
+            "warden_account_codegen_plan_mismatch",
+            "Warden code variant digest fields do not match the account-derived codegen plan.",
         ));
     }
 
@@ -846,7 +881,7 @@ fn validate_code_variant_entry(
         profile: entry.profile,
         revocation_epoch: entry.revocation_epoch,
         strategy_digest,
-        sealed_bundle_ref: entry.sealed_bundle_ref.clone(),
+        sealed_bundle_ref: Some(sealed_bundle_ref.to_owned()),
         revoked: false,
     })
 }
@@ -1174,13 +1209,14 @@ pub async fn issue_variant_catalog(depot: &Depot, req: &mut Request, res: &mut R
     let result = async {
         let state = state_from_depot(depot)?;
         let _actor = require_backend_capability(state, req, AuthCapability::WardenRead).await?;
+        let codegen_plan = account_codegen_plan_from_request(req)?;
         let body = parse_json::<WardenVariantCatalogRequest>(
             req,
             state.config.request_body_limits.max_json_body_bytes(),
             "invalid_warden_variant_catalog_request",
         )
         .await?;
-        let response = issue_variant_catalog_inner(state, body).await?;
+        let response = issue_variant_catalog_inner(state, body, codegen_plan).await?;
         Ok(response)
     }
     .await;
@@ -1192,13 +1228,14 @@ pub async fn issue_variant_ticket(depot: &Depot, req: &mut Request, res: &mut Re
     let result = async {
         let state = state_from_depot(depot)?;
         let _actor = require_backend_capability(state, req, AuthCapability::WardenRead).await?;
+        let codegen_plan = account_codegen_plan_from_request(req)?;
         let body = parse_json::<WardenVariantTicketRequest>(
             req,
             state.config.request_body_limits.max_json_body_bytes(),
             "invalid_warden_variant_ticket_request",
         )
         .await?;
-        let response = issue_variant_ticket_inner(state, body).await?;
+        let response = issue_variant_ticket_inner(state, body, codegen_plan).await?;
         Ok(response)
     }
     .await;
@@ -1210,14 +1247,20 @@ pub async fn issue_vm_program_unlock(depot: &Depot, req: &mut Request, res: &mut
     let result = async {
         let state = state_from_depot(depot)?;
         let _actor = require_backend_capability(state, req, AuthCapability::WardenRead).await?;
+        let codegen_plan = account_codegen_plan_from_request(req)?;
         let body = parse_json::<WardenVmProgramUnlockRequest>(
             req,
             state.config.request_body_limits.max_json_body_bytes(),
             "invalid_vm_program_unlock_request",
         )
         .await?;
-        let response =
-            issue_vm_program_unlock_inner(Arc::clone(&state.warden_variants), state, body).await?;
+        let response = issue_vm_program_unlock_inner(
+            Arc::clone(&state.warden_variants),
+            state,
+            body,
+            codegen_plan,
+        )
+        .await?;
         Ok(response)
     }
     .await;
@@ -1229,9 +1272,24 @@ pub async fn get_vm_program_bundle(depot: &Depot, req: &mut Request, res: &mut R
     let result = async {
         let state = state_from_depot(depot)?;
         let _actor = require_backend_capability(state, req, AuthCapability::WardenRead).await?;
-        let package = path_digest(req, "package")?;
-        let strategy = path_digest(req, "strategy")?;
-        state.warden_variants.load_bundle(package, strategy).await
+        let codegen_plan = account_codegen_plan_from_request(req)?;
+        let bundle_ref = path_param(req, "bundle_ref")?;
+        let expected_bundle_ref = account_derived_sealed_bundle_ref(
+            &codegen_plan,
+            ProtectedPackageId::new(state.config.warden_route_variants.package_digest)
+                .map_err(|_| BackendError::Crypto)?,
+            WardenRuntimeBinaryDigest::new(
+                state.config.warden_route_variants.runtime_binary_digest,
+            )
+            .map_err(|_| BackendError::Crypto)?,
+        );
+        if bundle_ref != expected_bundle_ref {
+            return Err(BackendError::forbidden(
+                "warden_account_bundle_ref_mismatch",
+                "Warden sealed bundle reference does not match this account route.",
+            ));
+        }
+        state.warden_variants.load_bundle_by_ref(&bundle_ref).await
     }
     .await;
     render_result(res, result);
@@ -1274,8 +1332,10 @@ pub async fn submit_runtime_evidence(depot: &Depot, req: &mut Request, res: &mut
 
 async fn issue_variant_catalog_inner(
     state: &AppState,
-    body: WardenVariantCatalogRequest,
+    mut body: WardenVariantCatalogRequest,
+    codegen_plan: WardenAccountCodegenVariantPlan,
 ) -> Result<WardenVariantCatalogResponse, BackendError> {
+    body.authority.apply_account_codegen_plan(&codegen_plan)?;
     ensure_variant_authority_release_current(state, &body.authority)?;
     ensure_variant_backend_policy_current(state, body.selection_input.backend_policy_epoch)?;
     validate_public_payload(
@@ -1298,11 +1358,19 @@ async fn issue_variant_catalog_inner(
         .digest()
         .map_err(|_| BackendError::forbidden("warden_strategy_denied", "Variant strategy denied."))?
         .as_bytes();
+    ensure_account_codegen_strategy_digest(&codegen_plan, strategy_digest)?;
     let handler_digest = request.handler_island_plan.handler_island_digest.as_bytes();
+    let sealed_bundle_ref = account_derived_sealed_bundle_ref(
+        &codegen_plan,
+        request.package_digest,
+        request.runtime_binary_digest,
+    );
     let entries = validate_code_variant_catalog_entries(
         &body.code_variant_entries,
         &body.authority,
+        &codegen_plan,
         strategy_digest,
+        &sealed_bundle_ref,
     )?;
     let selected_entry = select_server_code_variant(
         entries.values(),
@@ -1341,6 +1409,7 @@ async fn issue_variant_catalog_inner(
             .store_bundle(
                 request.package_digest.as_bytes(),
                 strategy_digest,
+                sealed_bundle_ref,
                 metadata,
                 bundle,
             )
@@ -1366,8 +1435,10 @@ async fn issue_variant_catalog_inner(
 
 async fn issue_variant_ticket_inner(
     state: &AppState,
-    body: WardenVariantTicketRequest,
+    mut body: WardenVariantTicketRequest,
+    codegen_plan: WardenAccountCodegenVariantPlan,
 ) -> Result<WardenVariantTicketResponse, BackendError> {
+    body.authority.apply_account_codegen_plan(&codegen_plan)?;
     ensure_variant_authority_release_current(state, &body.authority)?;
     ensure_variant_backend_policy_current(
         state,
@@ -1381,6 +1452,15 @@ async fn issue_variant_ticket_inner(
         .digest()
         .map_err(|_| BackendError::forbidden("warden_strategy_denied", "Variant strategy denied."))?
         .as_bytes();
+    ensure_account_codegen_strategy_digest(&codegen_plan, strategy_digest)?;
+    ensure_selected_variant_uses_account_bundle_ref(
+        &body.selected_code_variant,
+        &account_derived_sealed_bundle_ref(
+            &codegen_plan,
+            request.package_digest,
+            request.runtime_binary_digest,
+        ),
+    )?;
     state
         .warden_variants
         .ensure_catalog_known(
@@ -1434,6 +1514,7 @@ async fn issue_vm_program_unlock_inner(
     service: Arc<WardenVariantServiceState>,
     state: &AppState,
     body: WardenVmProgramUnlockRequest,
+    codegen_plan: WardenAccountCodegenVariantPlan,
 ) -> Result<WardenVmProgramUnlockResponse, BackendError> {
     let sealed_vm_program_digest = decode_digest_hex(&body.sealed_vm_program_digest)?;
     let program_key_commitment_digest = decode_digest_hex(&body.program_key_commitment_digest)?;
@@ -1450,6 +1531,16 @@ async fn issue_vm_program_unlock_inner(
         state,
         body.selected_code_variant.selected_by_backend_policy_epoch,
     )?;
+    ensure_account_codegen_strategy_digest(&codegen_plan, strategy_digest)?;
+    ensure_selected_variant_uses_account_bundle_ref(
+        &body.selected_code_variant,
+        &account_derived_sealed_bundle_ref(
+            &codegen_plan,
+            body.run_gate.package_status.package_id,
+            body.run_gate.runtime_binary_digest,
+        ),
+    )?;
+    ensure_run_gate_uses_account_codegen_plan(&body.run_gate, &codegen_plan)?;
     service
         .ensure_catalog_known(
             strategy_digest,
@@ -1727,9 +1818,11 @@ impl WardenVariantServiceState {
         &self,
         package_digest: [u8; 32],
         strategy_digest: [u8; 32],
+        sealed_bundle_ref: String,
         signed_package_metadata: Value,
         sealed_vm_program_bundle: Value,
     ) -> Result<(), BackendError> {
+        validate_public_reference(&sealed_bundle_ref)?;
         if json_contains_forbidden_field(&signed_package_metadata)
             || json_contains_forbidden_field(&sealed_vm_program_bundle)
         {
@@ -1753,11 +1846,24 @@ impl WardenVariantServiceState {
                 "Sealed VM bundle response cannot include plaintext bytecode.",
             ));
         }
+        let key = BundleKey {
+            package_digest,
+            strategy_digest,
+        };
+        {
+            let mut refs = self.bundle_refs.write().await;
+            if let Some(existing) = refs.get(&sealed_bundle_ref)
+                && existing != &key
+            {
+                return Err(BackendError::forbidden(
+                    "warden_bundle_reference_collision",
+                    "Warden sealed bundle reference is already bound to another strategy.",
+                ));
+            }
+            refs.insert(sealed_bundle_ref, key);
+        }
         self.bundles.write().await.insert(
-            BundleKey {
-                package_digest,
-                strategy_digest,
-            },
+            key,
             StoredVmProgramBundle {
                 signed_package_metadata,
                 sealed_vm_program_bundle,
@@ -1767,16 +1873,20 @@ impl WardenVariantServiceState {
         Ok(())
     }
 
-    async fn load_bundle(
+    async fn load_bundle_by_ref(
         &self,
-        package_digest: [u8; 32],
-        strategy_digest: [u8; 32],
+        sealed_bundle_ref: &str,
     ) -> Result<WardenBundleResponse, BackendError> {
+        validate_public_reference(sealed_bundle_ref)?;
+        let refs = self.bundle_refs.read().await;
+        let Some(key) = refs.get(sealed_bundle_ref).copied() else {
+            return Err(BackendError::bad_request(
+                "warden_bundle_not_found",
+                "Sealed VM program bundle was not found.",
+            ));
+        };
         let bundles = self.bundles.read().await;
-        let Some(bundle) = bundles.get(&BundleKey {
-            package_digest,
-            strategy_digest,
-        }) else {
+        let Some(bundle) = bundles.get(&key) else {
             return Err(BackendError::bad_request(
                 "warden_bundle_not_found",
                 "Sealed VM program bundle was not found.",
@@ -2070,11 +2180,109 @@ where
     .await
 }
 
-fn path_digest(req: &Request, name: &'static str) -> Result<[u8; 32], BackendError> {
-    let value = req
-        .param::<String>(name)
-        .ok_or_else(|| BackendError::bad_request("missing_digest", "Missing path digest."))?;
-    decode_digest_hex(&value)
+fn account_codegen_plan_from_request(
+    req: &Request,
+) -> Result<WardenAccountCodegenVariantPlan, BackendError> {
+    req.extensions()
+        .get::<WardenAccountCodegenVariantPlan>()
+        .copied()
+        .ok_or_else(BackendError::update_required)
+}
+
+fn path_param(req: &Request, name: &'static str) -> Result<String, BackendError> {
+    req.param::<String>(name)
+        .ok_or_else(|| BackendError::bad_request("missing_path_param", "Missing path parameter."))
+}
+
+fn account_derived_sealed_bundle_ref(
+    codegen_plan: &WardenAccountCodegenVariantPlan,
+    package_digest: ProtectedPackageId,
+    runtime_binary_digest: WardenRuntimeBinaryDigest,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"fun.backend.warden.account_derived_bundle_ref.v1");
+    hasher.update(&codegen_plan.codegen_plan_digest);
+    hasher.update(
+        &codegen_plan
+            .sealed_program_selection
+            .bundle_reference_digest,
+    );
+    hasher.update(
+        &codegen_plan
+            .sealed_program_selection
+            .strategy_digest
+            .as_bytes(),
+    );
+    hasher.update(&package_digest.as_bytes());
+    hasher.update(&runtime_binary_digest.as_bytes());
+    let digest = *hasher.finalize().as_bytes();
+    let token = encode_hex(&digest);
+    format!(
+        "wdb_{}_{}",
+        digest_prefix(
+            &codegen_plan
+                .sealed_program_selection
+                .strategy_digest
+                .as_bytes()
+        ),
+        &token[..32]
+    )
+}
+
+fn ensure_account_codegen_strategy_digest(
+    codegen_plan: &WardenAccountCodegenVariantPlan,
+    strategy_digest: [u8; 32],
+) -> Result<(), BackendError> {
+    if codegen_plan
+        .sealed_program_selection
+        .strategy_digest
+        .as_bytes()
+        == strategy_digest
+    {
+        return Ok(());
+    }
+    Err(BackendError::forbidden(
+        "warden_account_codegen_strategy_mismatch",
+        "Warden code variant strategy does not match this account route.",
+    ))
+}
+
+fn ensure_selected_variant_uses_account_bundle_ref(
+    selected: &WardenServerSelectedCodeVariant,
+    expected_bundle_ref: &str,
+) -> Result<(), BackendError> {
+    if selected.sealed_bundle_ref.as_deref() == Some(expected_bundle_ref) {
+        return Ok(());
+    }
+    Err(BackendError::forbidden(
+        "warden_account_bundle_ref_mismatch",
+        "Warden selected variant does not match this account bundle reference.",
+    ))
+}
+
+fn ensure_run_gate_uses_account_codegen_plan(
+    run_gate: &WardenVmRunGateOwned,
+    codegen_plan: &WardenAccountCodegenVariantPlan,
+) -> Result<(), BackendError> {
+    let expected_aot = codegen_plan
+        .signed_aot_artifact_digests()
+        .map_err(|_| BackendError::Crypto)?;
+    if run_gate.selected_superinstruction_strategy_digest
+        == codegen_plan
+            .superinstruction_strategy
+            .superinstruction_strategy_digest
+        && run_gate.signed_aot_artifact_digests == expected_aot
+        && run_gate.jit_policy_epoch
+            == codegen_plan
+                .aot_variant_selection
+                .runtime_jit_policy_epoch()
+    {
+        return Ok(());
+    }
+    Err(BackendError::forbidden(
+        "warden_account_codegen_plan_mismatch",
+        "Warden run gate does not match this account codegen plan.",
+    ))
 }
 
 fn validate_public_payload(name: &'static str, value: Option<&Value>) -> Result<(), BackendError> {
@@ -2257,7 +2465,9 @@ mod tests {
         WARDEN_HARDWARE_PROOF_MAX_AGE_MS, WardenCodeVariantProfile,
         WardenCodeVariantSelectionInput, WardenPlatformCapabilityClass,
         WardenServerRunSecretShareHandle, WardenServerSelectedCodeVariant,
-        WardenServerSelectedVariantFamily, WardenVariantServiceState, ensure_hardware_proof_fresh,
+        WardenServerSelectedVariantFamily, WardenVariantServiceState,
+        account_derived_sealed_bundle_ref, ensure_account_codegen_strategy_digest,
+        ensure_hardware_proof_fresh, ensure_selected_variant_uses_account_bundle_ref,
         ensure_unlock_material_ttl_fits_ticket, json_contains_forbidden_field,
         validate_code_variant_coverage, variant_backend_policy_requires_update,
         variant_build_requires_update, variant_coverage_allowed_for_selection,
@@ -2265,10 +2475,14 @@ mod tests {
         variant_package_runtime_requires_update, variant_selection_score,
     };
     use fun_warden_core::{
-        ChallengeNonceDigest, DeviceSubjectConfidenceClass, DeviceVariantAotArtifactDigests,
-        DeviceVariantExecutionModes, DeviceVariantStrategyDigest, PairwiseDeviceSubjectDigest,
-        PolicyDecision, ProtectedFunctionId, ProtectedPackageId, WardenProtectionCoverage,
-        WardenProtectionCoverageRequirement, WardenRuntimeBinaryDigest, WardenVmProgramUnlockClass,
+        AccountPolicyScopeDigest, ChallengeNonceDigest, DeviceSubjectConfidenceClass,
+        DeviceVariantAotArtifactDigests, DeviceVariantExecutionModes, DeviceVariantStrategyDigest,
+        PairwiseDeviceSubjectDigest, PolicyDecision, ProtectedFunctionId, ProtectedPackageId,
+        WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION, WardenAccountCodegenVariantPlan,
+        WardenAccountVariantInput, WardenDateBucket, WardenDateBucketKind,
+        WardenProtectionCoverage, WardenProtectionCoverageRequirement, WardenRuntimeBinaryDigest,
+        WardenVariantPurpose, WardenVmProgramUnlockClass, derive_account_variant_root,
+        derive_warden_account_codegen_variant_plan,
     };
     use fun_warden_vm::{WARDEN_VM_PROGRAM_GATE_SCHEMA_VERSION, WardenHardwareRunProof};
 
@@ -2342,6 +2556,32 @@ mod tests {
             minimum_required_coverage,
             requested_families: None,
         }
+    }
+
+    fn codegen_plan(seed: u8) -> WardenAccountCodegenVariantPlan {
+        let bytes = |value: u8| [value; 32];
+        let input = WardenAccountVariantInput {
+            schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
+            seed_id: 7,
+            seed_version: 11,
+            release_epoch: 42,
+            release_salt_digest: bytes(21),
+            codec_set_epoch: 3,
+            body_shape_set_epoch: 5,
+            backend_route_policy_epoch: 8,
+            date_bucket: WardenDateBucket::new(19_847, WardenDateBucketKind::Daily),
+            package_digest: ProtectedPackageId::new(bytes(1)).expect("package"),
+            runtime_binary_digest: WardenRuntimeBinaryDigest::new(bytes(2)).expect("runtime"),
+            account_policy_scope_digest: AccountPolicyScopeDigest::new(bytes(seed))
+                .expect("policy"),
+            token_binding_digest: bytes(4),
+            token_generation_epoch: 1_714_000_000,
+            hardware_subject_digest: PairwiseDeviceSubjectDigest::new(bytes(5)).expect("subject"),
+            hardware_revocation_epoch: 13,
+            route_purpose: WardenVariantPurpose::SealedProgramSelection,
+        };
+        derive_warden_account_codegen_variant_plan(derive_account_variant_root(bytes(99), &input))
+            .expect("codegen plan")
     }
 
     async fn store_catalog_with_entries(
@@ -2462,6 +2702,95 @@ mod tests {
         assert!(!debug.contains(&super::encode_hex(&strategy_digest)));
         assert!(!debug.contains(&super::encode_hex(&[7; 32])));
         assert!(!debug.contains("selected1234"));
+    }
+
+    #[test]
+    fn account_codegen_strategy_must_match_current_route_plan() {
+        let plan = codegen_plan(3);
+        let expected = plan.sealed_program_selection.strategy_digest.as_bytes();
+
+        ensure_account_codegen_strategy_digest(&plan, expected)
+            .expect("current account strategy is accepted");
+        let error = ensure_account_codegen_strategy_digest(&plan, [99; 32])
+            .expect_err("foreign account strategy must reject");
+
+        assert_eq!(error.code(), "warden_account_codegen_strategy_mismatch");
+    }
+
+    #[test]
+    fn account_derived_bundle_reference_changes_with_account_plan() {
+        let package = ProtectedPackageId::new([1; 32]).expect("package");
+        let runtime = WardenRuntimeBinaryDigest::new([2; 32]).expect("runtime");
+        let plan_a = codegen_plan(3);
+        let plan_b = codegen_plan(4);
+
+        let ref_a = account_derived_sealed_bundle_ref(&plan_a, package, runtime);
+        let ref_a_repeat = account_derived_sealed_bundle_ref(&plan_a, package, runtime);
+        let ref_b = account_derived_sealed_bundle_ref(&plan_b, package, runtime);
+
+        assert_eq!(ref_a, ref_a_repeat);
+        assert_ne!(ref_a, ref_b);
+        assert!(ref_a.starts_with("wdb_"));
+        assert!(!ref_a.contains(&super::encode_hex(&package.as_bytes())));
+        assert!(!ref_a.contains(&super::encode_hex(&runtime.as_bytes())));
+    }
+
+    #[test]
+    fn selected_variant_must_use_account_derived_bundle_reference() {
+        let package = ProtectedPackageId::new([1; 32]).expect("package");
+        let runtime = WardenRuntimeBinaryDigest::new([2; 32]).expect("runtime");
+        let plan = codegen_plan(3);
+        let expected_ref = account_derived_sealed_bundle_ref(&plan, package, runtime);
+        let entry = stored_entry(
+            ProtectedFunctionId::new(171).expect("function"),
+            1,
+            plan.sealed_program_selection.strategy_digest.as_bytes(),
+            [31; 32],
+            10,
+        );
+        let mut selected = selected_variant(&entry, "selected1234", 9001);
+
+        selected.sealed_bundle_ref = Some(expected_ref.clone());
+        ensure_selected_variant_uses_account_bundle_ref(&selected, &expected_ref)
+            .expect("account bundle ref accepted");
+        selected.sealed_bundle_ref = Some(String::from("wdb_wrong"));
+        let error = ensure_selected_variant_uses_account_bundle_ref(&selected, &expected_ref)
+            .expect_err("wrong bundle ref must reject");
+
+        assert_eq!(error.code(), "warden_account_bundle_ref_mismatch");
+    }
+
+    #[tokio::test]
+    async fn bundle_delivery_uses_account_derived_bundle_reference() {
+        let service = WardenVariantServiceState::default();
+        let package = ProtectedPackageId::new([1; 32]).expect("package");
+        let runtime = WardenRuntimeBinaryDigest::new([2; 32]).expect("runtime");
+        let plan = codegen_plan(3);
+        let bundle_ref = account_derived_sealed_bundle_ref(&plan, package, runtime);
+
+        service
+            .store_bundle(
+                package.as_bytes(),
+                plan.sealed_program_selection.strategy_digest.as_bytes(),
+                bundle_ref.clone(),
+                json!({"schema_version": 1, "signed": true}),
+                json!({"schema_version": 1, "sealed": true}),
+            )
+            .await
+            .expect("bundle stored under account ref");
+
+        let loaded = service
+            .load_bundle_by_ref(&bundle_ref)
+            .await
+            .expect("account ref resolves");
+        assert!(loaded.redacted_bundle_diagnostics.sealed_bundle_present);
+
+        let other_ref = account_derived_sealed_bundle_ref(&codegen_plan(4), package, runtime);
+        let error = service
+            .load_bundle_by_ref(&other_ref)
+            .await
+            .expect_err("another account ref must not resolve");
+        assert_eq!(error.code(), "warden_bundle_not_found");
     }
 
     #[tokio::test]

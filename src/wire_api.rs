@@ -8,17 +8,19 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use fun_warden_core::{
     AccountPolicyScopeDigest, PairwiseDeviceSubjectDigest, ProtectedPackageId,
     WARDEN_ACCOUNT_BODY_SHAPE_SCHEMA_VERSION, WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
-    WardenAccountBodyShapeInput, WardenAccountBodyShapePlan, WardenAccountEndpointBodyShapePlan,
-    WardenAccountEndpointPlan, WardenAccountRouteManifest, WardenAccountRoutedRequestEnvelope,
-    WardenAccountVariantInput, WardenAccountVariantRoot, WardenBackendApiEndpoint, WardenBodyCodec,
-    WardenClientUpdateRequiredResponse, WardenDateBucket, WardenHttpPathDerivationInput,
-    WardenHttpRouteBindingInput, WardenHttpRouteBindings, WardenRouteManifestSignature,
-    WardenRuntimeBinaryDigest, WardenUpdateRequiredReason, WardenVariantPurpose,
-    canonical_warden_body_digest, decode_warden_json_body_variant, derive_account_variant_root,
-    derive_warden_account_body_shape_plan, derive_warden_account_endpoint_plan,
-    derive_warden_account_route_family_digest, derive_warden_body_shape_digest,
-    derive_warden_http_route_bindings, derive_warden_route_nonce_header_name,
-    is_valid_warden_route_nonce, render_warden_http_route_template,
+    WardenAccountBodyShapeInput, WardenAccountBodyShapePlan, WardenAccountCodegenVariantPlan,
+    WardenAccountEndpointBodyShapePlan, WardenAccountEndpointPlan, WardenAccountRouteManifest,
+    WardenAccountRoutedRequestEnvelope, WardenAccountVariantInput, WardenAccountVariantRoot,
+    WardenBackendApiEndpoint, WardenBodyCodec, WardenClientUpdateRequiredResponse,
+    WardenDateBucket, WardenHttpPathDerivationInput, WardenHttpRouteBindingInput,
+    WardenHttpRouteBindings, WardenRouteManifestSignature, WardenRuntimeBinaryDigest,
+    WardenUpdateRequiredReason, WardenVariantPurpose, canonical_warden_body_digest,
+    decode_warden_json_body_variant, derive_account_variant_root,
+    derive_warden_account_body_shape_plan, derive_warden_account_codegen_variant_plan,
+    derive_warden_account_endpoint_plan, derive_warden_account_route_family_digest,
+    derive_warden_body_shape_digest, derive_warden_http_route_bindings,
+    derive_warden_route_nonce_header_name, is_valid_warden_route_nonce,
+    render_warden_http_route_template,
 };
 use salvo::{
     FlowCtrl,
@@ -131,7 +133,7 @@ define_wire_api_routes! {
     WardenVariantCatalog => { ts: "wardenVariantCatalog", readable: "api/warden/variant/catalog", public: "x0", admin: false },
     WardenVariantTicket => { ts: "wardenVariantTicket", readable: "api/warden/variant/ticket", public: "x0", admin: false },
     WardenVmProgramUnlock => { ts: "wardenVmProgramUnlock", readable: "api/warden/vm-program/unlock", public: "x0", admin: false },
-    WardenVmProgramBundle => { ts: "wardenVmProgramBundle", readable: "api/warden/vm-program/bundle/<package>/<strategy>", public: "x0", admin: false },
+    WardenVmProgramBundle => { ts: "wardenVmProgramBundle", readable: "api/warden/vm-program/bundle/<bundle_ref>", public: "x0", admin: false },
     WardenEquivalenceReport => { ts: "wardenEquivalenceReport", readable: "api/warden/equivalence/report", public: "x0", admin: false },
     WardenRuntimeEvidence => { ts: "wardenRuntimeEvidence", readable: "api/warden/runtime/evidence", public: "x0", admin: false },
     AdminWardenUsersList => { ts: "adminWardenUsersList", readable: "api/admin/warden/users", public: "x0", admin: true },
@@ -546,6 +548,7 @@ struct RouteResolution {
     context: WardenRouteContext,
     plan: WardenAccountEndpointPlan,
     body_shape_plan: WardenAccountBodyShapePlan,
+    codegen_variant_plan: WardenAccountCodegenVariantPlan,
     routed_envelope: WardenAccountRoutedRequestEnvelope,
 }
 
@@ -632,6 +635,9 @@ async fn resolve_warden_wire_route(
                     .insert_once(replay_key, now, nonce_expires_at)?;
             }
             let body_shape_plan = body_shape_plan_for_context(&context, plan);
+            let codegen_variant_plan =
+                derive_warden_account_codegen_variant_plan(context.account_variant_root)
+                    .map_err(|_| BackendError::Crypto)?;
             let routed_envelope = build_routed_request_envelope(
                 &context,
                 plan,
@@ -647,6 +653,7 @@ async fn resolve_warden_wire_route(
                 context,
                 plan,
                 body_shape_plan,
+                codegen_variant_plan,
                 routed_envelope,
             });
         }
@@ -853,10 +860,9 @@ fn warden_endpoint_contract(
         WardenBackendApiEndpoint::VariantCatalog => (WireApiRoute::WardenVariantCatalog, &[][..]),
         WardenBackendApiEndpoint::VariantTicket => (WireApiRoute::WardenVariantTicket, &[][..]),
         WardenBackendApiEndpoint::VmProgramUnlock => (WireApiRoute::WardenVmProgramUnlock, &[][..]),
-        WardenBackendApiEndpoint::VmProgramBundle => (
-            WireApiRoute::WardenVmProgramBundle,
-            &["package", "strategy"][..],
-        ),
+        WardenBackendApiEndpoint::VmProgramBundle => {
+            (WireApiRoute::WardenVmProgramBundle, &["bundle_ref"][..])
+        }
         WardenBackendApiEndpoint::EquivalenceReport => {
             (WireApiRoute::WardenEquivalenceReport, &[][..])
         }
@@ -1054,6 +1060,7 @@ async fn install_warden_body_variant_payload(
     if resolution.method != Method::POST || !route_uses_variant_body(resolution.route) {
         req.extensions_mut()
             .insert(resolution.routed_envelope.clone());
+        req.extensions_mut().insert(resolution.codegen_variant_plan);
         return Ok(());
     }
     if resolution.body_shape_plan.codec != WardenBodyCodec::Json {
@@ -1073,6 +1080,7 @@ async fn install_warden_body_variant_payload(
     let mut routed_envelope = resolution.routed_envelope.clone();
     routed_envelope.canonical_logical_request_digest = decoded.canonical_logical_request_digest;
     req.extensions_mut().insert(routed_envelope);
+    req.extensions_mut().insert(resolution.codegen_variant_plan);
     install_canonical_json_payload(req, decoded.payload);
     Ok(())
 }
@@ -1875,8 +1883,9 @@ mod tests {
         WardenBackendApiEndpoint, WardenCanonicalBody, WardenDateBucket, WardenDateBucketKind,
         WardenHttpRouteBindingInput, WardenHttpRouteBindings, WardenRuntimeBinaryDigest,
         WardenUpdateRequiredReason, WardenVariantPurpose, canonical_warden_body_digest,
-        derive_account_variant_root, derive_warden_body_shape_digest,
-        derive_warden_http_route_bindings, encode_warden_json_body_variant,
+        derive_account_variant_root, derive_warden_account_codegen_variant_plan,
+        derive_warden_body_shape_digest, derive_warden_http_route_bindings,
+        encode_warden_json_body_variant,
     };
     use salvo::{
         http::{Method, ResBody, StatusCode},
@@ -2509,6 +2518,10 @@ mod tests {
             context,
             plan,
             body_shape_plan,
+            codegen_variant_plan: derive_warden_account_codegen_variant_plan(
+                context.account_variant_root,
+            )
+            .expect("codegen plan"),
             routed_envelope,
         };
 
@@ -2552,6 +2565,10 @@ mod tests {
             context,
             plan,
             body_shape_plan,
+            codegen_variant_plan: derive_warden_account_codegen_variant_plan(
+                context.account_variant_root,
+            )
+            .expect("codegen plan"),
             routed_envelope,
         };
 
