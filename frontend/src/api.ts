@@ -20,6 +20,14 @@ export type ApiFailure = {
   retry_after_seconds?: number;
 };
 
+export type WardenClientUpdateRequiredResponse = {
+  schema_version?: number;
+  current_release_epoch?: number;
+  minimum_client_build_id?: string;
+  reason?: string;
+  route_epoch_expired?: boolean;
+};
+
 export class BackendApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -238,10 +246,16 @@ export async function apiJson<T>(
   const responseText = await response.text();
   const payload = parseApiPayload<T>(responseText, response.ok);
   if (!response.ok) {
+    const updateRequired = isWardenClientUpdateRequiredPayload(payload);
     const error = new BackendApiError({
       status: response.status,
-      code: payload.error ?? 'backend_request_failed',
-      message: payload.message ?? payload.error ?? 'Backend request failed.',
+      code: updateRequired ? 'update_required' : payload.error ?? 'backend_request_failed',
+      message:
+        payload.message ??
+        payload.error ??
+        (updateRequired
+          ? 'Client update is required before protected Warden access.'
+          : 'Backend request failed.'),
       retryAfterSeconds: payload.retry_after_seconds
     });
     if (error.code === 'update_required') {
@@ -253,6 +267,17 @@ export async function apiJson<T>(
     await verifyWardenResponseDigest(response, responseText);
   }
   return payload;
+}
+
+function isWardenClientUpdateRequiredPayload(
+  payload: ApiFailure & Partial<WardenClientUpdateRequiredResponse>
+): boolean {
+  return (
+    typeof payload.current_release_epoch === 'number' &&
+    typeof payload.minimum_client_build_id === 'string' &&
+    typeof payload.reason === 'string' &&
+    typeof payload.route_epoch_expired === 'boolean'
+  );
 }
 
 export async function getCapabilityDiscovery(

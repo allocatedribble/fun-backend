@@ -69,12 +69,25 @@ proof shares, full route-family digests, or full hardware-subject digests.
 
 Manifest bootstrap is part of the authenticated account/launcher channel. The
 hosted client sends `x-fun-warden-client-build` when requesting the manifest.
-If the build ID is missing or stale, the backend returns `update_required` and
-does not return a new account manifest, variant catalog, unlock material, or
-sealed program bundle reference. Clients that receive `update_required` must
-clear their in-memory Warden manifest, stop protected Warden requests, and let
-the launcher/session gate update or re-authenticate before protected mode
-continues.
+If the build ID is missing or stale, or if an opaque Warden route no longer
+matches active release material, the backend returns a typed update-required
+body and does not return a new account manifest, variant catalog, unlock
+material, or sealed program bundle reference:
+
+```json
+{
+  "schema_version": 1,
+  "current_release_epoch": 1,
+  "minimum_client_build_id": "developer-current",
+  "reason": "client_build_too_old",
+  "route_epoch_expired": false
+}
+```
+
+Clients must treat this body as equivalent to the legacy `update_required`
+action code: clear their in-memory Warden manifest, stop protected Warden
+requests, and let the launcher/session gate update or re-authenticate before
+protected mode continues.
 
 Release invalidation is intentionally broad. A new backend release must bump
 the release epoch and client build ID, and may also bump the route release salt,
@@ -108,6 +121,13 @@ core also exposes MessagePack and stable protobuf envelope canonicalizers that
 produce the same logical request digest; dynamic protobuf descriptor metadata is
 signed into the route manifest and expires with the date bucket and release
 epoch.
+
+After dynamic route validation, the backend stores a
+`WardenAccountRoutedRequestEnvelope` on the request extension chain. It carries
+only schema/release/date/endpoint/codec/body-shape metadata plus route,
+query/header/cookie, nonce, and canonical logical request digests. Debug output
+for this envelope exposes short prefixes only and never the concrete path,
+account route family, or raw binding material.
 
 Successful protected Warden responses include
 `x-fun-warden-response-schema: json_sha256_body_v1` and
