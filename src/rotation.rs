@@ -662,6 +662,7 @@ mod tests {
             rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
             request_body_limits: RequestBodyLimits::production_default().unwrap(),
             retention_policy: DataRetentionPolicy::production_default().unwrap(),
+            enable_readable_api_routes: false,
         })
     }
 

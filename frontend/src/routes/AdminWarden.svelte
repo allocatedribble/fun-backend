@@ -3,7 +3,11 @@
   import WardenDevicePanel from '../components/WardenDevicePanel.svelte';
   import WardenUserDetail from '../components/WardenUserDetail.svelte';
   import WardenUserSearch from '../components/WardenUserSearch.svelte';
-  import { hasDiscoveredCapability, type BackendTicketPurpose } from '../capabilities';
+  import {
+    hasDiscoveredCapability,
+    hasDiscoveredRole,
+    type BackendTicketPurpose
+  } from '../capabilities';
   import type { BackendAuthTicket, CapabilityDiscoveryResponse } from '../auth';
 
   export let ticket: BackendAuthTicket | null = null;
@@ -14,7 +18,9 @@
   let selectedDeviceSubject = '';
   let tab: 'users' | 'artifacts' = 'users';
 
-  $: canShow = hasDiscoveredCapability(capabilities, 'warden_read');
+  $: canShow =
+    hasDiscoveredRole(capabilities, 'developer') &&
+    hasDiscoveredCapability(capabilities, 'warden_read');
   $: canUploadArtifacts = hasDiscoveredCapability(capabilities, 'warden_artifact_upload');
 
   function selectUser(subjectId: string): void {

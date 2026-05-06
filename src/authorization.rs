@@ -14,12 +14,13 @@ use crate::{
     state::AppState,
 };
 
-pub const VIEWER_ROLE: &str = "viewer";
+pub const USER_ROLE: &str = "user";
+pub const LEGACY_VIEWER_ROLE: &str = "viewer";
 pub const LOCAL_OPERATOR_ROLE: &str = "local_operator";
 pub const LOCAL_OPERATOR_ELEVATED_ROLE: &str = "local_operator_elevated";
 pub const MODERATOR_ROLE: &str = "moderator";
-pub const DEVELOPER_ROLE: &str = "developer";
 pub const ADMIN_ROLE: &str = "admin";
+pub const DEVELOPER_ROLE: &str = "developer";
 
 pub const DISCOVERABLE_AUDIENCES: [AuthAudience; 5] = [
     AuthAudience::FunBackend,
@@ -32,35 +33,40 @@ pub const DISCOVERABLE_AUDIENCES: [AuthAudience; 5] = [
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssignableRole {
-    Viewer,
-    LocalOperator,
-    LocalOperatorElevated,
+    User,
     Moderator,
-    Developer,
     Admin,
+    Developer,
 }
 
 impl AssignableRole {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Viewer => VIEWER_ROLE,
-            Self::LocalOperator => LOCAL_OPERATOR_ROLE,
-            Self::LocalOperatorElevated => LOCAL_OPERATOR_ELEVATED_ROLE,
+            Self::User => USER_ROLE,
             Self::Moderator => MODERATOR_ROLE,
-            Self::Developer => DEVELOPER_ROLE,
             Self::Admin => ADMIN_ROLE,
+            Self::Developer => DEVELOPER_ROLE,
+        }
+    }
+
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::User => 10,
+            Self::Moderator => 20,
+            Self::Admin => 30,
+            Self::Developer => 40,
         }
     }
 
     pub fn parse_wire(value: &str) -> Result<Self, BackendError> {
         match value {
-            VIEWER_ROLE => Ok(Self::Viewer),
-            LOCAL_OPERATOR_ROLE => Ok(Self::LocalOperator),
-            LOCAL_OPERATOR_ELEVATED_ROLE => Ok(Self::LocalOperatorElevated),
+            USER_ROLE => Ok(Self::User),
+            LEGACY_VIEWER_ROLE => Ok(Self::User),
             MODERATOR_ROLE => Ok(Self::Moderator),
-            DEVELOPER_ROLE => Ok(Self::Developer),
             ADMIN_ROLE => Ok(Self::Admin),
+            DEVELOPER_ROLE => Ok(Self::Developer),
             _ => Err(BackendError::bad_request(
                 "invalid_role",
                 "Role is not assignable.",
@@ -101,7 +107,8 @@ pub struct AuthorizedBackendActor {
 const FRESH_DANGEROUS_TICKET_MAX_AGE: Duration = Duration::minutes(5);
 
 pub async fn seed_default_roles(pool: &PgPool) -> Result<(), BackendError> {
-    seed_role(pool, VIEWER_ROLE, &[]).await?;
+    seed_role(pool, USER_ROLE, &AuthCapability::USER_CAPABILITIES).await?;
+    seed_role(pool, LEGACY_VIEWER_ROLE, &[]).await?;
     seed_role(
         pool,
         LOCAL_OPERATOR_ROLE,
@@ -123,10 +130,10 @@ pub async fn seed_default_roles(pool: &PgPool) -> Result<(), BackendError> {
     seed_role(
         pool,
         DEVELOPER_ROLE,
-        &AuthCapability::WARDEN_DEVELOPER_CAPABILITIES,
+        &AuthCapability::DEVELOPER_CAPABILITIES,
     )
     .await?;
-    seed_role(pool, ADMIN_ROLE, &AuthCapability::WARDEN_ADMIN_CAPABILITIES).await?;
+    seed_role(pool, ADMIN_ROLE, &AuthCapability::ADMIN_CAPABILITIES).await?;
     Ok(())
 }
 
@@ -140,6 +147,20 @@ async fn seed_role(
         INSERT INTO roles (name)
         VALUES ($1)
         ON CONFLICT (name) DO NOTHING
+        "#,
+        role_name
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query!(
+        r#"
+        DELETE FROM role_capabilities
+        WHERE role_id IN (
+          SELECT id
+          FROM roles
+          WHERE name = $1
+        )
         "#,
         role_name
     )
@@ -192,11 +213,11 @@ pub async fn grant_local_operator(
     grant_role(tx, account_id, LOCAL_OPERATOR_ROLE).await
 }
 
-pub async fn grant_viewer(
+pub async fn grant_user(
     tx: &mut Transaction<'_, Postgres>,
     account_id: Uuid,
 ) -> Result<(), BackendError> {
-    grant_role(tx, account_id, VIEWER_ROLE).await
+    grant_role(tx, account_id, USER_ROLE).await
 }
 
 pub async fn grant_assignable_role(
@@ -287,7 +308,13 @@ pub async fn load_account_role_names(
         FROM account_roles ar
         JOIN roles r ON r.id = ar.role_id
         WHERE ar.account_id = $1
-        ORDER BY r.name
+        ORDER BY CASE r.name
+          WHEN 'developer' THEN 1
+          WHEN 'admin' THEN 2
+          WHEN 'moderator' THEN 3
+          WHEN 'user' THEN 4
+          ELSE 100
+        END, r.name
         "#,
         account_id
     )
@@ -314,14 +341,47 @@ pub fn effective_capabilities_for_audience(
 #[must_use]
 pub fn role_display_label(role_name: &str) -> &'static str {
     match role_name {
-        VIEWER_ROLE => "Viewer",
+        USER_ROLE => "User",
+        LEGACY_VIEWER_ROLE => "Legacy viewer",
         LOCAL_OPERATOR_ROLE => "Local operator",
         LOCAL_OPERATOR_ELEVATED_ROLE => "Elevated local operator",
         MODERATOR_ROLE => "Moderator",
-        DEVELOPER_ROLE => "Developer",
         ADMIN_ROLE => "Admin",
+        DEVELOPER_ROLE => "Developer",
         _ => "Custom role",
     }
+}
+
+#[must_use]
+pub fn role_rank(role_name: &str) -> Option<u8> {
+    match role_name {
+        USER_ROLE | LEGACY_VIEWER_ROLE => Some(AssignableRole::User.rank()),
+        MODERATOR_ROLE => Some(AssignableRole::Moderator.rank()),
+        ADMIN_ROLE => Some(AssignableRole::Admin.rank()),
+        DEVELOPER_ROLE => Some(AssignableRole::Developer.rank()),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn max_role_rank(role_names: &[String]) -> Option<u8> {
+    role_names.iter().filter_map(|role| role_rank(role)).max()
+}
+
+pub async fn require_backend_role(
+    state: &AppState,
+    req: &mut Request,
+    required: AssignableRole,
+) -> Result<AuthorizedBackendActor, BackendError> {
+    let actor = require_backend_actor(state, req).await?;
+    let roles = load_account_role_names(&state.pool, actor.account_id).await?;
+    if max_role_rank(&roles).is_some_and(|rank| rank >= required.rank()) {
+        return Ok(actor);
+    }
+    Err(BackendError::forbidden(
+        "role_required",
+        "Required account role is not assigned.",
+    ))
 }
 
 pub async fn resolve_ticket_capabilities(
@@ -794,43 +854,56 @@ mod tests {
     }
 
     #[test]
-    fn developer_caps_authorize_backend_warden_but_not_blocking() {
+    fn developer_caps_authorize_top_level_backend_warden_caps() {
         let resolved = resolve_ticket_capabilities_from_grants(
-            AuthCapability::WARDEN_DEVELOPER_CAPABILITIES.to_vec(),
+            AuthCapability::DEVELOPER_CAPABILITIES.to_vec(),
             AuthAudience::FunBackend,
             &[
                 AuthCapability::WardenRead,
+                AuthCapability::WardenBlock,
                 AuthCapability::WardenArtifactUpload,
+                AuthCapability::AdminUsersWrite,
             ],
         )
-        .expect("developer warden capabilities should resolve");
+        .expect("developer capabilities should resolve");
 
         assert_eq!(
             resolved,
             vec![
+                AuthCapability::AdminUsersWrite,
                 AuthCapability::WardenArtifactUpload,
+                AuthCapability::WardenBlock,
+                AuthCapability::WardenRead
+            ]
+        );
+    }
+
+    #[test]
+    fn moderator_caps_authorize_investigation_but_not_admin_tickets() {
+        let resolved = resolve_ticket_capabilities_from_grants(
+            AuthCapability::MODERATOR_CAPABILITIES.to_vec(),
+            AuthAudience::FunBackend,
+            &[
+                AuthCapability::WardenRead,
+                AuthCapability::WardenInvestigate,
+            ],
+        )
+        .expect("moderator should receive read/investigate Warden caps");
+
+        assert_eq!(
+            resolved,
+            vec![
+                AuthCapability::WardenInvestigate,
                 AuthCapability::WardenRead
             ]
         );
 
         let error = resolve_ticket_capabilities_from_grants(
-            AuthCapability::WARDEN_DEVELOPER_CAPABILITIES.to_vec(),
+            AuthCapability::MODERATOR_CAPABILITIES.to_vec(),
             AuthAudience::FunBackend,
             &[AuthCapability::WardenBlock],
         )
-        .expect_err("developer role does not grant blocking");
-
-        assert_eq!(error.code(), "capability_denied");
-    }
-
-    #[test]
-    fn moderator_caps_do_not_authorize_warden_admin_tickets() {
-        let error = resolve_ticket_capabilities_from_grants(
-            AuthCapability::MODERATOR_CAPABILITIES.to_vec(),
-            AuthAudience::FunBackend,
-            &[AuthCapability::WardenRead],
-        )
-        .expect_err("moderator must not receive Warden backend caps");
+        .expect_err("moderator must not receive Warden block caps");
 
         assert_eq!(error.code(), "capability_denied");
     }
@@ -934,12 +1007,11 @@ mod tests {
             ticket_issued_at: Some(OffsetDateTime::now_utc()),
         };
         let expected_request_id = Uuid::new_v4();
-        let mut req = TestClient::post(
-            "http://127.0.0.1/api/admin/warden/devices/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa/block",
-        )
-        .add_header("x-request-id", expected_request_id.to_string(), true)
-        .add_header("x-fun-request-origin", "frontend_probe", true)
-        .build();
+        let mut req =
+            TestClient::post("http://127.0.0.1/q5/a1/d6/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa/x7")
+                .add_header("x-request-id", expected_request_id.to_string(), true)
+                .add_header("x-fun-request-origin", "frontend_probe", true)
+                .build();
         let _ = ensure_request_id(&mut req);
 
         audit_denied_backend_capability(&state, &req, &actor, AuthCapability::WardenBlock)
@@ -969,7 +1041,7 @@ mod tests {
         assert_eq!(row.metadata["requested_capability"], "warden_block");
         assert_eq!(
             row.metadata["route"],
-            "/api/admin/warden/devices/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa/block"
+            "/q5/a1/d6/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa/x7"
         );
     }
 }

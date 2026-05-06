@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM role_capabilities\n        WHERE role_id IN (\n          SELECT id\n          FROM roles\n          WHERE name = $1\n        )\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c25cbf6bc40c0dce561fef30e1020033d098d3ce6b7dd39e2c415cd78575ce9d"
+}

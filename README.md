@@ -53,45 +53,37 @@ hardening acceptance matrix lives in
 
 ## Services
 
-- `GET /api/health`
-- `GET /api/health/live`
-- `GET /api/health/ready`
-- `GET /metrics`
-- `GET /api/metrics`
-- `POST /api/account/register`
-- `POST /api/account/verify-email`
-- `POST /api/account/login`
-- `POST /api/auth/ticket`
-- `POST /api/auth/ticket/verify`
-- `POST /api/auth/ticket/revoke`
-- `POST /api/auth/logout`
-- `GET /api/profile/me`
-- `GET /api/profile/capabilities`
-- `POST /api/admin/users/{subject_id}/roles`
-- `DELETE /api/admin/users/{subject_id}/roles/{role_name}`
-- `POST /api/warden/challenge`
-- `POST /api/warden/attest`
-- `POST /api/warden/variant/catalog`
-- `POST /api/warden/variant/ticket`
-- `POST /api/warden/vm-program/unlock`
-- `GET /api/warden/vm-program/bundle/{package}/{strategy}`
-- `POST /api/warden/equivalence/report`
-- `POST /api/warden/runtime/evidence`
-- `GET /api/admin/warden/users`
-- `GET /api/admin/warden/users/{subject_id}`
-- `GET /api/admin/warden/devices/{device_subject_id}`
-- `POST /api/admin/warden/devices/{device_subject_id}/block`
-- `POST /api/admin/warden/devices/{device_subject_id}/unblock`
-- `POST /api/admin/warden/devices/{device_subject_id}/unblock-request`
-- `POST /api/admin/warden/accounts/{subject_id}/block`
-- `POST /api/admin/warden/flags/{flag_id}/resolve`
-- `GET /api/admin/warden/artifacts`
-- `POST /api/admin/warden/artifacts`
-- `GET /api/admin/warden/artifacts/{artifact_id}`
+- Public client route paths are intentionally opaque. Code uses semantic route
+  IDs from `src/wire_api.rs`; `src/wire_api_generated.rs`,
+  `frontend/src/wireApi.ts`, `load-tests/wire-api.js`, and
+  `wire-api/releases/<release_id>.json` are generated from `wire-api/routes.json`.
+- The external bootstrap route set exposes account registration, email
+  verification, login, ticket issue/verify/revoke, logout, profile/capability
+  discovery, authenticated Warden route-map loading, health, metrics, and admin
+  role mutation under nonsensical path segments. Warden challenge/attestation,
+  variant catalog/ticket/unlock/bundle, runtime evidence, admin
+  search/detail/action, and artifact routes are served only through generated
+  Warden variant paths.
+- `node tools/generate-wire-api.mjs --release <release_id> --count 1000`
+  generates the on-demand route release. Each release must contain exactly
+  1,000 Warden wire variants in the backend and release manifest. The hosted UI
+  bundles no Warden variant IDs, no Warden variant catalog, and no concrete
+  Warden variant paths; it loads the actor's assigned Warden route map on demand
+  through an authenticated bootstrap route after capability discovery. Load-test
+  helpers carry a default concrete route map for local measurement only. Native
+  Warden clients load their assigned variant on demand from the release
+  manifest/distribution path. Every generated variant uses a different external
+  path structure for every Warden route so Warden client versions do not share
+  the same observable API shape.
+- Readable semantic aliases are disabled by default. `FUN_BACKEND_ENABLE_READABLE_API_ROUTES=true`
+  is accepted only with `FUN_BACKEND_DEV_MODE=true`, loopback bind, and loopback
+  public base URL; unsafe combinations fail startup.
+- `GET /metrics` remains a stable operator scrape path outside the opaque
+  client route set.
 - `/*path` serves `frontend/dist` with `index.html` fallback after the Svelte
   frontend is built.
 
-`POST /api/account/register` intentionally returns the same
+The account registration semantic route intentionally returns the same
 `registration_pending` response for new accounts and retained existing emails.
 It does not return a profile, session, ticket, or account-existence conflict;
 verification and login are the next authoritative steps.
@@ -102,7 +94,7 @@ with the same value for old clients. New clients must use `ticket_token`, keep
 it memory-only, send it only as an `Authorization: Bearer ...` value, and treat
 both field names as secrets in logs and diagnostics.
 
-`GET /api/profile/capabilities` lets the hosted UI discover the authenticated
+The profile capability discovery semantic route lets the hosted UI discover the authenticated
 actor's own effective capabilities before requesting scoped tickets. The
 frontend uses that response to request narrow Warden tickets such as
 `warden_read` for list/detail views, `warden_investigate` for flag and unblock
@@ -154,6 +146,11 @@ The production default is least privilege. Public self-registration creates the
 account, credential, profile, and verification rows only; it does not grant
 `local_operator` or any editor/Warden/admin capability. Real role assignment
 uses the admin-only role endpoints and requires `admin_users_write`.
+The production role hierarchy is `developer` above `admin` above `moderator`
+above `user`; developers are the only account role currently allowed to load
+the hosted Warden frontend route map. `local_operator` remains only as a
+loopback development bootstrap role and is not part of the normal assignable
+hierarchy.
 
 The loopback-only development role escape hatch is intentionally hard to enable:
 `FUN_BACKEND_REGISTRATION_DEFAULT_ROLE=local_operator_dev_only` or
@@ -181,6 +178,7 @@ Development-only settings are clearly named and fail closed where possible:
 `FUN_BACKEND_DEV_RETURN_VERIFICATION_TOKEN`,
 `FUN_BACKEND_AUTO_GRANT_LOCAL_OPERATOR`,
 `FUN_BACKEND_REGISTRATION_DEFAULT_ROLE=local_operator_dev_only`,
+`FUN_BACKEND_ENABLE_READABLE_API_ROUTES=true`,
 `FUN_BACKEND_RATE_LIMITER_BACKEND=in_memory`, and
 `FUN_BACKEND_ALLOW_IN_MEMORY_RATE_LIMITER=true`.
 
@@ -214,7 +212,8 @@ secrets must come from a secret manager, OS key store, deployment secret, or
 encrypted CI secret. Never commit generated secrets or a live `.env`.
 New registrations receive no operator role by default:
 `FUN_BACKEND_REGISTRATION_DEFAULT_ROLE=none`. Supported values are `none`,
-`viewer`, and `local_operator_dev_only`. The `local_operator_dev_only` setting,
+`user`, and `local_operator_dev_only`. The legacy `viewer` value is accepted as
+an alias for `user`. The `local_operator_dev_only` setting,
 or its explicit `FUN_BACKEND_AUTO_GRANT_LOCAL_OPERATOR=true` alias, requires
 `FUN_BACKEND_DEV_MODE=true`, loopback bind, and loopback public base URL.
 Production role assignment should use the audited admin-only role endpoints
@@ -306,13 +305,13 @@ cargo run --bin privacy-maintenance -- cleanup
 cargo run --bin privacy-maintenance -- delete-account --subject-id <subject_uuid> --confirm-subject-id <subject_uuid> --actor-account-id <actor_account_uuid>
 ```
 
-Health endpoints are split by dependency depth. `/api/health/live` reports only
-process liveness. `/api/health/ready` and the compatibility `/api/health`
-check DB acquisition, DB reachability, applied migrations, loaded crypto
-configuration, and the production rate-limiter backend. `/metrics` and
-`/api/metrics` expose compact Prometheus-compatible pool, abuse-control, auth,
-password worker, Warden, crypto, and admin-search counters without account,
-email, token, or IP labels. HTTP middleware accepts a valid UUID
+Health endpoints are split by dependency depth. The live semantic route reports
+only process liveness. The ready semantic route and compatibility health
+semantic route check DB acquisition, DB reachability, applied migrations,
+loaded crypto configuration, and the production rate-limiter backend.
+`/metrics` and the opaque metrics route expose compact Prometheus-compatible
+pool, abuse-control, auth, password worker, Warden, crypto, and admin-search
+counters without account, email, token, or IP labels. HTTP middleware accepts a valid UUID
 `x-request-id` or generates one, returns the normalized value, and emits
 structured request logs with route, method, status, latency, bounded actor
 context, and client subnet hash prefixes. Request logs do not include request

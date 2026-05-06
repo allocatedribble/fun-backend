@@ -7,10 +7,39 @@ This file documents compatibility behavior that clients may see during the
 security hardening rollout. New clients should implement the replacement
 contract immediately and treat deprecated fields as secrets until removed.
 
+## Opaque Wire Routes
+
+Client-facing paths are intentionally nonsensical. Backend code uses readable
+semantic route IDs in `src/wire_api.rs`; generated macro invocations live in
+`src/wire_api_generated.rs`, the hosted frontend bundles only bootstrap
+non-Warden route paths in `frontend/src/wireApi.ts`, and the complete release
+manifest lives under `wire-api/releases/`.
+
+Readable semantic route aliases are disabled by default. They can be mounted
+only for local development with `FUN_BACKEND_ENABLE_READABLE_API_ROUTES=true`,
+`FUN_BACKEND_DEV_MODE=true`, loopback bind, and loopback public base URL. Do
+not enable readable aliases in production or production-like staging.
+
+Warden routes are additionally version-shaped. Run
+`node tools/generate-wire-api.mjs --release <release_id> --count 1000` to
+generate a release on demand. The generator emits exactly 1,000 Warden wire
+variants per release into the backend and release manifest. The hosted UI does
+not include variant IDs, the variant catalog, or concrete Warden variant paths;
+after capability discovery it calls an authenticated bootstrap route that
+currently requires the `developer` account role and installs the actor's Warden
+route map in memory. k6 helpers carry a default concrete route map for local
+measurement only. Native Warden clients load their assigned variant on demand
+from the release manifest/distribution path. Each generated variant has
+distinct opaque path material for every Warden route, so different Warden client
+versions do not present the same observable route structure. These variants
+change routing shape only;
+authorization, capability, token, and response-schema checks remain the
+security boundary.
+
 ## Registration Response
 
-`POST /api/account/register` returns a generic successful registration shape for
-new accounts and retained existing emails:
+The account registration semantic route returns a generic successful
+registration shape for new accounts and retained existing emails:
 
 ```json
 {
@@ -63,9 +92,10 @@ behind an explicit compatibility flag.
 
 ## Capability Discovery
 
-`GET /api/profile/capabilities` returns the authenticated actor's own roles and
-effective capabilities by audience. It requires an authenticated session bearer
-token and returns safe display labels without exposing internal policy details.
+The profile capability discovery semantic route returns the authenticated
+actor's own roles and effective capabilities by audience. It requires an
+authenticated session bearer token and returns safe display labels without
+exposing internal policy details.
 
 Clients should fetch this once after login and request the minimum ticket needed
 for the current view or action:
@@ -100,21 +130,22 @@ token, email, or IP labels.
 
 ## Health Endpoint Split
 
-Use `/api/health/live` for liveness. It checks process responsiveness only and
-does not depend on PostgreSQL.
+Use the live semantic route for liveness. It checks process responsiveness only
+and does not depend on PostgreSQL.
 
-Use `/api/health/ready` for readiness. It checks database acquisition,
+Use the ready semantic route for readiness. It checks database acquisition,
 database reachability, migration version, loaded crypto configuration, and
 production rate-limiter readiness.
 
-`/api/health` remains a compatibility alias for readiness. New deployment
-probes should use the split endpoints directly.
+The health semantic route remains a compatibility alias for readiness. New
+deployment probes should use the split endpoints directly through the opaque
+wire route table.
 
 ## Metrics Endpoints
 
-`/metrics` and `/api/metrics` expose the same Prometheus-compatible metrics
-body. They are intended for internal scrape paths or protected deployment
-edges, not unauthenticated public internet exposure.
+`/metrics` and the opaque metrics route expose the same Prometheus-compatible
+metrics body. They are intended for internal scrape paths or protected
+deployment edges, not unauthenticated public internet exposure.
 
 The metrics output must not include `session_token`, `ticket_token`,
 `ticket_id`, raw email, raw IP, raw Warden evidence, or raw encrypted blob

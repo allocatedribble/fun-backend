@@ -10,6 +10,21 @@ session tokens, ticket tokens, verification tokens, admission tickets, raw
 emails, raw IPs, Warden evidence, or key material into tickets, chat, logs, or
 incident notes.
 
+HTTP examples use semantic wire-route placeholders such as
+`<AdminWardenDeviceBlock wire path>`. Resolve the active opaque path from
+`src/wire_api.rs` or the authenticated Warden route-map response. Do not enable
+readable development aliases for production operations.
+
+To create a new opaque wire release, update `wire-api/routes.json` only when
+semantic routes change, then run
+`node tools/generate-wire-api.mjs --release <release_id> --count 1000`. The
+generator updates backend macro input, the complete release manifest, frontend
+bootstrap route tables, and k6 load-test helpers together. The hosted frontend
+must not bundle Warden variant IDs, the Warden variant catalog, or concrete
+Warden variant paths; it loads the actor's assigned Warden route map only after
+authenticated capability discovery. That route-map bootstrap currently requires
+the `developer` account role.
+
 ## Emergency Process Placeholder
 
 1. Assign an incident owner and a separate reviewer.
@@ -33,7 +48,7 @@ the new active key are loaded at the same time.
 3. Keep all old key env vars that still protect rows, for example
    `FUN_BACKEND_DATA_KEY_V1_BASE64=<redacted>`.
 4. Set `FUN_BACKEND_ACTIVE_DATA_KEY_ID=v2`.
-5. Deploy and confirm `/api/health/ready` returns `ready`.
+5. Deploy and confirm the opaque ready health route returns `ready`.
 6. Run a dry-run against production:
 
 ```powershell
@@ -97,7 +112,7 @@ must not contain the raw inputs needed to do that.
 Single-ticket revocation uses the token being revoked:
 
 ```http
-POST /api/auth/ticket/revoke
+POST <AuthTicketRevoke wire path>
 Content-Type: application/json
 Idempotency-Key: revoke-ticket-<bounded-id>
 
@@ -107,7 +122,7 @@ Idempotency-Key: revoke-ticket-<bounded-id>
 Session logout accepts the session token in the body or as the bearer token:
 
 ```http
-POST /api/auth/logout
+POST <AuthLogout wire path>
 Content-Type: application/json
 Idempotency-Key: logout-session-<bounded-id>
 
@@ -155,7 +170,7 @@ COMMIT;
 Preferred reversible containment is a Warden account block:
 
 ```http
-POST /api/admin/warden/accounts/{subject_id}/block
+POST <AdminWardenAccountBlock wire path>
 Authorization: Bearer <fresh_fun_backend_warden_block_ticket>
 Content-Type: application/json
 Idempotency-Key: block-account-<bounded-id>
@@ -195,7 +210,7 @@ five minutes whose only backend capability is `warden_block`.
 Block a device subject:
 
 ```http
-POST /api/admin/warden/devices/{device_subject_id}/block
+POST <AdminWardenDeviceBlock wire path>
 Authorization: Bearer <fresh_fun_backend_warden_block_ticket>
 Content-Type: application/json
 Idempotency-Key: block-device-<bounded-id>
@@ -210,7 +225,7 @@ Idempotency-Key: block-device-<bounded-id>
 Unblock a device subject:
 
 ```http
-POST /api/admin/warden/devices/{device_subject_id}/unblock
+POST <AdminWardenDeviceUnblock wire path>
 Authorization: Bearer <fresh_fun_backend_warden_block_ticket>
 Content-Type: application/json
 Idempotency-Key: unblock-device-<bounded-id>
@@ -226,7 +241,7 @@ Idempotency-Key: unblock-device-<bounded-id>
 Request an unblock review without executing it:
 
 ```http
-POST /api/admin/warden/devices/{device_subject_id}/unblock-request
+POST <AdminWardenDeviceUnblockRequest wire path>
 Authorization: Bearer <fun_backend_warden_investigate_ticket>
 Content-Type: application/json
 
@@ -258,7 +273,7 @@ current frontend should not be probing broad capabilities.
 
 ## Investigate Rate-Limit Spikes
 
-1. Check `/api/metrics` or the internal metrics scrape for:
+1. Check `/metrics` or the opaque metrics route for:
    `fun_backend_rate_limit_denied_total`,
    `fun_backend_rate_limit_allowed_total`,
    `fun_backend_rate_limit_backend_latency_ms`,
@@ -268,8 +283,8 @@ current frontend should not be probing broad capabilities.
    IDs or time window.
 3. Group by endpoint and bucket type. Do not group by raw email, raw token, or
    raw IP; logs contain hashed subject/client subnet labels only.
-4. Confirm `/api/health/ready` remains `ready` and pool acquire timeout counts
-   are not climbing.
+4. Confirm the opaque ready health route remains `ready` and pool acquire
+   timeout counts are not climbing.
 5. If the backend enters fallback mode or PostgreSQL limiter latency rises,
    prefer temporary ingress controls over increasing per-subject limits.
 6. Keep client-facing responses generic: HTTP 429 with `rate_limited`,

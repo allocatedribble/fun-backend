@@ -85,7 +85,7 @@ Get-Content -Raw load-tests/warden-admin-search.js | docker run --rm -i -e FUN_B
 Get-Content -Raw load-tests/artifact-upload.js | docker run --rm -i -e FUN_BACKEND_BASE_URL=http://host.docker.internal:18787 -e FUN_BACKEND_ADMIN_EMAIL=pass17-admin@load.fun.test -e FUN_BACKEND_ADMIN_PASSWORD="<redacted fake local password>" -e FUN_BACKEND_ARTIFACT_RATE=1 -e FUN_BACKEND_ARTIFACT_DURATION=5s -e FUN_BACKEND_ARTIFACT_OVER_LIMIT_BYTES=16777217 grafana/k6:0.53.0 run -
 ```
 
-The auth burst kept `/api/health/ready` below 5 ms p95 while login and
+The auth burst kept the opaque ready health route below 5 ms p95 while login and
 registration performed Argon2 work, which is the regression signal for
 readiness starvation.
 

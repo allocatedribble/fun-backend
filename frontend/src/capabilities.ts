@@ -38,6 +38,13 @@ export function hasDiscoveredCapability(
   return capabilitiesForAudience(discovery, audience).includes(capability);
 }
 
+export function hasDiscoveredRole(
+  discovery: CapabilityDiscoveryResponse | null,
+  role: string
+): boolean {
+  return discovery?.roles.some((entry) => entry.role === role) ?? false;
+}
+
 export function ticketCapabilitiesForPurpose(
   purpose: BackendTicketPurpose
 ): AuthCapability[] {

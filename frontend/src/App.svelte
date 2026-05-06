@@ -1,12 +1,14 @@
 <script lang="ts">
-  import { getCapabilityDiscovery, requestBackendTicket } from './api';
+  import { getCapabilityDiscovery, loadWardenWireRoutes, requestBackendTicket } from './api';
   import {
     assertDiscoveredCapabilities,
     hasDiscoveredCapability,
+    hasDiscoveredRole,
     ticketCacheKey,
     ticketCapabilitiesForPurpose,
     type BackendTicketPurpose
   } from './capabilities';
+  import { clearWardenWireRoutes, wirePath } from './wireApi';
   import {
     editorCapabilities,
     type AccountProfileSummary,
@@ -34,13 +36,17 @@
   let backendTicketCache: Record<string, BackendAuthTicket> = {};
   let capabilityDiscovery: CapabilityDiscoveryResponse | null = null;
   let backendTicketNotice = '';
+  let wardenWireRoutesLoaded = false;
 
   $: ticketExpiry = ticket ? new Date(ticket.expires_unix_ms).toLocaleTimeString() : '';
   $: backendTicketExpiry = backendTicket
     ? new Date(backendTicket.expires_unix_ms).toLocaleTimeString()
     : '';
   $: showAdminWarden =
-    hasDiscoveredCapability(capabilityDiscovery, 'warden_read') && backendTicket !== null;
+    hasDiscoveredRole(capabilityDiscovery, 'developer') &&
+    hasDiscoveredCapability(capabilityDiscovery, 'warden_read') &&
+    backendTicket !== null &&
+    wardenWireRoutesLoaded;
 
   async function submit(): Promise<void> {
     if (mode === 'verify') {
@@ -51,7 +57,8 @@
     error = '';
     notice = '';
     try {
-      const response = await fetch(`/api/account/${mode}`, {
+      const route = mode === 'register' ? 'accountRegister' : 'accountLogin';
+      const response = await fetch(wirePath(route), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -76,6 +83,8 @@
         backendTicket = null;
         backendTicketCache = {};
         capabilityDiscovery = null;
+        wardenWireRoutesLoaded = false;
+        clearWardenWireRoutes();
         if (registration.dev_only_verification_token) {
           verificationToken = registration.dev_only_verification_token;
         }
@@ -93,6 +102,8 @@
       backendTicket = null;
       backendTicketCache = {};
       capabilityDiscovery = null;
+      wardenWireRoutesLoaded = false;
+      clearWardenWireRoutes();
       if (auth.dev_only_verification_token) {
         verificationToken = auth.dev_only_verification_token;
       }
@@ -117,7 +128,7 @@
     error = '';
     notice = '';
     try {
-      const response = await fetch('/api/account/verify-email', {
+      const response = await fetch(wirePath('accountVerifyEmail'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ token: verificationToken })
@@ -142,7 +153,7 @@
     error = '';
     notice = '';
     try {
-      const response = await fetch('/api/auth/ticket', {
+      const response = await fetch(wirePath('authTicketIssue'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -170,7 +181,7 @@
     busy = true;
     error = '';
     try {
-      await fetch('/api/auth/logout', {
+      await fetch(wirePath('authLogout'), {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ session_token: sessionToken })
@@ -181,6 +192,8 @@
       backendTicket = null;
       backendTicketCache = {};
       capabilityDiscovery = null;
+      wardenWireRoutesLoaded = false;
+      clearWardenWireRoutes();
       notice = 'Session cleared from memory.';
       busy = false;
     }
@@ -195,18 +208,27 @@
     backendTicketNotice = '';
     try {
       capabilityDiscovery = await getCapabilityDiscovery(sessionToken);
-      if (!hasDiscoveredCapability(capabilityDiscovery, 'warden_read')) {
+      if (
+        !hasDiscoveredRole(capabilityDiscovery, 'developer') ||
+        !hasDiscoveredCapability(capabilityDiscovery, 'warden_read')
+      ) {
         backendTicket = null;
         backendTicketCache = {};
+        wardenWireRoutesLoaded = false;
+        clearWardenWireRoutes();
         if (showErrors) {
-          error = 'Backend Warden access is not enabled for this account.';
+          error = 'Backend Warden access currently requires the developer role.';
         }
         return;
       }
+      await loadWardenWireRoutes(sessionToken);
+      wardenWireRoutesLoaded = true;
       backendTicket = await requestScopedBackendTicket('warden_list');
       backendTicketNotice = 'Backend Warden ticket active.';
     } catch (caught) {
       backendTicket = null;
+      wardenWireRoutesLoaded = false;
+      clearWardenWireRoutes();
       backendTicketNotice = '';
       if (showErrors) {
         error = caught instanceof Error ? caught.message : String(caught);

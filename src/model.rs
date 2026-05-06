@@ -191,15 +191,47 @@ impl AuthCapability {
         Self::PersistIteration,
     ];
 
-    pub const MODERATOR_CAPABILITIES: [Self; 1] = [Self::ReadDiagnostics];
+    pub const USER_CAPABILITIES: [Self; 7] = Self::EDITOR_DEFAULT_CAPABILITIES;
 
-    pub const WARDEN_DEVELOPER_CAPABILITIES: [Self; 3] = [
+    pub const MODERATOR_CAPABILITIES: [Self; 9] = [
+        Self::ReadEntities,
+        Self::ReadComponents,
+        Self::ReadResources,
+        Self::ReadDiagnostics,
+        Self::ControlRuntime,
+        Self::MutateEntities,
+        Self::ApplyScenePatch,
         Self::WardenRead,
         Self::WardenInvestigate,
-        Self::WardenArtifactUpload,
     ];
 
-    pub const WARDEN_ADMIN_CAPABILITIES: [Self; 6] = [
+    pub const ADMIN_CAPABILITIES: [Self; 13] = [
+        Self::ReadEntities,
+        Self::ReadComponents,
+        Self::ReadResources,
+        Self::ReadDiagnostics,
+        Self::ControlRuntime,
+        Self::MutateEntities,
+        Self::ApplyScenePatch,
+        Self::WardenRead,
+        Self::WardenInvestigate,
+        Self::WardenBlock,
+        Self::WardenArtifactUpload,
+        Self::AdminUsersRead,
+        Self::AdminUsersWrite,
+    ];
+
+    pub const DEVELOPER_CAPABILITIES: [Self; 16] = [
+        Self::ReadEntities,
+        Self::ReadComponents,
+        Self::ReadResources,
+        Self::ReadDiagnostics,
+        Self::ControlRuntime,
+        Self::MutateEntities,
+        Self::ApplyScenePatch,
+        Self::ExecuteServerCode,
+        Self::ExecuteClientCode,
+        Self::PersistIteration,
         Self::WardenRead,
         Self::WardenInvestigate,
         Self::WardenBlock,

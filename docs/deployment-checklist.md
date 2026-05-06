@@ -12,11 +12,19 @@ ticket references. Do not paste secrets into the checklist record.
 - [ ] `FUN_BACKEND_DEV_MODE=false`.
 - [ ] `FUN_BACKEND_ADDR` is the intended service bind address.
 - [ ] `FUN_BACKEND_PUBLIC_BASE_URL` is HTTPS for non-loopback deployments.
+- [ ] `FUN_BACKEND_ENABLE_READABLE_API_ROUTES=false` or unset.
+- [ ] The active opaque wire API release was generated with
+  `node tools/generate-wire-api.mjs --release <release_id> --count 1000`.
+- [ ] `src/wire_api_generated.rs`, `frontend/src/wireApi.ts`,
+  `load-tests/wire-api.js`, and `wire-api/releases/<release_id>.json` are in
+  sync with the committed route spec.
+- [ ] Hosted frontend bundles no Warden route variants; Warden route maps load
+  only after account authentication and `developer` role discovery.
 - [ ] Hosted frontend development servers are not exposed to the public
   internet.
-- [ ] `/api/health/live` succeeds from the process network.
-- [ ] `/api/health/ready` succeeds only after DB, migrations, crypto config,
-  and rate-limiter readiness pass.
+- [ ] The opaque live health route succeeds from the process network.
+- [ ] The opaque ready health route succeeds only after DB, migrations, crypto
+  config, and rate-limiter readiness pass.
 
 ## Registration And Roles
 
@@ -25,10 +33,10 @@ ticket references. Do not paste secrets into the checklist record.
 - [ ] `FUN_BACKEND_DEV_RETURN_VERIFICATION_TOKEN=0` or unset.
 - [ ] No production account bootstrap depends on public self-registration for
   role assignment.
-- [ ] Role grants and revokes are performed through
-  `POST /api/admin/users/{subject_id}/roles` and
-  `DELETE /api/admin/users/{subject_id}/roles/{role_name}` with
-  `admin_users_write`.
+- [ ] Account roles follow the `developer > admin > moderator > user`
+  hierarchy; `local_operator` is not used outside loopback development.
+- [ ] Role grants and revokes are performed through the admin role semantic
+  routes from the opaque wire API table with `admin_users_write`.
 - [ ] Account bootstrap and emergency operator accounts are documented outside
   the repository with owner, reviewer, and removal date.
 
@@ -91,8 +99,8 @@ ticket references. Do not paste secrets into the checklist record.
 - [ ] `FUN_BACKEND_MAX_ARTIFACT_BYTES` is set or accepted at 16 MiB.
 - [ ] Ingress/proxy body limits do not exceed backend limits by an unsafe
   margin.
-- [ ] `/metrics` and `/api/metrics` are internal-only or protected by the
-  deployment edge.
+- [ ] `/metrics` and the opaque metrics route are internal-only or protected by
+  the deployment edge.
 - [ ] Request ID propagation is enabled at ingress with `x-request-id` or the
   backend-generated ID is captured in logs.
 

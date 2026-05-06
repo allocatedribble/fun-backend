@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT count(*)::bigint AS \"count!\"\n            FROM warden_admin_audit_events\n            WHERE actor_account_id = $1\n              AND target_account_id = $2\n              AND action IN ('grant_account_role', 'revoke_account_role')\n              AND metadata->>'role' = 'moderator'\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3c3608aba9499b42cb8c8cdb9f0d48f16fb36eb13e210eb2f00f6e350790d908"
+}

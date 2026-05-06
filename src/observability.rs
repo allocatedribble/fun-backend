@@ -282,7 +282,7 @@ pub fn request_origin(req: &Request, route: &str) -> &'static str {
         Some("frontend_probe") => "frontend_probe",
         Some("admin_action") => "admin_action",
         Some("direct_api") => "direct_api",
-        _ if route.starts_with("/api/admin/") => "admin_action",
+        _ if crate::wire_api::is_admin_wire_path(route) => "admin_action",
         _ => "direct_api",
     }
 }
@@ -320,7 +320,7 @@ mod tests {
     #[test]
     fn request_id_is_uuid_and_reused_when_valid() {
         let expected = uuid::Uuid::new_v4();
-        let mut req = TestClient::get("http://127.0.0.1/api/health")
+        let mut req = TestClient::get("http://127.0.0.1/a7/r4")
             .add_header("x-request-id", expected.to_string(), true)
             .build();
 
@@ -332,7 +332,7 @@ mod tests {
 
     #[test]
     fn invalid_request_id_is_replaced() {
-        let mut req = TestClient::get("http://127.0.0.1/api/health")
+        let mut req = TestClient::get("http://127.0.0.1/a7/r4")
             .add_header("x-request-id", "raw attacker value", true)
             .build();
 
@@ -347,24 +347,23 @@ mod tests {
 
     #[test]
     fn request_origin_is_bounded_to_safe_labels() {
-        let direct = TestClient::get("http://127.0.0.1/api/warden/challenge").build();
-        let admin = TestClient::get("http://127.0.0.1/api/admin/warden/users").build();
-        let probe = TestClient::get("http://127.0.0.1/api/admin/warden/users")
+        let direct_path = format!(
+            "/{}",
+            crate::wire_api::public_path(crate::wire_api::WireApiRoute::WardenChallenge)
+        );
+        let admin_path = format!(
+            "/{}",
+            crate::wire_api::public_path(crate::wire_api::WireApiRoute::AdminWardenUsersList)
+        );
+        let direct = TestClient::get(format!("http://127.0.0.1{direct_path}")).build();
+        let admin = TestClient::get(format!("http://127.0.0.1{admin_path}")).build();
+        let probe = TestClient::get(format!("http://127.0.0.1{admin_path}"))
             .add_header("x-fun-request-origin", "frontend_probe", true)
             .build();
 
-        assert_eq!(
-            request_origin(&direct, "/api/warden/challenge"),
-            "direct_api"
-        );
-        assert_eq!(
-            request_origin(&admin, "/api/admin/warden/users"),
-            "admin_action"
-        );
-        assert_eq!(
-            request_origin(&probe, "/api/admin/warden/users"),
-            "frontend_probe"
-        );
+        assert_eq!(request_origin(&direct, &direct_path), "direct_api");
+        assert_eq!(request_origin(&admin, &admin_path), "admin_action");
+        assert_eq!(request_origin(&probe, &admin_path), "frontend_probe");
     }
 
     #[tokio::test]

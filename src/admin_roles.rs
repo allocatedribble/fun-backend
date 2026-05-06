@@ -5,8 +5,8 @@ use uuid::Uuid;
 
 use crate::{
     authorization::{
-        AssignableRole, AuthorizedBackendActor, grant_assignable_role, require_backend_capability,
-        revoke_assignable_role,
+        AssignableRole, AuthorizedBackendActor, grant_assignable_role, max_role_rank,
+        require_backend_capability, revoke_assignable_role,
     },
     error::{BackendError, render_result},
     http::state_from_depot,
@@ -125,6 +125,7 @@ async fn grant_user_role_inner(
     request_id: Option<Uuid>,
 ) -> Result<RoleMutationResponse, BackendError> {
     ensure_role_admin(actor)?;
+    ensure_actor_can_mutate_role(state, actor, role).await?;
     let account_id = load_account_id_by_subject(state, subject_id).await?;
     let mut tx = state.pool.begin().await?;
     let changed = grant_assignable_role(&mut tx, account_id, role).await?;
@@ -160,6 +161,7 @@ async fn revoke_user_role_inner(
     request_id: Option<Uuid>,
 ) -> Result<RoleMutationResponse, BackendError> {
     ensure_role_admin(actor)?;
+    ensure_actor_can_mutate_role(state, actor, role).await?;
     let account_id = load_account_id_by_subject(state, subject_id).await?;
     let mut tx = state.pool.begin().await?;
     let changed = revoke_assignable_role(&mut tx, account_id, role).await?;
@@ -197,6 +199,32 @@ fn ensure_role_admin(actor: &AuthorizedBackendActor) -> Result<(), BackendError>
     Err(BackendError::forbidden(
         "capability_denied",
         "Requested capability is not authorized.",
+    ))
+}
+
+async fn ensure_actor_can_mutate_role(
+    state: &AppState,
+    actor: &AuthorizedBackendActor,
+    role: AssignableRole,
+) -> Result<(), BackendError> {
+    let role_names =
+        crate::authorization::load_account_role_names(&state.pool, actor.account_id).await?;
+    let Some(actor_rank) = max_role_rank(&role_names) else {
+        return Err(BackendError::forbidden(
+            "role_required",
+            "Role mutation requires an account admin role.",
+        ));
+    };
+    let can_mutate = match role {
+        AssignableRole::Developer => actor_rank >= AssignableRole::Developer.rank(),
+        _ => actor_rank > role.rank(),
+    };
+    if can_mutate {
+        return Ok(());
+    }
+    Err(BackendError::forbidden(
+        "role_hierarchy_denied",
+        "Role mutation exceeds the actor's account role.",
     ))
 }
 
@@ -312,20 +340,34 @@ mod tests {
     #[test]
     fn assignable_roles_are_allowlisted() {
         assert_eq!(
-            AssignableRole::parse_wire("local_operator").unwrap(),
-            AssignableRole::LocalOperator
+            AssignableRole::parse_wire("user").unwrap(),
+            AssignableRole::User
+        );
+        assert_eq!(
+            AssignableRole::parse_wire("moderator").unwrap(),
+            AssignableRole::Moderator
+        );
+        assert_eq!(
+            AssignableRole::parse_wire("admin").unwrap(),
+            AssignableRole::Admin
+        );
+        assert_eq!(
+            AssignableRole::parse_wire("developer").unwrap(),
+            AssignableRole::Developer
         );
         assert!(AssignableRole::parse_wire("owner").is_err());
+        assert!(AssignableRole::parse_wire("local_operator").is_err());
         assert!(AssignableRole::parse_wire("local_operator;drop").is_err());
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn admin_can_assign_and_revoke_local_operator(
+    async fn admin_can_assign_and_revoke_moderator(
         pool: PgPool,
     ) -> Result<(), crate::error::BackendError> {
         let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
         let actor_subject_id = Uuid::new_v4();
         let actor_account_id = insert_active_account(&state.pool, actor_subject_id, 31).await?;
+        grant_role_for_test(&state.pool, actor_account_id, authorization::ADMIN_ROLE).await?;
         let target_subject_id = Uuid::new_v4();
         let target_account_id = insert_active_account(&state.pool, target_subject_id, 47).await?;
         let actor = actor_with_account(
@@ -338,29 +380,35 @@ mod tests {
             &state,
             &actor,
             target_subject_id,
-            AssignableRole::LocalOperator,
+            AssignableRole::Moderator,
             None,
         )
         .await?;
 
         assert!(grant_response.changed);
-        assert_eq!(grant_response.role, "local_operator");
+        assert_eq!(grant_response.role, "moderator");
         assert_eq!(
             authorization::resolve_ticket_capabilities(
                 &state.pool,
                 target_account_id,
-                AuthAudience::FunEditor,
-                &AuthCapability::EDITOR_DEFAULT_CAPABILITIES,
+                AuthAudience::FunBackend,
+                &[
+                    AuthCapability::WardenRead,
+                    AuthCapability::WardenInvestigate
+                ],
             )
             .await?,
-            sorted_editor_defaults()
+            vec![
+                AuthCapability::WardenInvestigate,
+                AuthCapability::WardenRead
+            ]
         );
 
         let revoke_response = revoke_user_role_inner(
             &state,
             &actor,
             target_subject_id,
-            AssignableRole::LocalOperator,
+            AssignableRole::Moderator,
             None,
         )
         .await?;
@@ -373,7 +421,7 @@ mod tests {
             &AuthCapability::EDITOR_DEFAULT_CAPABILITIES,
         )
         .await
-        .expect_err("revoked local_operator must remove editor ticket authority");
+        .expect_err("revoked moderator must remove ticket authority");
         assert_eq!(error.code(), "capability_denied");
 
         let audit_count = sqlx::query_scalar!(
@@ -383,7 +431,7 @@ mod tests {
             WHERE actor_account_id = $1
               AND target_account_id = $2
               AND action IN ('grant_account_role', 'revoke_account_role')
-              AND metadata->>'role' = 'local_operator'
+              AND metadata->>'role' = 'moderator'
             "#,
             actor_account_id,
             target_account_id
@@ -407,7 +455,7 @@ mod tests {
             &state,
             &actor,
             target_subject_id,
-            AssignableRole::LocalOperator,
+            AssignableRole::User,
             None,
         )
         .await
@@ -429,12 +477,51 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
+    async fn admin_cannot_grant_peer_or_developer_roles(
+        pool: PgPool,
+    ) -> Result<(), crate::error::BackendError> {
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let actor_subject_id = Uuid::new_v4();
+        let actor_account_id = insert_active_account(&state.pool, actor_subject_id, 65).await?;
+        grant_role_for_test(&state.pool, actor_account_id, authorization::ADMIN_ROLE).await?;
+        let target_subject_id = Uuid::new_v4();
+        let target_account_id = insert_active_account(&state.pool, target_subject_id, 66).await?;
+        let actor = actor_with_account(
+            actor_account_id,
+            actor_subject_id,
+            vec![AuthCapability::AdminUsersWrite],
+        );
+
+        for role in [AssignableRole::Admin, AssignableRole::Developer] {
+            let error = grant_user_role_inner(&state, &actor, target_subject_id, role, None)
+                .await
+                .expect_err("admin must not grant peer or developer roles");
+
+            assert_eq!(error.code(), "role_hierarchy_denied");
+        }
+
+        let role_count = sqlx::query_scalar!(
+            r#"
+            SELECT count(*)::bigint AS "count!"
+            FROM account_roles
+            WHERE account_id = $1
+            "#,
+            target_account_id
+        )
+        .fetch_one(&state.pool)
+        .await?;
+        assert_eq!(role_count, 0);
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
     async fn duplicate_role_mutation_idempotency_key_replays_without_new_audit(
         pool: PgPool,
     ) -> Result<(), crate::error::BackendError> {
         let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
         let actor_subject_id = Uuid::new_v4();
         let actor_account_id = insert_active_account(&state.pool, actor_subject_id, 71).await?;
+        grant_role_for_test(&state.pool, actor_account_id, authorization::ADMIN_ROLE).await?;
         let target_subject_id = Uuid::new_v4();
         let target_account_id = insert_active_account(&state.pool, target_subject_id, 81).await?;
         let actor = actor_with_account(
@@ -442,12 +529,12 @@ mod tests {
             actor_subject_id,
             vec![AuthCapability::AdminUsersWrite],
         );
-        let req = TestClient::post("http://127.0.0.1/api/admin/users/subject/roles")
+        let req = TestClient::post("http://127.0.0.1/u4/subject/r7")
             .add_header("idempotency-key", "role-grant-1", true)
             .build();
         let action = format!(
             "admin.role_grant:{target_subject_id}:{}",
-            AssignableRole::LocalOperator.as_str()
+            AssignableRole::User.as_str()
         );
         let first = idempotency::reserve(&state, &req, actor.account_id, action.clone()).await?;
         let reservation = match first {
@@ -458,7 +545,7 @@ mod tests {
             &state,
             &actor,
             target_subject_id,
-            AssignableRole::LocalOperator,
+            AssignableRole::User,
             None,
         )
         .await?;
@@ -533,9 +620,14 @@ mod tests {
         Ok(account_id)
     }
 
-    fn sorted_editor_defaults() -> Vec<AuthCapability> {
-        let mut capabilities = AuthCapability::EDITOR_DEFAULT_CAPABILITIES.to_vec();
-        capabilities.sort_by_key(|capability| capability.as_str());
-        capabilities
+    async fn grant_role_for_test(
+        pool: &PgPool,
+        account_id: Uuid,
+        role_name: &str,
+    ) -> Result<(), crate::error::BackendError> {
+        let mut tx = pool.begin().await?;
+        authorization::grant_role(&mut tx, account_id, role_name).await?;
+        tx.commit().await?;
+        Ok(())
     }
 }

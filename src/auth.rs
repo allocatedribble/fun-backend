@@ -951,7 +951,7 @@ mod tests {
     use uuid::Uuid;
 
     use crate::{
-        authorization::{ADMIN_ROLE, DEVELOPER_ROLE, LOCAL_OPERATOR_ROLE, grant_role},
+        authorization::{ADMIN_ROLE, DEVELOPER_ROLE, grant_role},
         config::RegistrationDefaultRole,
         error::BackendError,
         model::{AccountStatus, AuthAudience, AuthCapability, BackendAuthTicket},
@@ -1047,7 +1047,6 @@ mod tests {
         let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
         let profile = insert_active_profile(&state, "capability_discovery_session").await?;
         let mut tx = state.pool.begin().await?;
-        grant_role(&mut tx, profile.account_id, LOCAL_OPERATOR_ROLE).await?;
         grant_role(&mut tx, profile.account_id, DEVELOPER_ROLE).await?;
         let (_session_id, session_token, _ticket) =
             create_session_and_ticket(&mut tx, &state, &profile, AuthAudience::FunBackend, &[])
@@ -1065,21 +1064,18 @@ mod tests {
                 .iter()
                 .any(|role| role.role == DEVELOPER_ROLE)
         );
-        assert!(
-            discovery
-                .roles
-                .iter()
-                .any(|role| role.role == LOCAL_OPERATOR_ROLE)
-        );
         assert_eq!(
             backend_capabilities,
             vec![
+                AuthCapability::AdminUsersRead,
+                AuthCapability::AdminUsersWrite,
                 AuthCapability::WardenArtifactUpload,
+                AuthCapability::WardenBlock,
                 AuthCapability::WardenInvestigate,
                 AuthCapability::WardenRead,
             ]
         );
-        assert_eq!(editor_capabilities, sorted_editor_defaults());
+        assert_eq!(editor_capabilities, sorted_developer_editor_capabilities());
         Ok(())
     }
 
@@ -1218,8 +1214,17 @@ mod tests {
             .collect()
     }
 
-    fn sorted_editor_defaults() -> Vec<AuthCapability> {
-        let mut capabilities = AuthCapability::EDITOR_DEFAULT_CAPABILITIES.to_vec();
+    fn sorted_developer_editor_capabilities() -> Vec<AuthCapability> {
+        let mut capabilities = AuthCapability::DEVELOPER_CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|capability| {
+                crate::authorization::capability_allowed_for_audience(
+                    AuthAudience::FunEditor,
+                    *capability,
+                )
+            })
+            .collect::<Vec<_>>();
         capabilities.sort_by_key(|capability| capability.as_str());
         capabilities
     }

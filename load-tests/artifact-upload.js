@@ -1,6 +1,7 @@
 import http from 'k6/http';
 import { check, fail, sleep } from 'k6';
 import { Counter, Rate, Trend } from 'k6/metrics';
+import { wirePath } from './wire-api.js';
 
 const BASE_URL = (__ENV.FUN_BACKEND_BASE_URL || 'http://127.0.0.1:8787').replace(/\/$/, '');
 const DURATION = __ENV.FUN_BACKEND_ARTIFACT_DURATION || '30s';
@@ -106,7 +107,7 @@ function upload(ticketToken, sizeBytes, route) {
     original_filename_redacted: `${route}-${sizeBytes}.bin.redacted`,
     notes: 'load-test redacted artifact payload'
   };
-  return http.post(`${BASE_URL}/api/admin/warden/artifacts`, JSON.stringify(payload), {
+  return http.post(`${BASE_URL}${wirePath('adminWardenArtifactsCollection')}`, JSON.stringify(payload), {
     headers: {
       authorization: `Bearer ${ticketToken}`,
       'content-type': 'application/json',
@@ -125,7 +126,7 @@ function resolveTicketToken() {
   if (!email || !password) {
     fail('set FUN_BACKEND_ARTIFACT_TICKET_TOKEN or FUN_BACKEND_ADMIN_EMAIL/FUN_BACKEND_ADMIN_PASSWORD');
   }
-  const login = postJson('/api/account/login', {
+  const login = postJson(wirePath('accountLogin'), {
     email,
     password,
     audience: 'fun_backend',
@@ -134,7 +135,7 @@ function resolveTicketToken() {
   if (login.status !== 200) {
     fail(`admin login failed: ${login.status}`);
   }
-  const ticket = postJson('/api/auth/ticket', {
+  const ticket = postJson(wirePath('authTicketIssue'), {
     session_token: login.json().session_token,
     audience: 'fun_backend',
     requested_capabilities: ['warden_artifact_upload']

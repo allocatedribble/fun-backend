@@ -44,7 +44,7 @@ workflow, script, or runbook references that another agent can re-check.
 
 | id | acceptance | status | evidence |
 | --- | --- | --- | --- |
-| SEC-AZ-001 | Role assignment is admin-gated. | accepted | `src/admin_roles.rs` requires `admin_users_write`; tests `admin_users_write_authorizes_role_mutation`, `admin_can_assign_and_revoke_local_operator`, and `non_admin_cannot_assign_role_to_account`. |
+| SEC-AZ-001 | Role assignment is admin-gated. | accepted | `src/admin_roles.rs` requires `admin_users_write` and enforces the `developer > admin > moderator > user` hierarchy; tests `admin_users_write_authorizes_role_mutation`, `admin_can_assign_and_revoke_moderator`, `admin_cannot_grant_peer_or_developer_roles`, and `non_admin_cannot_assign_role_to_account`. |
 | SEC-AZ-002 | Warden mutating actions require precise capabilities. | accepted | `src/authorization.rs` `require_fresh_backend_ticket_capability`; `src/warden/admin.rs` account/device block and unblock require fresh `warden_block`; tests `dangerous_warden_action_requires_fresh_narrow_ticket`. |
 | SEC-AZ-003 | Denied-capability audit rows are useful and not spammed by normal UI. | accepted | `src/authorization.rs` `denied_capability_audit_includes_request_context`; `frontend/scripts/assert-minimal-tickets.mjs`; `docs/api-compatibility.md` capability-discovery and no-broad-probing contract. |
 
@@ -90,7 +90,7 @@ workflow, script, or runbook references that another agent can re-check.
 | id | acceptance | status | evidence |
 | --- | --- | --- | --- |
 | PERF-FE-001 | UI requests minimum needed capabilities. | accepted | `frontend/src/capabilities.ts`; `frontend/scripts/assert-minimal-tickets.mjs`; CI runs `npm run test:capabilities`. |
-| PERF-FE-002 | Normal navigation does not create avoidable 403/audit noise. | accepted | Capability discovery endpoint `GET /api/profile/capabilities`; `frontend/src/api.ts` and `frontend/src/App.svelte` discovery usage; no-broad-probe script; `docs/api-compatibility.md`. |
+| PERF-FE-002 | Normal navigation does not create avoidable 403/audit noise. | accepted | Capability discovery semantic route; `frontend/src/api.ts`, `frontend/src/App.svelte`, and `frontend/src/wireApi.ts` discovery usage; no-broad-probe and opaque-wire scripts; `docs/api-compatibility.md`. |
 
 ### Artifacts
 
@@ -119,7 +119,8 @@ workflow, script, or runbook references that another agent can re-check.
 | OPS-OBS-001 | Request IDs exist. | accepted | `src/observability.rs` generates/reuses `x-request-id`, adds response header, and logs `http.request`; tests cover UUID reuse/replacement. |
 | OPS-OBS-002 | Sensitive fields are redacted. | accepted | `src/redaction.rs`; `src/model.rs` debug redaction; metrics secret-name test `metrics_output_uses_secret_safe_names`; `docs/security-runbook.md` forbidden log data classes. |
 | OPS-OBS-003 | Metrics cover auth, rate limiting, DB pool, Warden, crypto failures. | accepted | `src/http.rs` metrics output includes auth, password queue, rate-limit, DB pool, Warden, admin search, and crypto key/decrypt counters. |
-| OPS-OBS-004 | Liveness and readiness are separate. | accepted | `src/lib.rs` routes `/api/health/live` and `/api/health/ready`; `src/http.rs`; tests `liveness_response_has_no_database_fields`, DB readiness success/failure. |
+| OPS-OBS-004 | Liveness and readiness are separate. | accepted | `src/lib.rs` routes live/ready health through opaque `WireApiRoute` paths; `src/http.rs`; tests `liveness_response_has_no_database_fields`, DB readiness success/failure. |
+| OPS-API-001 | Client-facing route shapes are opaque and generated per release. | accepted | `tools/generate-wire-api.mjs` generates exactly 1,000 Warden wire variants for the active release; `src/wire_api.rs` uses Rust macros plus generated macro input and a developer-role authenticated route-map loader; `wire-api/releases/r2026_05.json`, hosted frontend bootstrap paths without Warden variant IDs or concrete Warden paths, and k6 helpers are regenerated from `wire-api/routes.json`. |
 
 ### Docs
 

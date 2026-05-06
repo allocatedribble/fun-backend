@@ -4,6 +4,10 @@ These scripts are k6 smoke and regression gates for `fun-backend` auth,
 Warden admin search, and Warden artifact upload paths. They are intended for
 local disposable environments and controlled staging only. Do not run them
 against production without an explicit capacity window and test accounts.
+The scripts use the same opaque wire route contract as production clients; keep
+`load-tests/wire-api.js` in sync by running
+`node tools/generate-wire-api.mjs --release <release_id> --count 1000` when
+route shapes change.
 
 ## Tool
 
@@ -43,7 +47,7 @@ customer emails, raw production tickets, or production artifacts.
 - 20 percent ticket issuance.
 - 10 percent registration.
 - 15 percent of login attempts use an intentionally invalid password.
-- `/api/health/ready` is probed during the burst to catch starvation.
+- The opaque ready health route is probed during the burst to catch starvation.
 - `/metrics` is sampled for password worker and DB pool signals.
 
 Setup creates and verifies disposable users through the development-only

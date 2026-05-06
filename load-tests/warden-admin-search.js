@@ -1,6 +1,7 @@
 import http from 'k6/http';
 import { check, fail, sleep } from 'k6';
 import { Counter, Gauge, Trend } from 'k6/metrics';
+import { wirePath, wirePathWithQuery } from './wire-api.js';
 
 const BASE_URL = (__ENV.FUN_BACKEND_BASE_URL || 'http://127.0.0.1:8787').replace(/\/$/, '');
 const DURATION = __ENV.FUN_BACKEND_WARDEN_SEARCH_DURATION || '45s';
@@ -66,7 +67,7 @@ function resolveTicketToken() {
   if (!email || !password) {
     fail('set FUN_BACKEND_WARDEN_TICKET_TOKEN or FUN_BACKEND_ADMIN_EMAIL/FUN_BACKEND_ADMIN_PASSWORD');
   }
-  const login = postJson('/api/account/login', {
+  const login = postJson(wirePath('accountLogin'), {
     email,
     password,
     audience: 'fun_backend',
@@ -75,7 +76,7 @@ function resolveTicketToken() {
   if (login.status !== 200) {
     fail(`admin login failed: ${login.status}`);
   }
-  const ticket = postJson('/api/auth/ticket', {
+  const ticket = postJson(wirePath('authTicketIssue'), {
     session_token: login.json().session_token,
     audience: 'fun_backend',
     requested_capabilities: ['warden_read']
@@ -87,7 +88,7 @@ function resolveTicketToken() {
 }
 
 function initialList(ticketToken) {
-  const response = getJson(ticketToken, '/api/admin/warden/users?limit=25', { route: 'admin_list_seed' });
+  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25' }), { route: 'admin_list_seed' });
   if (response.status !== 200) {
     fail(`initial admin list failed: ${response.status}`);
   }
@@ -98,14 +99,14 @@ function initialList(ticketToken) {
 }
 
 function emptyList(ticketToken) {
-  const response = getJson(ticketToken, '/api/admin/warden/users?limit=25', { route: 'admin_list_empty' });
+  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25' }), { route: 'admin_list_empty' });
   recordList(response);
   emptyListTotal.add(1);
 }
 
 function displayNameSearch(ticketToken) {
   const term = __ENV.FUN_BACKEND_WARDEN_DISPLAY_QUERY || 'Perf Operator 9';
-  const response = getJson(ticketToken, `/api/admin/warden/users?limit=25&q=${encodeURIComponent(term)}`, {
+  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25', q: term }), {
     route: 'admin_list_display_search'
   });
   recordList(response);
@@ -114,7 +115,7 @@ function displayNameSearch(ticketToken) {
 
 function exactEmailSearch(ticketToken) {
   const email = __ENV.FUN_BACKEND_WARDEN_EMAIL_QUERY || 'perf-operator-500@load.fun.test';
-  const response = getJson(ticketToken, `/api/admin/warden/users?limit=25&q=${encodeURIComponent(email)}`, {
+  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25', q: email }), {
     route: 'admin_list_exact_email'
   });
   recordList(response);
@@ -123,7 +124,7 @@ function exactEmailSearch(ticketToken) {
 
 function statusFilter(ticketToken) {
   const status = __ENV.FUN_BACKEND_WARDEN_STATUS_QUERY || 'active';
-  const response = getJson(ticketToken, `/api/admin/warden/users?limit=25&status=${encodeURIComponent(status)}`, {
+  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25', status }), {
     route: 'admin_list_status'
   });
   recordList(response);
@@ -135,7 +136,7 @@ function detailLookup(ticketToken, subjectId) {
     emptyList(ticketToken);
     return;
   }
-  const response = getJson(ticketToken, `/api/admin/warden/users/${subjectId}`, { route: 'admin_detail' });
+  const response = getJson(ticketToken, wirePath('adminWardenUserDetail', { subject_id: subjectId }), { route: 'admin_detail' });
   detailLatency.add(response.timings.duration);
   check(response, {
     'detail returned OK': (res) => res.status === 200

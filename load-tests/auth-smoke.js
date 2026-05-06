@@ -1,6 +1,7 @@
 import http from 'k6/http';
 import { check, fail, sleep } from 'k6';
 import { Counter, Gauge, Rate, Trend } from 'k6/metrics';
+import { wirePath } from './wire-api.js';
 
 const BASE_URL = (__ENV.FUN_BACKEND_BASE_URL || 'http://127.0.0.1:8787').replace(/\/$/, '');
 const PASSWORD = __ENV.FUN_BACKEND_LOAD_PASSWORD || 'correct horse battery staple';
@@ -79,7 +80,9 @@ export function authBurst(data) {
 }
 
 export function readinessProbe() {
-  const response = http.get(`${BASE_URL}/api/health/ready`, { tags: { route: 'health_ready' } });
+  const response = http.get(`${BASE_URL}${wirePath('healthReady')}`, {
+    tags: { route: 'health_ready' }
+  });
   readinessLatency.add(response.timings.duration);
   check(response, {
     'ready stayed available': (res) => res.status === 200
@@ -99,7 +102,7 @@ export function metricsProbe() {
 
 function createVerifiedUser(index) {
   const email = `${TEST_PREFIX}-${index}@load.fun.test`;
-  const registration = postJson('/api/account/register', {
+  const registration = postJson(wirePath('accountRegister'), {
     email,
     password: PASSWORD,
     display_name: `Load User ${index}`,
@@ -113,7 +116,7 @@ function createVerifiedUser(index) {
   if (!payload.dev_only_verification_token) {
     fail('auth-smoke setup requires FUN_BACKEND_DEV_RETURN_VERIFICATION_TOKEN=1 on a loopback dev server');
   }
-  const verification = postJson('/api/account/verify-email', {
+  const verification = postJson(wirePath('accountVerifyEmail'), {
     token: payload.dev_only_verification_token
   });
   if (verification.status !== 200) {
@@ -125,7 +128,7 @@ function createVerifiedUser(index) {
 function loginAction(users) {
   const user = users[randomIndex(users.length)];
   const invalid = Math.random() < 0.15;
-  const response = postJson('/api/account/login', {
+  const response = postJson(wirePath('accountLogin'), {
     email: user.email,
     password: invalid ? `${user.password}-invalid` : user.password,
     audience: 'fun_backend',
@@ -141,7 +144,7 @@ function loginAction(users) {
 
 function ticketAction(users) {
   const user = users[randomIndex(users.length)];
-  const login = postJson('/api/account/login', {
+  const login = postJson(wirePath('accountLogin'), {
     email: user.email,
     password: user.password,
     audience: 'fun_backend',
@@ -152,7 +155,7 @@ function ticketAction(users) {
     return;
   }
   const sessionToken = login.json().session_token;
-  const response = postJson('/api/auth/ticket', {
+  const response = postJson(wirePath('authTicketIssue'), {
     session_token: sessionToken,
     audience: 'fun_backend',
     requested_capabilities: []
@@ -166,7 +169,7 @@ function ticketAction(users) {
 
 function registrationAction() {
   const unique = `${TEST_PREFIX}-burst-${__VU}-${__ITER}-${Date.now()}`;
-  const response = postJson('/api/account/register', {
+  const response = postJson(wirePath('accountRegister'), {
     email: `${unique}@load.fun.test`,
     password: PASSWORD,
     display_name: 'Burst Registration',

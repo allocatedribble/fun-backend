@@ -8,7 +8,7 @@
     "dev": "vite --host 127.0.0.1 --port 8788",
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
-    "test:capabilities": "node ./scripts/assert-minimal-tickets.mjs",
+    "test:capabilities": "node ./scripts/assert-minimal-tickets.mjs && node ./scripts/assert-opaque-wire-api.mjs",
     "prepreview": "node ./scripts/guard-vite-host.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 8788"
   },

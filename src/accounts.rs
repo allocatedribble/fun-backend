@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
     auth,
-    authorization::{grant_local_operator, grant_viewer},
+    authorization::{grant_local_operator, grant_user},
     config::RegistrationDefaultRole,
     crypto::account_email_aad,
     error::{BackendError, render_result},
@@ -262,8 +262,8 @@ async fn register_account_inner(
 
     match state.config.registration_default_role {
         RegistrationDefaultRole::None => {}
-        RegistrationDefaultRole::Viewer => {
-            grant_viewer(&mut tx, account_id).await?;
+        RegistrationDefaultRole::User => {
+            grant_user(&mut tx, account_id).await?;
         }
         RegistrationDefaultRole::LocalOperatorDevOnly => {
             grant_local_operator(&mut tx, account_id).await?;

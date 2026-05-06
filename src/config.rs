@@ -37,6 +37,7 @@ const DB_IDLE_TIMEOUT_SECONDS_ENV: &str = "FUN_BACKEND_DB_IDLE_TIMEOUT_SECONDS";
 const DB_MAX_LIFETIME_SECONDS_ENV: &str = "FUN_BACKEND_DB_MAX_LIFETIME_SECONDS";
 const MAX_JSON_BODY_BYTES_ENV: &str = "FUN_BACKEND_MAX_JSON_BODY_BYTES";
 const MAX_ARTIFACT_BYTES_ENV: &str = "FUN_BACKEND_MAX_ARTIFACT_BYTES";
+const ENABLE_READABLE_API_ROUTES_ENV: &str = "FUN_BACKEND_ENABLE_READABLE_API_ROUTES";
 const SESSION_RETENTION_DAYS_ENV: &str = "FUN_BACKEND_SESSION_RETENTION_DAYS";
 const TICKET_RETENTION_DAYS_ENV: &str = "FUN_BACKEND_TICKET_RETENTION_DAYS";
 const VERIFICATION_TOKEN_RETENTION_DAYS_ENV: &str = "FUN_BACKEND_VERIFICATION_TOKEN_RETENTION_DAYS";
@@ -52,7 +53,7 @@ const MAX_RETENTION_DAYS: u32 = 10 * 365;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistrationDefaultRole {
     None,
-    Viewer,
+    User,
     LocalOperatorDevOnly,
 }
 
@@ -211,6 +212,7 @@ pub struct Config {
     pub rate_limiter: AbuseRateLimiterConfig,
     pub request_body_limits: RequestBodyLimits,
     pub retention_policy: DataRetentionPolicy,
+    pub enable_readable_api_routes: bool,
 }
 
 impl fmt::Debug for Config {
@@ -235,6 +237,10 @@ impl fmt::Debug for Config {
             .field("rate_limiter", &self.rate_limiter)
             .field("request_body_limits", &self.request_body_limits)
             .field("retention_policy", &self.retention_policy)
+            .field(
+                "enable_readable_api_routes",
+                &self.enable_readable_api_routes,
+            )
             .finish()
     }
 }
@@ -269,6 +275,7 @@ impl Config {
         rate_limiter.validate()?;
         let request_body_limits = request_body_limits_from_env_iter(env::vars())?;
         let retention_policy = data_retention_policy_from_env_iter(env::vars())?;
+        let enable_readable_api_routes = env_bool(ENABLE_READABLE_API_ROUTES_ENV)?;
 
         validate_production_guards(
             bind_addr,
@@ -276,6 +283,7 @@ impl Config {
             dev_return_verification_token,
             dev_mode,
             registration_default_role,
+            enable_readable_api_routes,
         )?;
 
         Ok(Self {
@@ -294,6 +302,7 @@ impl Config {
             rate_limiter,
             request_body_limits,
             retention_policy,
+            enable_readable_api_routes,
         })
     }
 }
@@ -522,11 +531,11 @@ fn registration_default_role_from_env(
     let parsed = match value.map(str::trim) {
         None | Some("") => RegistrationDefaultRole::None,
         Some("none") => RegistrationDefaultRole::None,
-        Some("viewer") => RegistrationDefaultRole::Viewer,
+        Some("user") | Some("viewer") => RegistrationDefaultRole::User,
         Some("local_operator_dev_only") => RegistrationDefaultRole::LocalOperatorDevOnly,
         Some(_) => {
             return Err(BackendError::Config(format!(
-                "{REGISTRATION_DEFAULT_ROLE_ENV} must be none, viewer, or local_operator_dev_only."
+                "{REGISTRATION_DEFAULT_ROLE_ENV} must be none, user, or local_operator_dev_only."
             )));
         }
     };
@@ -550,6 +559,7 @@ fn validate_production_guards(
     dev_return_verification_token: bool,
     dev_mode: bool,
     registration_default_role: RegistrationDefaultRole,
+    enable_readable_api_routes: bool,
 ) -> Result<(), BackendError> {
     let loopback_bind = bind_addr.ip().is_loopback();
     let loopback_public_url = public_url_is_loopback(public_base_url);
@@ -574,6 +584,18 @@ fn validate_production_guards(
                 "local_operator_dev_only registration role requires loopback bind and loopback public base URL."
                     .to_owned(),
             ));
+        }
+    }
+    if enable_readable_api_routes {
+        if !dev_mode {
+            return Err(BackendError::Config(format!(
+                "{ENABLE_READABLE_API_ROUTES_ENV} requires {DEV_MODE_ENV}=true."
+            )));
+        }
+        if !loopback_bind || !loopback_public_url {
+            return Err(BackendError::Config(format!(
+                "{ENABLE_READABLE_API_ROUTES_ENV} requires loopback bind and loopback public base URL."
+            )));
         }
     }
     if !loopback_bind && !public_base_url.trim_start().starts_with("https://") {
@@ -778,6 +800,7 @@ mod tests {
             rate_limiter: AbuseRateLimiterConfig::test_in_memory(),
             request_body_limits: RequestBodyLimits::production_default().unwrap(),
             retention_policy: DataRetentionPolicy::production_default().unwrap(),
+            enable_readable_api_routes: false,
         };
 
         let debug = format!("{config:?}");
@@ -800,6 +823,7 @@ mod tests {
                 true,
                 false,
                 RegistrationDefaultRole::None,
+                false,
             )
             .is_err()
         );
@@ -810,6 +834,7 @@ mod tests {
                 true,
                 false,
                 RegistrationDefaultRole::None,
+                false,
             )
             .is_ok()
         );
@@ -826,6 +851,7 @@ mod tests {
                 false,
                 true,
                 RegistrationDefaultRole::LocalOperatorDevOnly,
+                false,
             )
             .is_err()
         );
@@ -842,6 +868,7 @@ mod tests {
                 false,
                 true,
                 RegistrationDefaultRole::LocalOperatorDevOnly,
+                false,
             )
             .is_ok()
         );
@@ -858,6 +885,7 @@ mod tests {
                 false,
                 false,
                 RegistrationDefaultRole::LocalOperatorDevOnly,
+                false,
             )
             .is_err()
         );
@@ -870,8 +898,12 @@ mod tests {
             RegistrationDefaultRole::None
         );
         assert_eq!(
+            registration_default_role_from_env(Some("user"), false).unwrap(),
+            RegistrationDefaultRole::User
+        );
+        assert_eq!(
             registration_default_role_from_env(Some("viewer"), false).unwrap(),
-            RegistrationDefaultRole::Viewer
+            RegistrationDefaultRole::User
         );
         assert_eq!(
             registration_default_role_from_env(Some("local_operator_dev_only"), false).unwrap(),
@@ -881,7 +913,7 @@ mod tests {
             registration_default_role_from_env(Some("none"), true).unwrap(),
             RegistrationDefaultRole::LocalOperatorDevOnly
         );
-        assert!(registration_default_role_from_env(Some("viewer"), true).is_err());
+        assert!(registration_default_role_from_env(Some("user"), true).is_err());
         assert!(registration_default_role_from_env(Some("local_operator"), false).is_err());
     }
 
@@ -921,6 +953,7 @@ mod tests {
                 false,
                 false,
                 RegistrationDefaultRole::None,
+                false,
             )
             .is_err()
         );
@@ -931,8 +964,49 @@ mod tests {
                 false,
                 false,
                 RegistrationDefaultRole::None,
+                false,
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn readable_api_aliases_are_dev_loopback_only() {
+        let loopback_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
+        let public_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8787);
+
+        assert!(
+            validate_production_guards(
+                loopback_bind,
+                "http://127.0.0.1:8787",
+                false,
+                true,
+                RegistrationDefaultRole::None,
+                true,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_production_guards(
+                loopback_bind,
+                "http://127.0.0.1:8787",
+                false,
+                false,
+                RegistrationDefaultRole::None,
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_production_guards(
+                public_bind,
+                "https://backend.example.test",
+                false,
+                true,
+                RegistrationDefaultRole::None,
+                true,
+            )
+            .is_err()
         );
     }
 

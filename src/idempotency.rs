@@ -199,7 +199,7 @@ mod tests {
             .await
             .unwrap();
         let actor_account_id = insert_actor(&state).await;
-        let req = TestClient::post("http://127.0.0.1/api/admin/warden/devices/x/block")
+        let req = TestClient::post("http://127.0.0.1/q5/a1/d6/x/x7")
             .add_header("idempotency-key", "block-key-1", true)
             .build();
         let first = super::reserve(
