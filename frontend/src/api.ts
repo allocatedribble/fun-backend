@@ -236,7 +236,7 @@ export async function listWardenUsers(
   const params = new URLSearchParams(query);
   const queryString = params.toString();
   const request = await wardenWireRequest('adminWardenUsersList');
-  const path = queryString ? `${request.path}?${queryString}` : request.path;
+  const path = appendQueryString(request.path, queryString);
   return apiJson<WardenUsersResponse>(path, { ticket, headers: request.headers });
 }
 
@@ -379,4 +379,11 @@ export async function uploadWardenArtifact(
     headers: request.headers,
     body: JSON.stringify(payload)
   });
+}
+
+function appendQueryString(path: string, queryString: string): string {
+  if (!queryString) {
+    return path;
+  }
+  return path.includes('?') ? `${path}&${queryString}` : `${path}?${queryString}`;
 }

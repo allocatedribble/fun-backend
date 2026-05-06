@@ -1,7 +1,7 @@
 import http from 'k6/http';
 import { check, fail, sleep } from 'k6';
 import { Counter, Gauge, Trend } from 'k6/metrics';
-import { wirePath, wirePathWithQuery } from './wire-api.js';
+import { wirePath, wireRequest, wireRequestWithQuery } from './wire-api.js';
 
 const BASE_URL = (__ENV.FUN_BACKEND_BASE_URL || 'http://127.0.0.1:8787').replace(/\/$/, '');
 const DURATION = __ENV.FUN_BACKEND_WARDEN_SEARCH_DURATION || '45s';
@@ -100,7 +100,7 @@ function loadWardenManifest(bearerToken) {
 }
 
 function initialList(ticketToken, manifest) {
-  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25' }, {}, manifest), { route: 'admin_list_seed' });
+  const response = getJson(ticketToken, wireRequestWithQuery('adminWardenUsersList', { limit: '25' }, {}, manifest), { route: 'admin_list_seed' });
   if (response.status !== 200) {
     fail(`initial admin list failed: ${response.status}`);
   }
@@ -111,14 +111,14 @@ function initialList(ticketToken, manifest) {
 }
 
 function emptyList(ticketToken, manifest) {
-  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25' }, {}, manifest), { route: 'admin_list_empty' });
+  const response = getJson(ticketToken, wireRequestWithQuery('adminWardenUsersList', { limit: '25' }, {}, manifest), { route: 'admin_list_empty' });
   recordList(response);
   emptyListTotal.add(1);
 }
 
 function displayNameSearch(ticketToken, manifest) {
   const term = __ENV.FUN_BACKEND_WARDEN_DISPLAY_QUERY || 'Perf Operator 9';
-  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25', q: term }, {}, manifest), {
+  const response = getJson(ticketToken, wireRequestWithQuery('adminWardenUsersList', { limit: '25', q: term }, {}, manifest), {
     route: 'admin_list_display_search'
   });
   recordList(response);
@@ -127,7 +127,7 @@ function displayNameSearch(ticketToken, manifest) {
 
 function exactEmailSearch(ticketToken, manifest) {
   const email = __ENV.FUN_BACKEND_WARDEN_EMAIL_QUERY || 'perf-operator-500@load.fun.test';
-  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25', q: email }, {}, manifest), {
+  const response = getJson(ticketToken, wireRequestWithQuery('adminWardenUsersList', { limit: '25', q: email }, {}, manifest), {
     route: 'admin_list_exact_email'
   });
   recordList(response);
@@ -136,7 +136,7 @@ function exactEmailSearch(ticketToken, manifest) {
 
 function statusFilter(ticketToken, manifest) {
   const status = __ENV.FUN_BACKEND_WARDEN_STATUS_QUERY || 'active';
-  const response = getJson(ticketToken, wirePathWithQuery('adminWardenUsersList', { limit: '25', status }, {}, manifest), {
+  const response = getJson(ticketToken, wireRequestWithQuery('adminWardenUsersList', { limit: '25', status }, {}, manifest), {
     route: 'admin_list_status'
   });
   recordList(response);
@@ -148,7 +148,7 @@ function detailLookup(ticketToken, manifest, subjectId) {
     emptyList(ticketToken, manifest);
     return;
   }
-  const response = getJson(ticketToken, wirePath('adminWardenUserDetail', { subject_id: subjectId }, manifest), { route: 'admin_detail' });
+  const response = getJson(ticketToken, wireRequest('adminWardenUserDetail', { subject_id: subjectId }, manifest), { route: 'admin_detail' });
   detailLatency.add(response.timings.duration);
   check(response, {
     'detail returned OK': (res) => res.status === 200
@@ -165,9 +165,10 @@ function recordList(response) {
   });
 }
 
-function getJson(ticketToken, path, tags = {}) {
-  return http.get(`${BASE_URL}${path}`, {
-    headers: { authorization: `Bearer ${ticketToken}` },
+function getJson(ticketToken, request, tags = {}) {
+  const resolved = typeof request === 'string' ? { path: request, headers: {} } : request;
+  return http.get(`${BASE_URL}${resolved.path}`, {
+    headers: { authorization: `Bearer ${ticketToken}`, ...resolved.headers },
     tags
   });
 }

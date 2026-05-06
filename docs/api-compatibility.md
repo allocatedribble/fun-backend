@@ -30,12 +30,23 @@ authenticated bootstrap route that currently requires the `developer` account
 role and installs the actor's compact route manifest in memory. The manifest
 contains endpoint shape IDs, codec/body/header shape IDs, validity windows, and
 a route-family digest; it does not list concrete Warden paths or a shared route
-catalog. The client derives the concrete path for each request, and high-risk
-variant ticket, VM program bundle, and VM program unlock routes include a fresh
-per-request nonce in a derived header. The backend recomputes the expected path
-before dispatch and rejects nonce replay. k6 helpers fetch the same manifest
-during setup. These variants change routing shape only; authorization,
-capability, token, and response-schema checks remain the security boundary.
+catalog. The client derives the concrete path, Warden query-prefix names,
+Warden header names, and cookie-style route binding material for each request.
+The derived query prefix carries route nonce, body shape, codec, route-family,
+date-bucket, and request-counter proof values. Derived headers carry route
+epoch, release, body digest, replay nonce, and codec commitments. Cookie-style
+bindings carry only route-family, body-shape, nonce, and codec commitments; the
+hosted browser sends those bindings through a derived opaque envelope header
+because JavaScript cannot set `HttpOnly` cookies. Non-browser clients may send
+the equivalent cookie-style header. No shape field carries raw tokens, raw
+hardware IDs, account IDs, or full digest material. High-risk variant ticket,
+VM program bundle, and VM program unlock routes still include a fresh
+per-request nonce in a separately derived header. The backend recomputes the
+expected path and binding shapes before dispatch and rejects stale date buckets,
+old release epochs, malformed shape values, wrong ordering, and nonce replay.
+k6 helpers fetch the same manifest during setup. These variants change routing
+shape only; authorization, capability, token, and response-schema checks remain
+the security boundary.
 
 ## Registration Response
 

@@ -27,10 +27,13 @@ metadata and release epoch in the deployment secret/release record:
 `FUN_BACKEND_WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_BASE64`. The hosted frontend
 must not bundle Warden variant IDs, the Warden variant catalog, or concrete
 Warden variant paths; it loads the actor's compact route manifest only after
-authenticated capability discovery and derives request paths locally. High-risk
-variant-ticket and VM-program routes carry a fresh derived-header nonce and
-the backend rejects replay. That manifest bootstrap currently requires the
-`developer` account role.
+authenticated capability discovery and derives request paths, Warden query
+names, Warden header names, and cookie-style route binding material locally.
+Route binding values are nonce/body/codec/family/date/release commitments and
+request-counter proofs only; do not treat them as bearer credentials or paste
+them into incident notes. High-risk variant-ticket and VM-program routes carry
+a fresh derived-header nonce and the backend rejects replay. That manifest
+bootstrap currently requires the `developer` account role.
 
 ## Emergency Process Placeholder
 

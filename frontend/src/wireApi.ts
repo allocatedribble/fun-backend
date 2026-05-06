@@ -198,14 +198,55 @@ const codecDiscriminants: Record<WardenBodyCodec, number> = {
   protobuf: 3
 };
 
+const dateBucketKindDiscriminants: Record<string, number> = {
+  daily: 1,
+  twelve_hour: 2,
+  six_hour: 3,
+  per_session: 4
+};
+
+type QueryBindingSlot = {
+  label: string;
+  prefix: string;
+};
+
+const queryBindingSlots: readonly QueryBindingSlot[] = [
+  { label: 'route_nonce_digest_prefix', prefix: 'rn' },
+  { label: 'body_shape_token', prefix: 'bs' },
+  { label: 'codec_token', prefix: 'co' },
+  { label: 'route_family_digest_prefix', prefix: 'rf' },
+  { label: 'date_bucket_token', prefix: 'db' },
+  { label: 'request_counter_proof', prefix: 'cp' }
+];
+
+const cookieBindingSlots: readonly QueryBindingSlot[] = [
+  { label: 'route_family_binding', prefix: 'rf' },
+  { label: 'body_shape_binding', prefix: 'bs' },
+  { label: 'request_nonce_binding', prefix: 'rn' },
+  { label: 'codec_binding', prefix: 'co' }
+];
+
+const headerBindingSlots: readonly QueryBindingSlot[] = [
+  { label: 'route_epoch_token', prefix: 'ep' },
+  { label: 'release_build_token', prefix: 'rb' },
+  { label: 'body_digest_prefix', prefix: 'bd' },
+  { label: 'replay_nonce_digest', prefix: 'rn' },
+  { label: 'codec_family', prefix: 'cf' }
+];
+
+const cookieEnvelopeHeaderIndex = headerBindingSlots.length;
+
 let wardenRouteManifest: WardenAccountRouteManifest | null = null;
+let wardenRouteRequestCounter = 0;
 
 export function installWardenRouteManifest(manifest: WardenAccountRouteManifest): void {
   wardenRouteManifest = manifest;
+  wardenRouteRequestCounter = 0;
 }
 
 export function clearWardenWireRoutes(): void {
   wardenRouteManifest = null;
+  wardenRouteRequestCounter = 0;
 }
 
 export function hasWardenWireRoutes(): boolean {
@@ -235,13 +276,21 @@ export async function wardenWireRequest(
   }
 
   const requestNonce = plan.per_request_path_rotation ? randomRouteNonce() : '';
+  const requestCounter = nextRouteRequestCounter();
   const template = await deriveRouteTemplate(manifest.account_route_family_digest, plan, requestNonce, routeParams[route]);
+  const bindings = await deriveRouteBindings(manifest, plan, requestNonce, requestCounter);
   const headers: Record<string, string> = {};
   if (plan.per_request_path_rotation) {
     headers[await deriveNonceHeaderName(manifest.account_route_family_digest, plan)] = requestNonce;
   }
+  bindings.headers.forEach(([name, value]) => {
+    headers[name] = value;
+  });
+  headers[bindings.cookieEnvelopeHeaderName] = cookieHeaderValue(bindings.cookies);
+
+  const path = fillWirePath(`/${template}`, params);
   return {
-    path: fillWirePath(`/${template}`, params),
+    path: appendQuery(path, bindings.query),
     headers
   };
 }
@@ -299,6 +348,172 @@ async function deriveNonceHeaderName(
   canonical += textPart(String(plan.route_shape_id));
   const seed = await sha256Ascii(canonical);
   return `x-fw-${pathToken(seed, 3)}`;
+}
+
+async function deriveRouteBindings(
+  manifest: WardenAccountRouteManifest,
+  plan: WardenAccountEndpointPlan,
+  requestNonce: string,
+  requestCounter: number
+): Promise<{
+  query: [string, string][];
+  cookies: [string, string][];
+  headers: [string, string][];
+  cookieEnvelopeHeaderName: string;
+}> {
+  const query = await Promise.all(
+    queryBindingSlots.map(async (slot, index) => [
+      await deriveQueryName(manifest.account_route_family_digest, plan, manifest.date_bucket, index),
+      await queryBindingValue(manifest, plan, requestNonce, requestCounter, slot)
+    ] as [string, string])
+  );
+  const cookies = await Promise.all(
+    cookieBindingSlots.map(async (slot, index) => [
+      await deriveCookieName(manifest.account_route_family_digest, plan, index),
+      await prefixedValue(slot.prefix, bindingToken(manifest, plan, requestNonce, requestCounter, slot.label))
+    ] as [string, string])
+  );
+  const headers = await Promise.all(
+    headerBindingSlots.map(async (slot, index) => [
+      await deriveHeaderName(manifest.account_route_family_digest, plan, index),
+      await prefixedValue(slot.prefix, bindingToken(manifest, plan, requestNonce, requestCounter, slot.label))
+    ] as [string, string])
+  );
+
+  return {
+    query,
+    cookies,
+    headers,
+    cookieEnvelopeHeaderName: await deriveHeaderName(
+      manifest.account_route_family_digest,
+      plan,
+      cookieEnvelopeHeaderIndex
+    )
+  };
+}
+
+function nextRouteRequestCounter(): number {
+  wardenRouteRequestCounter += 1;
+  return wardenRouteRequestCounter;
+}
+
+async function deriveQueryName(
+  familyDigest: number[],
+  plan: WardenAccountEndpointPlan,
+  dateBucket: WardenDateBucket,
+  index: number
+): Promise<string> {
+  return deriveShapeName('fun.warden.http.query_name.v1', 'q_', familyDigest, plan, plan.query_shape_id, index, dateBucket);
+}
+
+async function deriveCookieName(
+  familyDigest: number[],
+  plan: WardenAccountEndpointPlan,
+  index: number
+): Promise<string> {
+  return deriveShapeName('fun.warden.http.cookie_name.v1', 'fw_', familyDigest, plan, plan.cookie_shape_id, index);
+}
+
+async function deriveHeaderName(
+  familyDigest: number[],
+  plan: WardenAccountEndpointPlan,
+  index: number
+): Promise<string> {
+  return deriveShapeName('fun.warden.http.header_name.v1', 'x-', familyDigest, plan, plan.header_shape_id, index);
+}
+
+async function deriveShapeName(
+  domain: string,
+  prefix: string,
+  familyDigest: number[],
+  plan: WardenAccountEndpointPlan,
+  shapeId: number,
+  index: number,
+  dateBucket?: WardenDateBucket
+): Promise<string> {
+  let canonical = '';
+  canonical += textPart(domain);
+  canonical += hexBytesPart(familyDigest);
+  canonical += textPart(plan.logical_endpoint);
+  canonical += textPart(String(endpointDiscriminants[plan.logical_endpoint]));
+  canonical += textPart(String(shapeId));
+  if (dateBucket) {
+    canonical += textPart(String(dateBucket.utc_day));
+    canonical += textPart(String(dateBucketKindDiscriminant(dateBucket.bucket_kind)));
+  }
+  canonical += textPart(String(index));
+  return `${prefix}${pathToken(await sha256Ascii(canonical), 0)}`;
+}
+
+async function queryBindingValue(
+  manifest: WardenAccountRouteManifest,
+  plan: WardenAccountEndpointPlan,
+  requestNonce: string,
+  requestCounter: number,
+  slot: QueryBindingSlot
+): Promise<string> {
+  if (slot.label === 'request_counter_proof') {
+    const token = await bindingToken(manifest, plan, requestNonce, requestCounter, slot.label);
+    return `${slot.prefix}_${requestCounter.toString(36)}_${token}`;
+  }
+  if (slot.label === 'route_family_digest_prefix') {
+    return prefixedValue(slot.prefix, Promise.resolve(pathToken(Uint8Array.from(manifest.account_route_family_digest), 0)));
+  }
+  return prefixedValue(slot.prefix, bindingToken(manifest, plan, requestNonce, requestCounter, slot.label));
+}
+
+async function prefixedValue(prefix: string, tokenPromise: Promise<string>): Promise<string> {
+  return `${prefix}_${await tokenPromise}`;
+}
+
+async function bindingToken(
+  manifest: WardenAccountRouteManifest,
+  plan: WardenAccountEndpointPlan,
+  requestNonce: string,
+  requestCounter: number,
+  slotLabel: string
+): Promise<string> {
+  let canonical = '';
+  canonical += textPart('fun.warden.http.binding_value.v1');
+  canonical += textPart(slotLabel);
+  canonical += hexBytesPart(manifest.account_route_family_digest);
+  canonical += textPart(plan.logical_endpoint);
+  canonical += textPart(String(endpointDiscriminants[plan.logical_endpoint]));
+  canonical += textPart(String(plan.route_shape_id));
+  canonical += textPart(String(plan.query_shape_id));
+  canonical += textPart(String(plan.cookie_shape_id));
+  canonical += textPart(String(plan.header_shape_id));
+  canonical += textPart(String(plan.body_shape_id));
+  canonical += textPart(plan.codec);
+  canonical += textPart(String(codecDiscriminants[plan.codec]));
+  canonical += textPart(String(manifest.date_bucket.utc_day));
+  canonical += textPart(String(dateBucketKindDiscriminant(manifest.date_bucket.bucket_kind)));
+  canonical += textPart(String(manifest.release_epoch));
+  canonical += textPart(requestNonce);
+  canonical += textPart(String(requestCounter));
+  return pathToken(await sha256Ascii(canonical), 0);
+}
+
+function dateBucketKindDiscriminant(kind: string): number {
+  const discriminant = dateBucketKindDiscriminants[kind];
+  if (!discriminant) {
+    throw new Error(`Unsupported Warden route date bucket kind: ${kind}`);
+  }
+  return discriminant;
+}
+
+function cookieHeaderValue(cookies: [string, string][]): string {
+  return cookies.map(([name, value]) => `${name}=${value}`).join('; ');
+}
+
+function appendQuery(path: string, pairs: [string, string][]): string {
+  if (pairs.length === 0) {
+    return path;
+  }
+  const encoded = pairs
+    .map(([name, value]) => `${encodeURIComponent(name)}=${encodeURIComponent(value)}`)
+    .join('&');
+  return path.includes('?') ? `${path}&${encoded}` : `${path}?${encoded}`;
 }
 
 function routeShapeSegments(seed: Uint8Array, routeShapeId: number): string[] {

@@ -27,6 +27,10 @@ ticket references. Do not paste secrets into the checklist record.
 - [ ] Warden route manifests contain only shape IDs, validity windows, and
   derivation digests; they do not list a static route family shared across
   accounts.
+- [ ] Warden requests validate derived query names, header names, and
+  cookie-style route binding material; no binding value contains raw auth
+  tokens, raw hardware IDs, account IDs, selected variant IDs, or full digest
+  material.
 - [ ] Hosted frontend development servers are not exposed to the public
   internet.
 - [ ] The opaque live health route succeeds from the process network.

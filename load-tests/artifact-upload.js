@@ -1,7 +1,7 @@
 import http from 'k6/http';
 import { check, fail, sleep } from 'k6';
 import { Counter, Rate, Trend } from 'k6/metrics';
-import { wirePath } from './wire-api.js';
+import { wirePath, wireRequest } from './wire-api.js';
 
 const BASE_URL = (__ENV.FUN_BACKEND_BASE_URL || 'http://127.0.0.1:8787').replace(/\/$/, '');
 const DURATION = __ENV.FUN_BACKEND_ARTIFACT_DURATION || '30s';
@@ -102,17 +102,19 @@ function uploadSizedArtifact(ticketToken, manifest, sizeBytes, trend, route) {
 }
 
 function upload(ticketToken, manifest, sizeBytes, route) {
+  const request = wireRequest('adminWardenArtifactsCollection', {}, manifest);
   const payload = {
     artifact_type: 'raw_binary',
     bytes_base64: syntheticBase64(sizeBytes),
     original_filename_redacted: `${route}-${sizeBytes}.bin.redacted`,
     notes: 'load-test redacted artifact payload'
   };
-  return http.post(`${BASE_URL}${wirePath('adminWardenArtifactsCollection', {}, manifest)}`, JSON.stringify(payload), {
+  return http.post(`${BASE_URL}${request.path}`, JSON.stringify(payload), {
     headers: {
       authorization: `Bearer ${ticketToken}`,
       'content-type': 'application/json',
-      'idempotency-key': `${route}-${__VU}-${__ITER}-${Date.now()}`
+      'idempotency-key': `${route}-${__VU}-${__ITER}-${Date.now()}`,
+      ...request.headers
     },
     tags: { route }
   });

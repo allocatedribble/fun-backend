@@ -4,8 +4,9 @@ use fun_warden_core::{
     AccountPolicyScopeDigest, PairwiseDeviceSubjectDigest, ProtectedPackageId,
     WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION, WardenAccountEndpointPlan, WardenAccountRouteManifest,
     WardenAccountVariantInput, WardenBackendApiEndpoint, WardenBodyCodec, WardenDateBucket,
-    WardenHttpPathDerivationInput, WardenRouteManifestSignature, WardenRuntimeBinaryDigest,
-    WardenVariantPurpose, derive_account_variant_root, derive_warden_account_route_family_digest,
+    WardenHttpPathDerivationInput, WardenHttpRouteBindingInput, WardenRouteManifestSignature,
+    WardenRuntimeBinaryDigest, WardenVariantPurpose, derive_account_variant_root,
+    derive_warden_account_route_family_digest, derive_warden_http_route_bindings,
     derive_warden_route_nonce_header_name, is_valid_warden_route_nonce,
     render_warden_http_route_template,
 };
@@ -160,12 +161,14 @@ pub async fn dispatch_warden_wire_route(
         let state = state_from_depot(depot)?;
         let actor = require_backend_actor(state, req).await?;
         let headers = request_header_values(req);
+        let query_pairs = request_query_pairs(req);
         resolve_warden_wire_route(
             state,
             &actor,
             req.method(),
             &path,
             &headers,
+            &query_pairs,
             OffsetDateTime::now_utc(),
         )
         .await
@@ -230,6 +233,8 @@ struct WardenRouteContext {
     account_policy_scope_digest: AccountPolicyScopeDigest,
     hardware_subject_digest: PairwiseDeviceSubjectDigest,
     account_route_family_digest: [u8; 32],
+    date_bucket: WardenDateBucket,
+    release_epoch: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -288,6 +293,7 @@ async fn resolve_warden_wire_route(
     method: &Method,
     path: &str,
     headers: &BTreeMap<String, String>,
+    query_pairs: &[(String, String)],
     now: OffsetDateTime,
 ) -> Result<RouteResolution, BackendError> {
     let date_bucket = WardenDateBucket::daily_from_unix_seconds(unix_seconds(now)?);
@@ -318,6 +324,7 @@ async fn resolve_warden_wire_route(
         };
         let template = derive_route_template(&context, route, plan, request_nonce);
         if let Some(params) = match_route_template(path, &template) {
+            validate_route_binding_shapes(&context, plan, request_nonce, query_pairs, headers)?;
             if plan.per_request_path_rotation {
                 let replay_key = route_nonce_replay_key(
                     state,
@@ -373,6 +380,8 @@ async fn warden_route_context(
         account_policy_scope_digest,
         hardware_subject_digest,
         account_route_family_digest: derive_warden_account_route_family_digest(root),
+        date_bucket,
+        release_epoch: state.config.warden_route_variants.release_epoch,
     })
 }
 
@@ -450,6 +459,106 @@ fn request_nonce_for_plan(
 ) -> Option<&str> {
     let header_name = derive_warden_route_nonce_header_name(account_route_family_digest, plan);
     headers.get(&header_name).map(String::as_str)
+}
+
+fn validate_route_binding_shapes(
+    context: &WardenRouteContext,
+    plan: WardenAccountEndpointPlan,
+    request_nonce: &str,
+    query_pairs: &[(String, String)],
+    headers: &BTreeMap<String, String>,
+) -> Result<(), BackendError> {
+    let Some((_, counter_proof)) = query_pairs.get(5) else {
+        return Err(unknown_warden_route_variant());
+    };
+    let Some(request_counter) = request_counter_from_proof(counter_proof) else {
+        return Err(unknown_warden_route_variant());
+    };
+    let expected = derive_warden_http_route_bindings(WardenHttpRouteBindingInput {
+        account_route_family_digest: context.account_route_family_digest,
+        plan,
+        date_bucket: context.date_bucket,
+        release_epoch: context.release_epoch,
+        request_nonce,
+        request_counter,
+    });
+
+    if query_pairs.len() < expected.query.len() {
+        return Err(unknown_warden_route_variant());
+    }
+    for (actual, expected) in query_pairs
+        .iter()
+        .take(expected.query.len())
+        .zip(&expected.query)
+    {
+        if actual != expected {
+            return Err(unknown_warden_route_variant());
+        }
+    }
+    for (expected_name, _) in &expected.query {
+        if query_pairs
+            .iter()
+            .skip(expected.query.len())
+            .any(|(name, _)| name == expected_name)
+        {
+            return Err(unknown_warden_route_variant());
+        }
+    }
+
+    for (name, value) in &expected.headers {
+        if headers.get(name).map(String::as_str) != Some(value.as_str()) {
+            return Err(unknown_warden_route_variant());
+        }
+    }
+
+    let cookie_source = headers
+        .get(&expected.cookie_envelope_header_name)
+        .or_else(|| headers.get("cookie"));
+    let Some(cookie_source) = cookie_source else {
+        return Err(unknown_warden_route_variant());
+    };
+    let parsed_cookies = parse_cookie_bindings(cookie_source);
+    if parsed_cookies.len() != expected.cookies.len() {
+        return Err(unknown_warden_route_variant());
+    }
+    for (name, value) in &expected.cookies {
+        if parsed_cookies.get(name).map(String::as_str) != Some(value.as_str()) {
+            return Err(unknown_warden_route_variant());
+        }
+    }
+
+    Ok(())
+}
+
+fn request_counter_from_proof(value: &str) -> Option<u64> {
+    let rest = value.strip_prefix("cp_")?;
+    let (counter, _token) = rest.split_once('_')?;
+    u64::from_str_radix(counter, 36).ok()
+}
+
+#[cfg(test)]
+fn cookie_header_value(cookies: &[(String, String)]) -> String {
+    cookies
+        .iter()
+        .map(|(name, value)| {
+            let mut part = String::with_capacity(name.len() + value.len() + 1);
+            part.push_str(name);
+            part.push('=');
+            part.push_str(value);
+            part
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn parse_cookie_bindings(value: &str) -> BTreeMap<String, String> {
+    value
+        .split(';')
+        .filter_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            Some((String::from(name), String::from(value)))
+        })
+        .collect()
 }
 
 fn route_nonce_replay_key(
@@ -848,6 +957,30 @@ fn request_header_values(req: &Request) -> BTreeMap<String, String> {
     headers
 }
 
+fn request_query_pairs(req: &Request) -> Vec<(String, String)> {
+    req.uri()
+        .query()
+        .map(parse_raw_query_pairs)
+        .unwrap_or_default()
+}
+
+fn parse_raw_query_pairs(raw: &str) -> Vec<(String, String)> {
+    raw.split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let (name, value) = part.split_once('=').unwrap_or((part, ""));
+            (String::from(name), String::from(value))
+        })
+        .collect()
+}
+
+fn unknown_warden_route_variant() -> BackendError {
+    BackendError::not_found(
+        "unknown_warden_route_variant",
+        "Warden route variant is not active.",
+    )
+}
+
 fn release_id(release_epoch: u64) -> String {
     let mut value = String::from("r");
     value.push_str(&release_epoch.to_string());
@@ -891,14 +1024,18 @@ fn unix_ms(value: OffsetDateTime) -> Result<u64, BackendError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::{
         WardenRouteContext, WardenRouteNonceReplayCache, WireApiRoute, derive_route_template,
         endpoint_plan_for_route, is_admin_route, is_admin_wire_path, is_warden_variant_route,
         match_route_template, method_allowed, public_path, readable_path, route_ts_key,
+        validate_route_binding_shapes,
     };
     use fun_warden_core::{
         AccountPolicyScopeDigest, PairwiseDeviceSubjectDigest, ProtectedPackageId,
-        WardenRuntimeBinaryDigest,
+        WardenDateBucket, WardenDateBucketKind, WardenHttpRouteBindingInput,
+        WardenRuntimeBinaryDigest, derive_warden_http_route_bindings,
     };
     use salvo::http::Method;
     use time::{Duration, OffsetDateTime};
@@ -914,7 +1051,37 @@ mod tests {
             account_policy_scope_digest: AccountPolicyScopeDigest::new(bytes(3)).expect("policy"),
             hardware_subject_digest: PairwiseDeviceSubjectDigest::new(bytes(4)).expect("hardware"),
             account_route_family_digest: family,
+            date_bucket: WardenDateBucket::new(19_847, WardenDateBucketKind::Daily),
+            release_epoch: 17,
         }
+    }
+
+    fn binding_headers(
+        context: &WardenRouteContext,
+        plan: fun_warden_core::WardenAccountEndpointPlan,
+        request_nonce: &str,
+        request_counter: u64,
+        use_cookie_envelope: bool,
+    ) -> (Vec<(String, String)>, BTreeMap<String, String>) {
+        let bindings = derive_warden_http_route_bindings(WardenHttpRouteBindingInput {
+            account_route_family_digest: context.account_route_family_digest,
+            plan,
+            date_bucket: context.date_bucket,
+            release_epoch: context.release_epoch,
+            request_nonce,
+            request_counter,
+        });
+        let mut headers = BTreeMap::new();
+        for (name, value) in bindings.headers {
+            headers.insert(name, value);
+        }
+        let cookie_header = super::cookie_header_value(&bindings.cookies);
+        if use_cookie_envelope {
+            headers.insert(bindings.cookie_envelope_header_name, cookie_header);
+        } else {
+            headers.insert(String::from("cookie"), cookie_header);
+        }
+        (bindings.query, headers)
     }
 
     #[test]
@@ -970,6 +1137,51 @@ mod tests {
         assert!(
             !endpoint_plan_for_route(WireApiRoute::AdminWardenUsersList).per_request_path_rotation
         );
+    }
+
+    #[test]
+    fn route_binding_shapes_accept_expected_query_headers_and_cookie_envelope() {
+        let context = context(bytes(1));
+        let plan = endpoint_plan_for_route(WireApiRoute::AdminWardenUsersList);
+        let (query, headers) = binding_headers(&context, plan, "", 7, true);
+
+        validate_route_binding_shapes(&context, plan, "", &query, &headers)
+            .expect("derived route binding shape should validate");
+    }
+
+    #[test]
+    fn route_binding_shapes_accept_cookie_header_for_non_browser_client() {
+        let context = context(bytes(1));
+        let plan = endpoint_plan_for_route(WireApiRoute::AdminWardenUsersList);
+        let (query, headers) = binding_headers(&context, plan, "", 8, false);
+
+        validate_route_binding_shapes(&context, plan, "", &query, &headers)
+            .expect("cookie-style non-browser route binding should validate");
+    }
+
+    #[test]
+    fn route_binding_shapes_reject_missing_or_reordered_query_bindings() {
+        let context = context(bytes(1));
+        let plan = endpoint_plan_for_route(WireApiRoute::AdminWardenUsersList);
+        let (mut query, headers) = binding_headers(&context, plan, "", 9, true);
+
+        let mut missing = query.clone();
+        missing.remove(2);
+        assert!(validate_route_binding_shapes(&context, plan, "", &missing, &headers).is_err());
+
+        query.swap(0, 1);
+        assert!(validate_route_binding_shapes(&context, plan, "", &query, &headers).is_err());
+    }
+
+    #[test]
+    fn route_binding_shapes_reject_stale_date_bucket() {
+        let context = context(bytes(1));
+        let mut stale_context = context;
+        stale_context.date_bucket = WardenDateBucket::new(19_846, WardenDateBucketKind::Daily);
+        let plan = endpoint_plan_for_route(WireApiRoute::AdminWardenUsersList);
+        let (query, headers) = binding_headers(&stale_context, plan, "", 10, true);
+
+        assert!(validate_route_binding_shapes(&context, plan, "", &query, &headers).is_err());
     }
 
     #[test]
