@@ -2559,12 +2559,16 @@ mod tests {
     }
 
     fn codegen_plan(seed: u8) -> WardenAccountCodegenVariantPlan {
+        codegen_plan_for(seed, 42)
+    }
+
+    fn codegen_plan_for(seed: u8, release_epoch: u64) -> WardenAccountCodegenVariantPlan {
         let bytes = |value: u8| [value; 32];
         let input = WardenAccountVariantInput {
             schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
             seed_id: 7,
             seed_version: 11,
-            release_epoch: 42,
+            release_epoch,
             release_salt_digest: bytes(21),
             codec_set_epoch: 3,
             body_shape_set_epoch: 5,
@@ -2758,6 +2762,21 @@ mod tests {
             .expect_err("wrong bundle ref must reject");
 
         assert_eq!(error.code(), "warden_account_bundle_ref_mismatch");
+    }
+
+    #[test]
+    fn account_variant_old_release_cannot_unlock_new_program() {
+        let old_release_plan = codegen_plan_for(3, 41);
+        let current_release_plan = codegen_plan_for(3, 42);
+        let old_strategy = old_release_plan
+            .sealed_program_selection
+            .strategy_digest
+            .as_bytes();
+
+        let error = ensure_account_codegen_strategy_digest(&current_release_plan, old_strategy)
+            .expect_err("old release strategy cannot unlock current program");
+
+        assert_eq!(error.code(), "warden_account_codegen_strategy_mismatch");
     }
 
     #[tokio::test]
