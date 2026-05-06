@@ -478,6 +478,7 @@ struct WardenRouteContext {
     runtime_binary_digest: WardenRuntimeBinaryDigest,
     account_policy_scope_digest: AccountPolicyScopeDigest,
     hardware_subject_digest: PairwiseDeviceSubjectDigest,
+    hardware_run_proof_digest: [u8; 32],
     hardware_revocation_epoch: u64,
     account_variant_root: WardenAccountVariantRoot,
     account_route_family_digest: [u8; 32],
@@ -509,6 +510,10 @@ impl fmt::Debug for WardenRouteContext {
             .field(
                 "hardware_subject_digest_prefix",
                 &warden::digest_prefix(&self.hardware_subject_digest.as_bytes()),
+            )
+            .field(
+                "hardware_run_proof_digest_prefix",
+                &warden::digest_prefix(&self.hardware_run_proof_digest),
             )
             .field("hardware_revocation_epoch", &self.hardware_revocation_epoch)
             .field("account_variant_root", &self.account_variant_root)
@@ -674,6 +679,12 @@ async fn warden_route_context(
             .map_err(|_| BackendError::Crypto)?;
     let account_policy_scope_digest = account_policy_scope_digest(state, actor).await?;
     let hardware_subject_digest = hardware_subject_digest(state, actor).await?;
+    let hardware_run_proof_digest = route_hardware_run_proof_digest(
+        state,
+        actor.token_binding_digest,
+        actor.token_generation_epoch,
+        hardware_subject_digest,
+    );
     let hardware_revocation_epoch = 0;
     let input = WardenAccountVariantInput {
         schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
@@ -694,8 +705,9 @@ async fn warden_route_context(
         token_binding_digest: actor.token_binding_digest,
         token_generation_epoch: actor.token_generation_epoch,
         hardware_subject_digest,
+        hardware_run_proof_digest,
         hardware_revocation_epoch,
-        route_purpose: WardenVariantPurpose::HttpRouteFamily,
+        route_purpose: WardenVariantPurpose::HttpRoute,
     };
     let cache_key = route_variant_cache_key(
         state,
@@ -704,6 +716,7 @@ async fn warden_route_context(
         account_policy_scope_digest,
         actor.token_generation_epoch,
         hardware_subject_digest,
+        hardware_run_proof_digest,
         hardware_revocation_epoch,
         None,
         "",
@@ -726,6 +739,7 @@ async fn warden_route_context(
         runtime_binary_digest,
         account_policy_scope_digest,
         hardware_subject_digest,
+        hardware_run_proof_digest,
         hardware_revocation_epoch,
         account_variant_root: cached_root.account_variant_root,
         account_route_family_digest: cached_root.account_route_family_digest,
@@ -1214,6 +1228,27 @@ fn route_nonce_replay_key(
     update_hash_u16(&mut hasher, logical_endpoint.discriminant());
     update_hash_part(&mut hasher, request_nonce.as_bytes());
     update_hash_part(&mut hasher, &account_route_family_digest);
+    update_hash_u64(
+        &mut hasher,
+        state.config.warden_route_variants.release_epoch,
+    );
+    *hasher.finalize().as_bytes()
+}
+
+fn route_hardware_run_proof_digest(
+    state: &AppState,
+    token_binding_digest: [u8; 32],
+    token_generation_epoch: u64,
+    hardware_subject_digest: PairwiseDeviceSubjectDigest,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(&state.config.warden_route_variants.global_seed);
+    update_hash_part(
+        &mut hasher,
+        b"fun-backend:warden:route_hardware_run_proof_digest:v1",
+    );
+    update_hash_part(&mut hasher, &hardware_subject_digest.as_bytes());
+    update_hash_part(&mut hasher, &token_binding_digest);
+    update_hash_u64(&mut hasher, token_generation_epoch);
     update_hash_u64(
         &mut hasher,
         state.config.warden_route_variants.release_epoch,
@@ -1741,6 +1776,7 @@ fn route_variant_cache_key(
     account_policy_scope_digest: AccountPolicyScopeDigest,
     token_generation_epoch: u64,
     hardware_subject_digest: PairwiseDeviceSubjectDigest,
+    hardware_run_proof_digest: [u8; 32],
     hardware_revocation_epoch: u64,
     logical_endpoint: Option<WardenBackendApiEndpoint>,
     request_nonce: &str,
@@ -1780,6 +1816,7 @@ fn route_variant_cache_key(
     update_hash_part(&mut hasher, &account_policy_scope_digest.as_bytes());
     update_hash_u64(&mut hasher, token_generation_epoch);
     update_hash_part(&mut hasher, &hardware_subject_digest.as_bytes());
+    update_hash_part(&mut hasher, &hardware_run_proof_digest);
     update_hash_u64(&mut hasher, hardware_revocation_epoch);
     match logical_endpoint {
         Some(endpoint) => {
@@ -1944,8 +1981,9 @@ mod tests {
                 token_binding_digest: bytes(5),
                 token_generation_epoch,
                 hardware_subject_digest,
+                hardware_run_proof_digest: bytes(6),
                 hardware_revocation_epoch: 0,
-                route_purpose: WardenVariantPurpose::HttpRouteFamily,
+                route_purpose: WardenVariantPurpose::HttpRoute,
             },
         );
         let family = derive_warden_account_route_family_digest(root);
@@ -1954,6 +1992,7 @@ mod tests {
             runtime_binary_digest,
             account_policy_scope_digest,
             hardware_subject_digest,
+            hardware_run_proof_digest: bytes(6),
             hardware_revocation_epoch: 0,
             account_variant_root: root,
             account_route_family_digest: family,
@@ -2668,6 +2707,7 @@ mod tests {
         let context = context(bytes(42));
         let family_hex = crate::warden::encode_hex(&context.account_route_family_digest);
         let hardware_hex = crate::warden::encode_hex(&context.hardware_subject_digest.as_bytes());
+        let hardware_run_proof_hex = crate::warden::encode_hex(&context.hardware_run_proof_digest);
         let root_raw_debug = format!("{:?}", context.account_variant_root.as_bytes());
 
         let debug = format!("{context:?}");
@@ -2677,9 +2717,11 @@ mod tests {
             &context.account_route_family_digest
         )));
         assert!(debug.contains("hardware_subject_digest_prefix"));
+        assert!(debug.contains("hardware_run_proof_digest_prefix"));
         assert!(debug.contains("<redacted:account_variant_root>"));
         assert!(!debug.contains(&family_hex));
         assert!(!debug.contains(&hardware_hex));
+        assert!(!debug.contains(&hardware_run_proof_hex));
         assert!(!debug.contains(&root_raw_debug));
     }
 

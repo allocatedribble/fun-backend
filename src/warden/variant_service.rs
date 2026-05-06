@@ -2581,6 +2581,7 @@ mod tests {
             token_binding_digest: bytes(4),
             token_generation_epoch: 1_714_000_000,
             hardware_subject_digest: PairwiseDeviceSubjectDigest::new(bytes(5)).expect("subject"),
+            hardware_run_proof_digest: bytes(6),
             hardware_revocation_epoch: 13,
             route_purpose: WardenVariantPurpose::SealedProgramSelection,
         };
