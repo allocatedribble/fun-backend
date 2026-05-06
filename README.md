@@ -58,7 +58,7 @@ hardening acceptance matrix lives in
   Warden routes are derived on demand per authenticated account token.
 - The external bootstrap route set exposes account registration, email
   verification, login, ticket issue/verify/revoke, logout, profile/capability
-  discovery, authenticated Warden route-map loading, health, metrics, and admin
+  discovery, authenticated Warden route-manifest loading, health, metrics, and admin
   role mutation under nonsensical path segments. Warden challenge/attestation,
   variant catalog/ticket/unlock/bundle, runtime evidence, admin
   search/detail/action, and artifact routes are served only through
@@ -67,11 +67,14 @@ hardening acceptance matrix lives in
   The backend deterministically derives the active route family from the route
   variant seed, release epoch, backend-authoritative date bucket, package and
   runtime digests, account policy scope, token binding, and linked hardware
-  subject. The hosted UI bundles no Warden variant IDs, no Warden variant
-  catalog, and no concrete Warden variant paths; it loads the actor's active
-  Warden route map on demand through an authenticated bootstrap route after
-  capability discovery. That bootstrap route currently requires the
-  `developer` account role.
+  subject. The authenticated manifest contains compact endpoint shape IDs,
+  codec/body/header shape IDs, validity windows, and a route-family digest; it
+  never lists concrete Warden paths. The hosted UI bundles no Warden variant
+  IDs, no Warden variant catalog, and no concrete Warden variant paths; it
+  derives concrete paths on demand from the actor's manifest after capability
+  discovery. That bootstrap route currently requires the `developer` account
+  role. Variant ticket, VM program bundle, and VM program unlock paths also bind
+  a fresh per-request nonce carried in a derived header and rejected on replay.
 - Readable semantic aliases are disabled by default. `FUN_BACKEND_ENABLE_READABLE_API_ROUTES=true`
   is accepted only with `FUN_BACKEND_DEV_MODE=true`, loopback bind, and loopback
   public base URL; unsafe combinations fail startup.
@@ -145,7 +148,7 @@ account, credential, profile, and verification rows only; it does not grant
 uses the admin-only role endpoints and requires `admin_users_write`.
 The production role hierarchy is `developer` above `admin` above `moderator`
 above `user`; developers are the only account role currently allowed to load
-the hosted Warden frontend route map. `local_operator` remains only as a
+the hosted Warden frontend route manifest. `local_operator` remains only as a
 loopback development bootstrap role and is not part of the normal assignable
 hierarchy.
 

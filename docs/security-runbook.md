@@ -13,8 +13,8 @@ incident notes.
 HTTP examples use semantic wire-route placeholders such as
 `<AdminWardenDeviceBlock wire path>`. Resolve the active opaque path from
 `src/wire_api.rs` for bootstrap routes or from the authenticated Warden
-route-map response for Warden routes. Do not enable readable development aliases
-for production operations.
+route-manifest derivation for Warden routes. Do not enable readable development
+aliases for production operations.
 
 Warden routes are derived on demand, not generated into a shared static release
 catalog. For a route-shape rotation, update the Warden route variant seed
@@ -26,8 +26,10 @@ metadata and release epoch in the deployment secret/release record:
 `FUN_BACKEND_WARDEN_ROUTE_PACKAGE_DIGEST_BASE64`, and
 `FUN_BACKEND_WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_BASE64`. The hosted frontend
 must not bundle Warden variant IDs, the Warden variant catalog, or concrete
-Warden variant paths; it loads the actor's route map only after authenticated
-capability discovery. That route-map bootstrap currently requires the
+Warden variant paths; it loads the actor's compact route manifest only after
+authenticated capability discovery and derives request paths locally. High-risk
+variant-ticket and VM-program routes carry a fresh derived-header nonce and
+the backend rejects replay. That manifest bootstrap currently requires the
 `developer` account role.
 
 ## Emergency Process Placeholder

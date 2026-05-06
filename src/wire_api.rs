@@ -1,13 +1,15 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Mutex};
 
 use fun_warden_core::{
     AccountPolicyScopeDigest, PairwiseDeviceSubjectDigest, ProtectedPackageId,
-    WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION, WardenAccountPurposeInput, WardenAccountVariantInput,
-    WardenDateBucket, WardenDateBucketKind, WardenRuntimeBinaryDigest, WardenVariantPurpose,
-    derive_account_variant_purpose_seed, derive_account_variant_root,
+    WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION, WardenAccountEndpointPlan, WardenAccountRouteManifest,
+    WardenAccountVariantInput, WardenBackendApiEndpoint, WardenBodyCodec, WardenDateBucket,
+    WardenHttpPathDerivationInput, WardenRouteManifestSignature, WardenRuntimeBinaryDigest,
+    WardenVariantPurpose, derive_account_variant_root, derive_warden_account_route_family_digest,
+    derive_warden_route_nonce_header_name, is_valid_warden_route_nonce,
+    render_warden_http_route_template,
 };
 use salvo::{FlowCtrl, http::Method, prelude::*};
-use serde::Serialize;
 use time::{Duration, OffsetDateTime};
 
 use crate::{
@@ -23,6 +25,11 @@ use crate::{
 
 const WARDEN_ROUTE_MANIFEST_TTL: Duration = Duration::minutes(10);
 const WARDEN_ROUTE_MANIFEST_SKEW: Duration = Duration::seconds(30);
+const WARDEN_ROUTE_MANIFEST_SIGNATURE_ALGORITHM: &str = "blake3_keyed_route_manifest_mac_v1";
+const MIN_CLIENT_BUILD_ID: &str = "developer-current";
+const BODY_SHAPE_JSON: u16 = 1;
+const BODY_SHAPE_QUERY: u16 = 2;
+const BODY_SHAPE_ARTIFACT_JSON: u16 = 3;
 
 macro_rules! define_wire_api_routes {
     (
@@ -152,11 +159,13 @@ pub async fn dispatch_warden_wire_route(
     let result = async {
         let state = state_from_depot(depot)?;
         let actor = require_backend_actor(state, req).await?;
+        let headers = request_header_values(req);
         resolve_warden_wire_route(
             state,
             &actor,
             req.method(),
             &path,
+            &headers,
             OffsetDateTime::now_utc(),
         )
         .await
@@ -182,17 +191,45 @@ pub async fn dispatch_warden_wire_route(
     ctrl.skip_rest();
 }
 
-#[derive(Debug, Serialize)]
-pub struct WardenWireRouteMapResponse {
-    pub release_id: String,
-    pub release_epoch: u64,
-    pub seed_id: u64,
-    pub seed_version: u64,
-    pub not_before_epoch_ms: u64,
-    pub expires_at_epoch_ms: u64,
-    pub date_bucket: WardenDateBucket,
-    pub route_date_buckets: BTreeMap<&'static str, WardenDateBucket>,
-    pub routes: BTreeMap<&'static str, String>,
+pub type WardenWireRouteMapResponse = WardenAccountRouteManifest;
+
+#[derive(Debug, Default)]
+pub struct WardenRouteNonceReplayCache {
+    seen: Mutex<BTreeMap<[u8; 32], OffsetDateTime>>,
+}
+
+impl WardenRouteNonceReplayCache {
+    pub(crate) fn insert_once(
+        &self,
+        key: [u8; 32],
+        now: OffsetDateTime,
+        expires_at: OffsetDateTime,
+    ) -> Result<(), BackendError> {
+        let mut seen = self.seen.lock().map_err(|_| {
+            BackendError::service_unavailable(
+                "warden_route_nonce_cache_unavailable",
+                "Warden route validation is temporarily unavailable.",
+            )
+        })?;
+        seen.retain(|_, expiry| *expiry > now);
+        if seen.contains_key(&key) {
+            return Err(BackendError::forbidden(
+                "warden_route_nonce_replay",
+                "Warden route variant is not active.",
+            ));
+        }
+        seen.insert(key, expires_at);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WardenRouteContext {
+    package_digest: ProtectedPackageId,
+    runtime_binary_digest: WardenRuntimeBinaryDigest,
+    account_policy_scope_digest: AccountPolicyScopeDigest,
+    hardware_subject_digest: PairwiseDeviceSubjectDigest,
+    account_route_family_digest: [u8; 32],
 }
 
 #[derive(Debug, Clone)]
@@ -206,33 +243,43 @@ async fn warden_wire_route_map(
     actor: &AuthorizedBackendActor,
     now: OffsetDateTime,
 ) -> Result<WardenWireRouteMapResponse, BackendError> {
-    let ordinary_bucket = WardenDateBucket::daily_from_unix_seconds(unix_seconds(now)?);
+    let date_bucket = WardenDateBucket::daily_from_unix_seconds(unix_seconds(now)?);
     let not_before = now - WARDEN_ROUTE_MANIFEST_SKEW;
     let expires_at = now + WARDEN_ROUTE_MANIFEST_TTL;
-    let mut routes = BTreeMap::new();
-    let mut route_date_buckets = BTreeMap::new();
+    let context = warden_route_context(state, actor, date_bucket).await?;
 
-    for route in ALL_WIRE_API_ROUTES
+    let endpoint_plans = ALL_WIRE_API_ROUTES
         .iter()
         .copied()
         .filter(|route| is_warden_variant_route(*route))
-    {
-        let template = derive_route_template(state, actor, route, now).await?;
-        routes.insert(route_ts_key(route), slash_prefixed(template));
-        route_date_buckets.insert(route_ts_key(route), route_date_bucket(route, now)?);
-    }
+        .map(endpoint_plan_for_route)
+        .collect::<Vec<_>>();
 
-    Ok(WardenWireRouteMapResponse {
-        release_id: release_id(state.config.warden_route_variants.release_epoch),
+    let mut manifest = WardenAccountRouteManifest {
+        schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
         release_epoch: state.config.warden_route_variants.release_epoch,
         seed_id: state.config.warden_route_variants.seed_id,
         seed_version: state.config.warden_route_variants.seed_version,
+        date_bucket,
+        account_policy_scope_digest: context.account_policy_scope_digest,
+        hardware_subject_digest: context.hardware_subject_digest,
+        token_generation_epoch: actor.token_generation_epoch,
+        package_digest: context.package_digest,
+        runtime_binary_digest: context.runtime_binary_digest,
         not_before_epoch_ms: unix_ms(not_before)?,
         expires_at_epoch_ms: unix_ms(expires_at)?,
-        date_bucket: ordinary_bucket,
-        route_date_buckets,
-        routes,
-    })
+        min_client_build_id: String::from(MIN_CLIENT_BUILD_ID),
+        account_route_family_digest: context.account_route_family_digest,
+        endpoint_plans,
+        signature: WardenRouteManifestSignature {
+            schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
+            key_id: release_id(state.config.warden_route_variants.release_epoch),
+            algorithm: String::from(WARDEN_ROUTE_MANIFEST_SIGNATURE_ALGORITHM),
+            signature_digest: [0; 32],
+        },
+    };
+    manifest.signature = sign_warden_route_manifest(state, &manifest);
+    Ok(manifest)
 }
 
 async fn resolve_warden_wire_route(
@@ -240,8 +287,13 @@ async fn resolve_warden_wire_route(
     actor: &AuthorizedBackendActor,
     method: &Method,
     path: &str,
+    headers: &BTreeMap<String, String>,
     now: OffsetDateTime,
 ) -> Result<RouteResolution, BackendError> {
+    let date_bucket = WardenDateBucket::daily_from_unix_seconds(unix_seconds(now)?);
+    let context = warden_route_context(state, actor, date_bucket).await?;
+    let nonce_expires_at = now + WARDEN_ROUTE_MANIFEST_TTL + WARDEN_ROUTE_MANIFEST_SKEW;
+
     for route in ALL_WIRE_API_ROUTES
         .iter()
         .copied()
@@ -250,8 +302,34 @@ async fn resolve_warden_wire_route(
         if !method_allowed(route, method) {
             continue;
         }
-        let template = derive_route_template(state, actor, route, now).await?;
+        let plan = endpoint_plan_for_route(route);
+        let request_nonce = if plan.per_request_path_rotation {
+            let Some(nonce) =
+                request_nonce_for_plan(headers, context.account_route_family_digest, plan)
+            else {
+                continue;
+            };
+            if !is_valid_warden_route_nonce(nonce) {
+                continue;
+            }
+            nonce
+        } else {
+            ""
+        };
+        let template = derive_route_template(&context, route, plan, request_nonce);
         if let Some(params) = match_route_template(path, &template) {
+            if plan.per_request_path_rotation {
+                let replay_key = route_nonce_replay_key(
+                    state,
+                    actor,
+                    route,
+                    request_nonce,
+                    context.account_route_family_digest,
+                );
+                state
+                    .warden_route_nonce_cache
+                    .insert_once(replay_key, now, nonce_expires_at)?;
+            }
             return Ok(RouteResolution { route, params });
         }
     }
@@ -261,12 +339,11 @@ async fn resolve_warden_wire_route(
     ))
 }
 
-async fn derive_route_template(
+async fn warden_route_context(
     state: &AppState,
     actor: &AuthorizedBackendActor,
-    route: WireApiRoute,
-    now: OffsetDateTime,
-) -> Result<String, BackendError> {
+    date_bucket: WardenDateBucket,
+) -> Result<WardenRouteContext, BackendError> {
     let package_digest = ProtectedPackageId::new(state.config.warden_route_variants.package_digest)
         .map_err(|_| BackendError::Crypto)?;
     let runtime_binary_digest =
@@ -279,7 +356,7 @@ async fn derive_route_template(
         seed_id: state.config.warden_route_variants.seed_id,
         seed_version: state.config.warden_route_variants.seed_version,
         release_epoch: state.config.warden_route_variants.release_epoch,
-        date_bucket: route_date_bucket(route, now)?,
+        date_bucket,
         package_digest,
         runtime_binary_digest,
         account_policy_scope_digest,
@@ -287,55 +364,158 @@ async fn derive_route_template(
         token_generation_epoch: actor.token_generation_epoch,
         hardware_subject_digest,
         hardware_revocation_epoch: 0,
-        route_purpose: WardenVariantPurpose::HttpEndpointRoute,
+        route_purpose: WardenVariantPurpose::HttpRouteFamily,
     };
     let root = derive_account_variant_root(state.config.warden_route_variants.global_seed, &input);
-    let family_seed = derive_account_variant_purpose_seed(
-        root,
-        WardenAccountPurposeInput {
-            variant_purpose: WardenVariantPurpose::HttpRouteFamily,
-            logical_endpoint: b"warden_http_family",
-            request_nonce: b"",
-            codec_id: b"json",
-            body_shape_id: b"none",
-        },
-    )
-    .as_bytes();
-    let endpoint_seed = derive_account_variant_purpose_seed(
-        root,
-        WardenAccountPurposeInput {
-            variant_purpose: WardenVariantPurpose::HttpEndpointRoute,
-            logical_endpoint: route_ts_key(route).as_bytes(),
-            request_nonce: b"",
-            codec_id: b"json",
-            body_shape_id: route_body_shape_id(route),
-        },
-    )
-    .as_bytes();
-
-    Ok(route_template_from_seeds(route, family_seed, endpoint_seed))
+    Ok(WardenRouteContext {
+        package_digest,
+        runtime_binary_digest,
+        account_policy_scope_digest,
+        hardware_subject_digest,
+        account_route_family_digest: derive_warden_account_route_family_digest(root),
+    })
 }
 
-fn route_template_from_seeds(
+fn derive_route_template(
+    context: &WardenRouteContext,
     route: WireApiRoute,
-    family_seed: [u8; 32],
-    endpoint_seed: [u8; 32],
+    plan: WardenAccountEndpointPlan,
+    request_nonce: &str,
 ) -> String {
-    let mut segments = Vec::with_capacity(10);
-    segments.push(opaque_segment(&family_seed, 0));
-    segments.push(opaque_segment(&family_seed, 8));
-    let endpoint_segment_count = 3 + usize::from(endpoint_seed[31] % 3);
-    for index in 0..endpoint_segment_count {
-        segments.push(opaque_segment(&endpoint_seed, (index * 5) % 24));
-    }
+    render_warden_http_route_template(
+        WardenHttpPathDerivationInput {
+            account_route_family_digest: context.account_route_family_digest,
+            logical_endpoint: plan.logical_endpoint,
+            route_shape_id: plan.route_shape_id,
+            request_nonce,
+            codec: plan.codec,
+            body_shape_id: plan.body_shape_id,
+        },
+        route_params(route),
+    )
+}
 
-    for param in route_params(route) {
-        let insert_at = 2 + usize::from(endpoint_seed[param.len() % endpoint_seed.len()])
-            % (segments.len().saturating_sub(1).max(1));
-        segments.insert(insert_at.min(segments.len()), placeholder_segment(param));
+fn endpoint_plan_for_route(route: WireApiRoute) -> WardenAccountEndpointPlan {
+    let logical_endpoint = route_logical_endpoint(route);
+    let endpoint_id = logical_endpoint.discriminant();
+    WardenAccountEndpointPlan {
+        logical_endpoint,
+        route_shape_id: 1 + endpoint_id.wrapping_mul(37).wrapping_add(11) % 1024,
+        query_shape_id: 1 + endpoint_id.wrapping_mul(17).wrapping_add(3) % 256,
+        cookie_shape_id: 1 + endpoint_id.wrapping_mul(19).wrapping_add(5) % 256,
+        header_shape_id: 1 + endpoint_id.wrapping_mul(23).wrapping_add(7) % 256,
+        body_shape_id: route_body_shape_id(route),
+        codec: WardenBodyCodec::Json,
+        per_request_path_rotation: route_uses_per_request_path_rotation(route),
     }
+}
 
-    segments.join("/")
+fn route_logical_endpoint(route: WireApiRoute) -> WardenBackendApiEndpoint {
+    match route {
+        WireApiRoute::WardenChallenge => WardenBackendApiEndpoint::Challenge,
+        WireApiRoute::WardenAttest => WardenBackendApiEndpoint::Attestation,
+        WireApiRoute::WardenVariantCatalog => WardenBackendApiEndpoint::VariantCatalog,
+        WireApiRoute::WardenVariantTicket => WardenBackendApiEndpoint::VariantTicket,
+        WireApiRoute::WardenVmProgramUnlock => WardenBackendApiEndpoint::VmProgramUnlock,
+        WireApiRoute::WardenVmProgramBundle => WardenBackendApiEndpoint::VmProgramBundle,
+        WireApiRoute::WardenEquivalenceReport => WardenBackendApiEndpoint::EquivalenceReport,
+        WireApiRoute::WardenRuntimeEvidence => WardenBackendApiEndpoint::RuntimeEvidence,
+        WireApiRoute::AdminWardenUsersList => WardenBackendApiEndpoint::AdminWardenUsersList,
+        WireApiRoute::AdminWardenUserDetail => WardenBackendApiEndpoint::AdminWardenUserDetail,
+        WireApiRoute::AdminWardenUserBlock => WardenBackendApiEndpoint::AdminWardenUserBlock,
+        WireApiRoute::AdminWardenAccountBlock => WardenBackendApiEndpoint::AdminWardenAccountBlock,
+        WireApiRoute::AdminWardenDeviceDetail => WardenBackendApiEndpoint::AdminWardenDeviceDetail,
+        WireApiRoute::AdminWardenDeviceBlock => WardenBackendApiEndpoint::AdminWardenDeviceBlock,
+        WireApiRoute::AdminWardenDeviceUnblock => {
+            WardenBackendApiEndpoint::AdminWardenDeviceUnblock
+        }
+        WireApiRoute::AdminWardenDeviceUnblockRequest => {
+            WardenBackendApiEndpoint::AdminWardenDeviceUnblockRequest
+        }
+        WireApiRoute::AdminWardenFlagResolve => WardenBackendApiEndpoint::AdminWardenFlagResolve,
+        WireApiRoute::AdminWardenArtifactsCollection => {
+            WardenBackendApiEndpoint::AdminWardenArtifactsCollection
+        }
+        WireApiRoute::AdminWardenArtifactDetail => {
+            WardenBackendApiEndpoint::AdminWardenArtifactDetail
+        }
+        _ => WardenBackendApiEndpoint::RouteManifest,
+    }
+}
+
+fn request_nonce_for_plan(
+    headers: &BTreeMap<String, String>,
+    account_route_family_digest: [u8; 32],
+    plan: WardenAccountEndpointPlan,
+) -> Option<&str> {
+    let header_name = derive_warden_route_nonce_header_name(account_route_family_digest, plan);
+    headers.get(&header_name).map(String::as_str)
+}
+
+fn route_nonce_replay_key(
+    state: &AppState,
+    actor: &AuthorizedBackendActor,
+    route: WireApiRoute,
+    request_nonce: &str,
+    account_route_family_digest: [u8; 32],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(&state.config.warden_route_variants.global_seed);
+    update_hash_part(&mut hasher, b"fun-backend:warden:route_nonce_replay:v1");
+    update_hash_part(&mut hasher, actor.account_id.as_bytes());
+    update_hash_part(&mut hasher, actor.subject_id.as_bytes());
+    update_hash_part(&mut hasher, route_ts_key(route).as_bytes());
+    update_hash_part(&mut hasher, request_nonce.as_bytes());
+    update_hash_part(&mut hasher, &account_route_family_digest);
+    update_hash_u64(
+        &mut hasher,
+        state.config.warden_route_variants.release_epoch,
+    );
+    *hasher.finalize().as_bytes()
+}
+
+fn sign_warden_route_manifest(
+    state: &AppState,
+    manifest: &WardenAccountRouteManifest,
+) -> WardenRouteManifestSignature {
+    let mut hasher = blake3::Hasher::new_keyed(&state.config.warden_route_variants.global_seed);
+    update_hash_part(&mut hasher, b"fun-backend:warden:account_route_manifest:v1");
+    update_hash_u32(&mut hasher, manifest.schema_version);
+    update_hash_u64(&mut hasher, manifest.release_epoch);
+    update_hash_u64(&mut hasher, manifest.seed_id);
+    update_hash_u64(&mut hasher, manifest.seed_version);
+    update_hash_u32(&mut hasher, manifest.date_bucket.utc_day);
+    update_hash_u16(&mut hasher, manifest.date_bucket.bucket_kind.discriminant());
+    update_hash_part(
+        &mut hasher,
+        &manifest.account_policy_scope_digest.as_bytes(),
+    );
+    update_hash_part(&mut hasher, &manifest.hardware_subject_digest.as_bytes());
+    update_hash_u64(&mut hasher, manifest.token_generation_epoch);
+    update_hash_part(&mut hasher, &manifest.package_digest.as_bytes());
+    update_hash_part(&mut hasher, &manifest.runtime_binary_digest.as_bytes());
+    update_hash_u64(&mut hasher, manifest.not_before_epoch_ms);
+    update_hash_u64(&mut hasher, manifest.expires_at_epoch_ms);
+    update_hash_part(&mut hasher, manifest.min_client_build_id.as_bytes());
+    update_hash_part(&mut hasher, &manifest.account_route_family_digest);
+    for plan in &manifest.endpoint_plans {
+        update_hash_u16(&mut hasher, plan.logical_endpoint.discriminant());
+        update_hash_u16(&mut hasher, plan.route_shape_id);
+        update_hash_u16(&mut hasher, plan.query_shape_id);
+        update_hash_u16(&mut hasher, plan.cookie_shape_id);
+        update_hash_u16(&mut hasher, plan.header_shape_id);
+        update_hash_u16(&mut hasher, plan.body_shape_id);
+        update_hash_u16(&mut hasher, plan.codec.discriminant());
+        update_hash_u16(
+            &mut hasher,
+            if plan.per_request_path_rotation { 1 } else { 0 },
+        );
+    }
+    WardenRouteManifestSignature {
+        schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
+        key_id: release_id(manifest.release_epoch),
+        algorithm: String::from(WARDEN_ROUTE_MANIFEST_SIGNATURE_ALGORITHM),
+        signature_digest: *hasher.finalize().as_bytes(),
+    }
 }
 
 fn match_route_template(path: &str, template: &str) -> Option<BTreeMap<&'static str, String>> {
@@ -553,33 +733,12 @@ async fn hardware_subject_digest(
     PairwiseDeviceSubjectDigest::new(digest).map_err(|_| BackendError::Crypto)
 }
 
-fn route_date_bucket(
-    route: WireApiRoute,
-    now: OffsetDateTime,
-) -> Result<WardenDateBucket, BackendError> {
-    let utc_day = WardenDateBucket::daily_from_unix_seconds(unix_seconds(now)?).utc_day;
-    if route_uses_per_session_bucket(route) {
-        Ok(WardenDateBucket::new(
-            utc_day,
-            WardenDateBucketKind::PerSession,
-        ))
-    } else {
-        Ok(WardenDateBucket::new(utc_day, WardenDateBucketKind::Daily))
-    }
-}
-
-fn route_uses_per_session_bucket(route: WireApiRoute) -> bool {
+fn route_uses_per_request_path_rotation(route: WireApiRoute) -> bool {
     matches!(
         route,
         WireApiRoute::WardenVariantTicket
             | WireApiRoute::WardenVmProgramUnlock
-            | WireApiRoute::AdminWardenUserBlock
-            | WireApiRoute::AdminWardenAccountBlock
-            | WireApiRoute::AdminWardenDeviceBlock
-            | WireApiRoute::AdminWardenDeviceUnblock
-            | WireApiRoute::AdminWardenDeviceUnblockRequest
-            | WireApiRoute::AdminWardenFlagResolve
-            | WireApiRoute::AdminWardenArtifactsCollection
+            | WireApiRoute::WardenVmProgramBundle
     )
 }
 
@@ -625,15 +784,15 @@ fn route_params(route: WireApiRoute) -> &'static [&'static str] {
     }
 }
 
-fn route_body_shape_id(route: WireApiRoute) -> &'static [u8] {
+fn route_body_shape_id(route: WireApiRoute) -> u16 {
     match route {
         WireApiRoute::AdminWardenUsersList
         | WireApiRoute::AdminWardenUserDetail
         | WireApiRoute::AdminWardenDeviceDetail
         | WireApiRoute::AdminWardenArtifactDetail
-        | WireApiRoute::WardenVmProgramBundle => b"query",
-        WireApiRoute::AdminWardenArtifactsCollection => b"artifact_json",
-        _ => b"json",
+        | WireApiRoute::WardenVmProgramBundle => BODY_SHAPE_QUERY,
+        WireApiRoute::AdminWardenArtifactsCollection => BODY_SHAPE_ARTIFACT_JSON,
+        _ => BODY_SHAPE_JSON,
     }
 }
 
@@ -644,40 +803,23 @@ pub fn is_admin_wire_path(path: &str) -> bool {
 }
 
 fn looks_like_opaque_route_candidate(path: &str) -> bool {
-    path.split('/').any(is_opaque_segment)
+    let segments = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    match segments.first().copied() {
+        Some("wx" | "r" | "_u") => true,
+        Some(segment) => is_opaque_segment(segment) && segments.len() >= 4,
+        None => false,
+    }
 }
 
 fn is_opaque_segment(segment: &str) -> bool {
-    segment.len() == 17
-        && segment.starts_with('x')
+    segment.len() == 9
         && segment
             .as_bytes()
             .iter()
-            .skip(1)
-            .all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn opaque_segment(bytes: &[u8; 32], offset: usize) -> String {
-    let mut segment = String::with_capacity(17);
-    segment.push('x');
-    for byte in &bytes[offset..offset + 8] {
-        push_hex_byte(&mut segment, *byte);
-    }
-    segment
-}
-
-fn push_hex_byte(output: &mut String, byte: u8) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    output.push(HEX[usize::from(byte >> 4)] as char);
-    output.push(HEX[usize::from(byte & 0x0f)] as char);
-}
-
-fn placeholder_segment(name: &str) -> String {
-    let mut segment = String::with_capacity(name.len() + 2);
-    segment.push('<');
-    segment.push_str(name);
-    segment.push('>');
-    segment
+            .all(|byte| byte.is_ascii_lowercase() || (b'2'..=b'7').contains(byte))
 }
 
 fn placeholder_name(segment: &str) -> Option<&'static str> {
@@ -692,15 +834,18 @@ fn placeholder_name(segment: &str) -> Option<&'static str> {
     }
 }
 
-fn slash_prefixed(path: String) -> String {
-    let mut prefixed = String::with_capacity(path.len() + 1);
-    prefixed.push('/');
-    prefixed.push_str(&path);
-    prefixed
-}
-
 fn normalized_request_path(req: &Request) -> String {
     req.uri().path().trim_matches('/').to_owned()
+}
+
+fn request_header_values(req: &Request) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    for (name, value) in req.headers() {
+        if let Ok(value) = value.to_str() {
+            headers.insert(name.as_str().to_ascii_lowercase(), String::from(value));
+        }
+    }
+    headers
 }
 
 fn release_id(release_epoch: u64) -> String {
@@ -712,6 +857,18 @@ fn release_id(release_epoch: u64) -> String {
 fn update_hash_part(hasher: &mut blake3::Hasher, value: &[u8]) {
     hasher.update(&(value.len() as u64).to_le_bytes());
     hasher.update(value);
+}
+
+fn update_hash_u16(hasher: &mut blake3::Hasher, value: u16) {
+    hasher.update(&value.to_le_bytes());
+}
+
+fn update_hash_u32(hasher: &mut blake3::Hasher, value: u32) {
+    hasher.update(&value.to_le_bytes());
+}
+
+fn update_hash_u64(hasher: &mut blake3::Hasher, value: u64) {
+    hasher.update(&value.to_le_bytes());
 }
 
 fn update_vec_part(output: &mut Vec<u8>, value: &[u8]) {
@@ -735,11 +892,30 @@ fn unix_ms(value: OffsetDateTime) -> Result<u64, BackendError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        WireApiRoute, is_admin_route, is_admin_wire_path, is_warden_variant_route,
-        match_route_template, method_allowed, public_path, readable_path,
-        route_template_from_seeds, route_ts_key,
+        WardenRouteContext, WardenRouteNonceReplayCache, WireApiRoute, derive_route_template,
+        endpoint_plan_for_route, is_admin_route, is_admin_wire_path, is_warden_variant_route,
+        match_route_template, method_allowed, public_path, readable_path, route_ts_key,
+    };
+    use fun_warden_core::{
+        AccountPolicyScopeDigest, PairwiseDeviceSubjectDigest, ProtectedPackageId,
+        WardenRuntimeBinaryDigest,
     };
     use salvo::http::Method;
+    use time::{Duration, OffsetDateTime};
+
+    fn bytes(value: u8) -> [u8; 32] {
+        [value; 32]
+    }
+
+    fn context(family: [u8; 32]) -> WardenRouteContext {
+        WardenRouteContext {
+            package_digest: ProtectedPackageId::new(bytes(1)).expect("package"),
+            runtime_binary_digest: WardenRuntimeBinaryDigest::new(bytes(2)).expect("runtime"),
+            account_policy_scope_digest: AccountPolicyScopeDigest::new(bytes(3)).expect("policy"),
+            hardware_subject_digest: PairwiseDeviceSubjectDigest::new(bytes(4)).expect("hardware"),
+            account_route_family_digest: family,
+        }
+    }
 
     #[test]
     fn readable_paths_remain_internal_semantic_aliases() {
@@ -766,10 +942,10 @@ mod tests {
 
     #[test]
     fn route_template_derivation_is_account_seeded_and_captures_params() {
-        let baseline =
-            route_template_from_seeds(WireApiRoute::AdminWardenUserDetail, [1; 32], [2; 32]);
-        let changed =
-            route_template_from_seeds(WireApiRoute::AdminWardenUserDetail, [3; 32], [2; 32]);
+        let route = WireApiRoute::AdminWardenUserDetail;
+        let plan = endpoint_plan_for_route(route);
+        let baseline = derive_route_template(&context(bytes(1)), route, plan, "");
+        let changed = derive_route_template(&context(bytes(3)), route, plan, "");
         assert_ne!(baseline, changed);
 
         let actual = baseline.replace("<subject_id>", "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa");
@@ -778,6 +954,45 @@ mod tests {
             captures.get("subject_id").map(String::as_str),
             Some("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa")
         );
+    }
+
+    #[test]
+    fn high_risk_routes_rotate_per_request_nonce() {
+        let route = WireApiRoute::WardenVariantTicket;
+        let plan = endpoint_plan_for_route(route);
+        assert!(plan.per_request_path_rotation);
+
+        let nonce_a =
+            derive_route_template(&context(bytes(1)), route, plan, "nonce_AAAAAAAAAAAAAAAA");
+        let nonce_b =
+            derive_route_template(&context(bytes(1)), route, plan, "nonce_BBBBBBBBBBBBBBBB");
+        assert_ne!(nonce_a, nonce_b);
+        assert!(
+            !endpoint_plan_for_route(WireApiRoute::AdminWardenUsersList).per_request_path_rotation
+        );
+    }
+
+    #[test]
+    fn nonce_replay_cache_rejects_duplicate_and_prunes_expired_entries() {
+        let cache = WardenRouteNonceReplayCache::default();
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::seconds(10);
+        let key = bytes(9);
+
+        cache
+            .insert_once(key, now, now + Duration::minutes(10))
+            .expect("first nonce use should insert");
+        assert!(
+            cache
+                .insert_once(key, now, now + Duration::minutes(10))
+                .is_err()
+        );
+        cache
+            .insert_once(
+                key,
+                now + Duration::minutes(11),
+                now + Duration::minutes(20),
+            )
+            .expect("expired nonce entry should be pruned before reuse");
     }
 
     #[test]

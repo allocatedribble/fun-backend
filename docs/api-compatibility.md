@@ -12,7 +12,8 @@ contract immediately and treat deprecated fields as secrets until removed.
 Client-facing paths are intentionally nonsensical. Backend code uses readable
 semantic route IDs in `src/wire_api.rs`. Bootstrap non-Warden route paths are
 committed in `frontend/src/wireApi.ts`; Warden route paths are derived only
-after account authentication and are cached in memory by the hosted frontend.
+after account authentication from a short-lived manifest cached in memory by
+the hosted frontend.
 
 Readable semantic route aliases are disabled by default. They can be mounted
 only for local development with `FUN_BACKEND_ENABLE_READABLE_API_ROUTES=true`,
@@ -26,10 +27,15 @@ release epoch, backend-authoritative date bucket, package digest, runtime
 binary digest, account policy scope, token binding, token generation epoch, and
 linked hardware subject. After capability discovery the hosted UI calls an
 authenticated bootstrap route that currently requires the `developer` account
-role and installs the actor's route map in memory. k6 helpers fetch that same
-route map during setup. These variants change routing shape only;
-authorization, capability, token, and response-schema checks remain the
-security boundary.
+role and installs the actor's compact route manifest in memory. The manifest
+contains endpoint shape IDs, codec/body/header shape IDs, validity windows, and
+a route-family digest; it does not list concrete Warden paths or a shared route
+catalog. The client derives the concrete path for each request, and high-risk
+variant ticket, VM program bundle, and VM program unlock routes include a fresh
+per-request nonce in a derived header. The backend recomputes the expected path
+before dispatch and rejects nonce replay. k6 helpers fetch the same manifest
+during setup. These variants change routing shape only; authorization,
+capability, token, and response-schema checks remain the security boundary.
 
 ## Registration Response
 

@@ -21,8 +21,12 @@ ticket references. Do not paste secrets into the checklist record.
 - [ ] `FUN_BACKEND_WARDEN_ROUTE_PACKAGE_DIGEST_BASE64` and
   `FUN_BACKEND_WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_BASE64` match the deployed
   Warden package/runtime.
-- [ ] Hosted frontend bundles no Warden route variants; Warden route maps load
-  only after account authentication and `developer` role discovery.
+- [ ] Hosted frontend bundles no Warden route variants or concrete Warden
+  paths; compact Warden route manifests load only after account authentication
+  and `developer` role discovery.
+- [ ] Warden route manifests contain only shape IDs, validity windows, and
+  derivation digests; they do not list a static route family shared across
+  accounts.
 - [ ] Hosted frontend development servers are not exposed to the public
   internet.
 - [ ] The opaque live health route succeeds from the process network.
