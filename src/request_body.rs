@@ -3,6 +3,15 @@ use serde::de::DeserializeOwned;
 
 use crate::error::BackendError;
 
+#[derive(Debug, Clone)]
+pub struct CanonicalJsonPayload {
+    bytes: Vec<u8>,
+}
+
+pub fn install_canonical_json_payload(req: &mut Request, bytes: Vec<u8>) {
+    req.extensions_mut().insert(CanonicalJsonPayload { bytes });
+}
+
 pub async fn parse_json_limited<T>(
     req: &mut Request,
     max_size: usize,
@@ -12,6 +21,13 @@ pub async fn parse_json_limited<T>(
 where
     T: DeserializeOwned,
 {
+    if let Some(payload) = req.extensions().get::<CanonicalJsonPayload>() {
+        if payload.bytes.len() > max_size {
+            return Err(BackendError::payload_too_large());
+        }
+        return serde_json::from_slice::<T>(&payload.bytes)
+            .map_err(|_| BackendError::bad_request(invalid_code, invalid_message));
+    }
     req.parse_json_with_max_size::<T>(max_size)
         .await
         .map_err(|error| map_json_parse_error(error, invalid_code, invalid_message))
@@ -24,6 +40,16 @@ pub async fn parse_optional_json_limited<T>(
 where
     T: DeserializeOwned,
 {
+    if let Some(payload) = req.extensions().get::<CanonicalJsonPayload>() {
+        if payload.bytes.len() > max_size {
+            return Err(BackendError::payload_too_large());
+        }
+        return serde_json::from_slice::<T>(&payload.bytes)
+            .map(Some)
+            .map_err(|_| {
+                BackendError::bad_request("invalid_json", "Could not parse request body.")
+            });
+    }
     match req.parse_json_with_max_size::<T>(max_size).await {
         Ok(value) => Ok(Some(value)),
         Err(ParseError::PayloadTooLarge) => Err(BackendError::payload_too_large()),
@@ -50,7 +76,7 @@ mod tests {
 
     use crate::error::render_error;
 
-    use super::parse_json_limited;
+    use super::{install_canonical_json_payload, parse_json_limited};
 
     #[derive(Debug, Deserialize)]
     struct TestPayload {
@@ -101,5 +127,47 @@ mod tests {
         let rendered = response.take_string().await.unwrap();
         assert!(!rendered.contains(marker));
         assert_eq!(response.status_code.unwrap(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn canonical_json_extension_overrides_wire_body() {
+        let mut request = TestClient::post("http://127.0.0.1/test")
+            .raw_json(r#"{"value":"wire"}"#)
+            .build();
+        install_canonical_json_payload(&mut request, br#"{"value":"canonical"}"#.to_vec());
+
+        let payload = parse_json_limited::<TestPayload>(
+            &mut request,
+            64,
+            "invalid_test",
+            "Could not parse test request.",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(payload.value, "canonical");
+    }
+
+    #[tokio::test]
+    async fn oversized_canonical_json_extension_returns_413() {
+        let mut request = TestClient::post("http://127.0.0.1/test")
+            .raw_json(r#"{"value":"wire"}"#)
+            .build();
+        install_canonical_json_payload(
+            &mut request,
+            br#"{"value":"canonical-payload-exceeds-test-limit"}"#.to_vec(),
+        );
+
+        let error = parse_json_limited::<TestPayload>(
+            &mut request,
+            16,
+            "invalid_test",
+            "Could not parse test request.",
+        )
+        .await
+        .expect_err("oversized canonical JSON should be rejected");
+
+        assert_eq!(error.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error.code(), "payload_too_large");
     }
 }

@@ -91,6 +91,12 @@ const codecDiscriminants = {
   protobuf: 3,
 };
 
+const bodyWrapperDiscriminants = {
+  nested_object: 1,
+  split_object: 2,
+  tuple_array: 3,
+};
+
 const dateBucketKindDiscriminants = {
   daily: 1,
   twelve_hour: 2,
@@ -123,6 +129,21 @@ const headerBindingSlots = [
 ];
 
 const cookieEnvelopeHeaderIndex = headerBindingSlots.length;
+const accountBodyShapeSchemaVersion = 1;
+
+const bodyFieldSlots = {
+  envelope: ['envelope', 0],
+  schemaVersion: ['schema_version', 1],
+  routeEpoch: ['route_epoch', 2],
+  endpoint: ['endpoint', 3],
+  codec: ['codec', 4],
+  context: ['context', 5],
+  payload: ['payload', 6],
+  nonce: ['nonce', 7],
+  proof: ['proof', 8],
+  bodyShapeDigest: ['body_shape_digest', 9],
+  canonicalRequestDigest: ['canonical_request_digest', 10],
+};
 
 let installedWardenRouteManifest = null;
 let wardenRouteRequestCounter = 0;
@@ -143,7 +164,7 @@ export function wardenWirePath(route, params = {}, manifest = installedWardenRou
   return wireRequest(route, params, manifest).path;
 }
 
-export function wireRequest(route, params = {}, manifest = installedWardenRouteManifest) {
+export function wireRequest(route, params = {}, manifest = installedWardenRouteManifest, logicalBody = undefined) {
   if (!manifest) {
     throw new Error(`Warden wire route ${route} has not been loaded for this account token.`);
   }
@@ -165,7 +186,11 @@ export function wireRequest(route, params = {}, manifest = installedWardenRouteM
   });
   headers[bindings.cookieEnvelopeHeaderName] = cookieHeaderValue(bindings.cookies);
   const pathValue = fillWirePath(`/${template}`, params);
-  return { path: appendQuery(pathValue, bindings.query), headers };
+  const request = { path: appendQuery(pathValue, bindings.query), headers };
+  if (logicalBody !== undefined) {
+    request.body = encodeJsonBodyVariant(manifest, plan, logicalBody, requestCounter);
+  }
+  return request;
 }
 
 export function wirePathWithQuery(route, query, params = {}, manifest = installedWardenRouteManifest) {
@@ -336,6 +361,209 @@ function appendRawQuery(path, queryString) {
     return path;
   }
   return path.includes('?') ? `${path}&${queryString}` : `${path}?${queryString}`;
+}
+
+function bodyShapePlanFor(manifest, plan) {
+  const bodyPlan = (manifest.body_shape_plans || [])
+    .find((candidate) => candidate.logical_endpoint === plan.logical_endpoint);
+  if (!bodyPlan) {
+    throw new Error(`Warden wire endpoint ${plan.logical_endpoint} has no active body shape plan.`);
+  }
+  return bodyPlan.body_shape_plan;
+}
+
+function encodeJsonBodyVariant(manifest, plan, logicalBody, requestCounter) {
+  const bodyPlan = bodyShapePlanFor(manifest, plan);
+  if (bodyPlan.codec !== 'json') {
+    throw new Error(`Unsupported Warden body codec: ${bodyPlan.codec}`);
+  }
+  const context = JSON.stringify({
+    endpoint: plan.logical_endpoint,
+    route_epoch: manifest.release_epoch
+  });
+  const payload = JSON.stringify(logicalBody) || 'null';
+  const nonce = routeNonce();
+  const proof = `proof_${requestCounter.toString(36)}`;
+  const bodyShapeDigest = deriveBodyShapeDigest(bodyPlan);
+  const canonicalDigest = canonicalBodyDigest({
+    schemaVersion: accountBodyShapeSchemaVersion,
+    routeEpoch: manifest.release_epoch,
+    endpoint: plan.logical_endpoint,
+    codec: bodyPlan.codec,
+    bodyShapeDigest,
+    contextBytes: textBytes(context),
+    payloadBytes: textBytes(payload),
+    nonceBytes: textBytes(nonce),
+    proofBytes: textBytes(proof),
+  });
+
+  const envelope = {};
+  envelope[deriveBodyFieldName(bodyPlan, bodyFieldSlots.schemaVersion)] = accountBodyShapeSchemaVersion;
+  envelope[deriveBodyFieldName(bodyPlan, bodyFieldSlots.routeEpoch)] = manifest.release_epoch;
+  envelope[deriveBodyFieldName(bodyPlan, bodyFieldSlots.endpoint)] = plan.logical_endpoint;
+  envelope[deriveBodyFieldName(bodyPlan, bodyFieldSlots.codec)] = bodyPlan.codec;
+  envelope[deriveBodyFieldName(bodyPlan, bodyFieldSlots.payload)] = fragmentObject(
+    bodyPlan,
+    'payload',
+    payload,
+    bodyPlan.payload_split_plan.fragment_count,
+    bodyPlan.payload_split_plan.wrapper_family
+  );
+  envelope[deriveBodyFieldName(bodyPlan, bodyFieldSlots.proof)] = proofSlotValue(
+    bodyPlan,
+    nonce,
+    proof,
+    canonicalDigest
+  );
+
+  const root = {};
+  root[deriveBodyFieldName(bodyPlan, bodyFieldSlots.envelope)] = envelope;
+  root[deriveBodyFieldName(bodyPlan, bodyFieldSlots.context)] = fragmentObject(
+    bodyPlan,
+    'context',
+    context,
+    bodyPlan.context_split_plan.fragment_count,
+    bodyPlan.context_split_plan.wrapper_family
+  );
+  root[deriveBodyFieldName(bodyPlan, bodyFieldSlots.bodyShapeDigest)] = hexBytes(bodyShapeDigest);
+  return JSON.stringify(root);
+}
+
+function deriveBodyShapeDigest(plan) {
+  let canonical = '';
+  canonical += textPart('fun.warden.http.body_shape_digest.v1');
+  canonical += textPart(String(plan.schema_version));
+  canonical += textPart(String(plan.body_shape_id));
+  canonical += textPart(plan.codec);
+  canonical += textPart(String(codecDiscriminants[plan.codec]));
+  canonical += hexBytesPart(plan.field_name_seed_digest);
+  canonical += hexBytesPart(plan.field_order_seed_digest);
+  canonical += textPart(String(plan.context_split_plan.fragment_count));
+  canonical += textPart(String(bodyWrapperDiscriminants[plan.context_split_plan.wrapper_family]));
+  canonical += textPart(String(plan.payload_split_plan.fragment_count));
+  canonical += textPart(String(bodyWrapperDiscriminants[plan.payload_split_plan.wrapper_family]));
+  canonical += textPart(String(plan.proof_slot_plan.nonce_slot));
+  canonical += textPart(String(plan.proof_slot_plan.proof_slot));
+  canonical += textPart(String(plan.proof_slot_plan.commitment_slot));
+  canonical += hexBytesPart(plan.protobuf_descriptor.descriptor_digest);
+  canonical += hexBytesPart(plan.protobuf_descriptor.manifest_binding_digest);
+  canonical += hexBytesPart(plan.protobuf_descriptor.signature.signature_digest);
+  return hexToBytes(crypto.sha256(canonical, 'hex'));
+}
+
+function deriveBodyFieldName(plan, [label, id]) {
+  let canonical = '';
+  canonical += textPart('fun.warden.http.body_field_name.v1');
+  canonical += hexBytesPart(plan.field_name_seed_digest);
+  canonical += textPart(label);
+  canonical += textPart(String(id));
+  return `b_${pathToken(hexToBytes(crypto.sha256(canonical, 'hex')), 0)}`;
+}
+
+function deriveBodyFragmentName(plan, label, index) {
+  let canonical = '';
+  canonical += textPart('fun.warden.http.body_field_name.v1');
+  canonical += hexBytesPart(plan.field_name_seed_digest);
+  canonical += textPart(label);
+  canonical += textPart(String(index));
+  return `f_${pathToken(hexToBytes(crypto.sha256(canonical, 'hex')), 0)}`;
+}
+
+function deriveBodyFragmentSlotName(plan, label, index) {
+  let canonical = '';
+  canonical += textPart('fun.warden.http.body_field_name.v1');
+  canonical += hexBytesPart(plan.field_order_seed_digest);
+  canonical += textPart(label);
+  canonical += textPart('slot');
+  canonical += textPart(String(index));
+  return `s_${pathToken(hexToBytes(crypto.sha256(canonical, 'hex')), 0)}`;
+}
+
+function fragmentObject(plan, label, value, fragmentCount, wrapperFamily) {
+  const fragments = splitStringFragments(value, Math.max(1, fragmentCount));
+  if (wrapperFamily === 'tuple_array') {
+    return fragments;
+  }
+  const output = {};
+  fragments.forEach((fragment, index) => {
+    const fragmentName = deriveBodyFragmentName(plan, label, index);
+    if (wrapperFamily === 'split_object') {
+      output[deriveBodyFragmentSlotName(plan, label, index)] = { [fragmentName]: fragment };
+    } else {
+      output[fragmentName] = fragment;
+    }
+  });
+  return output;
+}
+
+function proofSlotValue(plan, nonce, proof, canonicalDigest) {
+  const slots = Array.from({ length: 8 }, () => null);
+  slots[plan.proof_slot_plan.nonce_slot] = nonce;
+  slots[plan.proof_slot_plan.proof_slot] = proof;
+  slots[plan.proof_slot_plan.commitment_slot] = hexBytes(canonicalDigest);
+  return slots;
+}
+
+function splitStringFragments(value, count) {
+  const chunkLength = Math.max(1, Math.ceil(value.length / count));
+  const fragments = [];
+  for (let index = 0; index < count; index += 1) {
+    fragments.push(value.slice(index * chunkLength, Math.min(value.length, (index + 1) * chunkLength)));
+  }
+  return fragments;
+}
+
+function canonicalBodyDigest(input) {
+  const bytes = [];
+  pushHashPart(bytes, textBytes('fun.warden.http.body_canonical_digest.v1'));
+  pushU32(bytes, input.schemaVersion);
+  pushU64(bytes, input.routeEpoch);
+  pushHashPart(bytes, textBytes(input.endpoint));
+  pushU16(bytes, endpointDiscriminants[input.endpoint]);
+  pushHashPart(bytes, textBytes(input.codec));
+  pushU16(bytes, codecDiscriminants[input.codec]);
+  pushHashPart(bytes, input.bodyShapeDigest);
+  pushHashPart(bytes, input.contextBytes);
+  pushHashPart(bytes, input.payloadBytes);
+  pushHashPart(bytes, input.nonceBytes);
+  pushHashPart(bytes, input.proofBytes);
+  return hashBytes(bytes);
+}
+
+function pushHashPart(output, bytes) {
+  pushU64(output, bytes.length);
+  bytes.forEach((byte) => output.push(byte));
+}
+
+function pushU16(output, value) {
+  output.push(value & 0xff, (value >>> 8) & 0xff);
+}
+
+function pushU32(output, value) {
+  output.push(value & 0xff, (value >>> 8) & 0xff, (value >>> 16) & 0xff, (value >>> 24) & 0xff);
+}
+
+function pushU64(output, value) {
+  let remaining = BigInt(value);
+  for (let index = 0; index < 8; index += 1) {
+    output.push(Number(remaining & 0xffn));
+    remaining >>= 8n;
+  }
+}
+
+function textBytes(value) {
+  if (typeof TextEncoder !== 'undefined') {
+    return Array.from(new TextEncoder().encode(value));
+  }
+  return Array.from(value).map((character) => character.charCodeAt(0) & 0xff);
+}
+
+function hashBytes(bytes) {
+  return hexToBytes(crypto.sha256(Uint8Array.from(bytes).buffer, 'hex'));
+}
+
+function hexBytes(bytes) {
+  return bytes.map((value) => (value & 0xff).toString(16).padStart(2, '0')).join('');
 }
 
 function routeShapeSegments(seed, routeShapeId) {

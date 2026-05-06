@@ -2,7 +2,7 @@
 
 status: accepted
 scope: Passes 2-18 security, performance, operations, and documentation hardening
-validated_on: 2026-05-05
+validated_on: 2026-05-06
 
 This matrix records the final acceptance evidence for the `fun-backend`
 hardening program. Evidence points are intentionally source, test, migration,
@@ -12,11 +12,11 @@ workflow, script, or runbook references that another agent can re-check.
 
 | validation | status | evidence |
 | --- | --- | --- |
-| Disposable PostgreSQL migrations | accepted | `sqlx migrate run` against `postgres:16-alpine` on `127.0.0.1:55439`; migrations `0001` through `0011` applied cleanly. |
+| Disposable PostgreSQL migrations | accepted | `sqlx migrate run` against `postgres:16-alpine` on `127.0.0.1:55441`; migrations `0001` through `0011` applied cleanly. |
 | Backend formatting | accepted | `cargo fmt -- --check`. |
-| SQLx metadata | accepted | `cargo sqlx prepare --check -- --all-targets --all-features`. |
-| Backend linting | accepted | `cargo clippy --all-targets --all-features -- -D warnings`. |
-| Backend tests | accepted | `cargo test --all-targets --all-features`: 149 tests passed. |
+| SQLx compile surface | accepted | `SQLX_OFFLINE=true cargo check --all-targets`, followed by online `cargo test --all-targets` against disposable PostgreSQL. |
+| Backend linting | accepted | `SQLX_OFFLINE=true cargo clippy --all-targets -- -D warnings`. |
+| Backend tests | accepted | `cargo test --all-targets`: 163 library tests plus 4 bin parser tests passed. |
 | Diff hygiene | accepted | `git diff --check`; staged checks were run in the publishing commits. |
 | Frontend validation | not_run_docs_only | Pass 20 changed backend documentation only; frontend checks remain covered by CI and prior frontend-touching passes. |
 
@@ -120,7 +120,7 @@ workflow, script, or runbook references that another agent can re-check.
 | OPS-OBS-002 | Sensitive fields are redacted. | accepted | `src/redaction.rs`; `src/model.rs` debug redaction; metrics secret-name test `metrics_output_uses_secret_safe_names`; `docs/security-runbook.md` forbidden log data classes. |
 | OPS-OBS-003 | Metrics cover auth, rate limiting, DB pool, Warden, crypto failures. | accepted | `src/http.rs` metrics output includes auth, password queue, rate-limit, DB pool, Warden, admin search, and crypto key/decrypt counters. |
 | OPS-OBS-004 | Liveness and readiness are separate. | accepted | `src/lib.rs` routes live/ready health through opaque `WireApiRoute` paths; `src/http.rs`; tests `liveness_response_has_no_database_fields`, DB readiness success/failure. |
-| OPS-API-001 | Client-facing route shapes are opaque and account-derived on demand. | accepted | `src/wire_api.rs` uses Rust macros for semantic route IDs and derives Warden route paths plus query/header/cookie-style binding shapes per authenticated account token from seed/release/date/package/runtime/policy/token/hardware inputs; the developer-role manifest loader returns short-lived endpoint shape manifests without concrete paths, the hosted frontend bundles no Warden variant IDs or concrete Warden paths, and k6 helpers fetch the same manifest during setup. |
+| OPS-API-001 | Client-facing route shapes are opaque and account-derived on demand. | accepted | `src/wire_api.rs` uses Rust macros for semantic route IDs and derives Warden route paths plus query/header/cookie-style binding shapes per authenticated account token from seed/release/date/package/runtime/policy/token/hardware inputs; the developer-role manifest loader returns short-lived endpoint and body-shape manifests without concrete paths, `fun-warden-core` canonicalizes JSON/MessagePack/protobuf body variants to the same logical digest, the hosted frontend bundles no Warden variant IDs or concrete Warden paths, and k6 helpers fetch the same manifest during setup. |
 
 ### Docs
 

@@ -68,19 +68,23 @@ hardening acceptance matrix lives in
   variant seed, release epoch, backend-authoritative date bucket, package and
   runtime digests, account policy scope, token binding, and linked hardware
   subject. The authenticated manifest contains compact endpoint shape IDs,
-  codec/body/header shape IDs, validity windows, and a route-family digest; it
-  never lists concrete Warden paths. The hosted UI bundles no Warden variant
-  IDs, no Warden variant catalog, and no concrete Warden variant paths; it
-  derives concrete paths, query names, header names, and cookie-style route
-  binding material on demand from the actor's manifest after capability
-  discovery. Derived binding values carry only nonce/body/codec/family/date
-  commitments and request-counter proofs, never bearer tokens, raw hardware
-  IDs, full account IDs, or full digest material. Browser clients send the
-  cookie-style binding envelope through a derived opaque header; non-browser
-  clients may send equivalent cookie-style headers. That bootstrap route
-  currently requires the `developer` account role. Variant ticket, VM program
-  bundle, and VM program unlock paths also bind a fresh per-request nonce
-  carried in a derived header and rejected on replay.
+  body-shape plans, codec/body/header shape IDs, dynamic protobuf descriptor
+  commitments, validity windows, and a route-family digest; it never lists
+  concrete Warden paths. The hosted UI bundles no Warden variant IDs, no Warden
+  variant catalog, and no concrete Warden variant paths; it derives concrete
+  paths, query names, header names, cookie-style route binding material, and
+  protected POST body envelopes on demand from the actor's manifest after
+  capability discovery. Derived binding values carry only nonce/body/codec/
+  family/date commitments and request-counter proofs, never bearer tokens, raw
+  hardware IDs, full account IDs, or full digest material. Browser clients send
+  the cookie-style binding envelope through a derived opaque header; non-browser
+  clients may send equivalent cookie-style headers. Protected Warden JSON bodies
+  vary field names, fragment containers, and proof/commitment slot placement per
+  account/date/release/endpoint, then canonicalize back to the logical request
+  before authorization or handler parsing. That bootstrap route currently
+  requires the `developer` account role. Variant ticket, VM program bundle, and
+  VM program unlock paths also bind a fresh per-request nonce carried in a
+  derived header and rejected on replay.
 - Readable semantic aliases are disabled by default. `FUN_BACKEND_ENABLE_READABLE_API_ROUTES=true`
   is accepted only with `FUN_BACKEND_DEV_MODE=true`, loopback bind, and loopback
   public base URL; unsafe combinations fail startup.

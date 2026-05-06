@@ -102,14 +102,14 @@ function uploadSizedArtifact(ticketToken, manifest, sizeBytes, trend, route) {
 }
 
 function upload(ticketToken, manifest, sizeBytes, route) {
-  const request = wireRequest('adminWardenArtifactsCollection', {}, manifest);
   const payload = {
     artifact_type: 'raw_binary',
     bytes_base64: syntheticBase64(sizeBytes),
     original_filename_redacted: `${route}-${sizeBytes}.bin.redacted`,
     notes: 'load-test redacted artifact payload'
   };
-  return http.post(`${BASE_URL}${request.path}`, JSON.stringify(payload), {
+  const request = wireRequest('adminWardenArtifactsCollection', {}, manifest, payload);
+  return http.post(`${BASE_URL}${request.path}`, request.body, {
     headers: {
       authorization: `Bearer ${ticketToken}`,
       'content-type': 'application/json',

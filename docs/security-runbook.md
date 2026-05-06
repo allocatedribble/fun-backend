@@ -35,6 +35,14 @@ them into incident notes. High-risk variant-ticket and VM-program routes carry
 a fresh derived-header nonce and the backend rejects replay. That manifest
 bootstrap currently requires the `developer` account role.
 
+Protected Warden POST bodies are not plain public API JSON. The manifest carries
+per-account body-shape plans; clients derive field names, fragment wrappers, and
+proof/commitment slot placement from those plans, and the backend canonicalizes
+the opaque envelope before normal handler parsing. Operators should inspect
+handler-level logical request fields in audited tools, not captured wire
+envelopes. The same manifest binds MessagePack slot plans and signed dynamic
+protobuf descriptor commitments for clients that use those codecs.
+
 ## Emergency Process Placeholder
 
 1. Assign an incident owner and a separate reviewer.

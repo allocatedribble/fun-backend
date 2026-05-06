@@ -48,6 +48,18 @@ k6 helpers fetch the same manifest during setup. These variants change routing
 shape only; authorization, capability, token, and response-schema checks remain
 the security boundary.
 
+Protected Warden POST bodies are also manifest-derived. The manifest includes a
+per-endpoint body-shape plan with account/date/release/endpoint-specific field
+name seeds, fragment wrapper families, proof slot placement, and descriptor
+commitments. JSON clients encode the logical request into an opaque envelope;
+the backend decodes that envelope to canonical logical JSON, verifies the
+canonical request digest, checks release epoch, endpoint, codec, and body-shape
+digest, then installs only the canonical payload for the existing handler. The
+core also exposes MessagePack and stable protobuf envelope canonicalizers that
+produce the same logical request digest; dynamic protobuf descriptor metadata is
+signed into the route manifest and expires with the date bucket and release
+epoch.
+
 ## Registration Response
 
 The account registration semantic route returns a generic successful

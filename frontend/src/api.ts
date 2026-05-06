@@ -263,17 +263,22 @@ export async function blockWardenDevice(
   deviceSubjectId: string,
   reasonClass: string
 ): Promise<WardenBlockPropagationResult> {
-  const request = await wardenWireRequest('adminWardenDeviceBlock', {
-    device_subject_id: deviceSubjectId
-  });
+  const body = {
+    reason_class: reasonClass,
+    confirmation: 'block_device_subject'
+  };
+  const request = await wardenWireRequest(
+    'adminWardenDeviceBlock',
+    {
+      device_subject_id: deviceSubjectId
+    },
+    body
+  );
   return apiJson<WardenBlockPropagationResult>(request.path, {
     method: 'POST',
     ticket,
     headers: request.headers,
-    body: JSON.stringify({
-      reason_class: reasonClass,
-      confirmation: 'block_device_subject'
-    })
+    body: request.body
   });
 }
 
@@ -283,18 +288,23 @@ export async function unblockWardenDevice(
   reasonClass: string,
   clearAccountFlags: boolean
 ): Promise<WardenUnblockPropagationResult> {
-  const request = await wardenWireRequest('adminWardenDeviceUnblock', {
-    device_subject_id: deviceSubjectId
-  });
+  const body = {
+    reason_class: reasonClass,
+    confirmation: 'unblock_device_subject',
+    clear_account_flags: clearAccountFlags
+  };
+  const request = await wardenWireRequest(
+    'adminWardenDeviceUnblock',
+    {
+      device_subject_id: deviceSubjectId
+    },
+    body
+  );
   return apiJson<WardenUnblockPropagationResult>(request.path, {
     method: 'POST',
     ticket,
     headers: request.headers,
-    body: JSON.stringify({
-      reason_class: reasonClass,
-      confirmation: 'unblock_device_subject',
-      clear_account_flags: clearAccountFlags
-    })
+    body: request.body
   });
 }
 
@@ -304,17 +314,22 @@ export async function requestWardenDeviceUnblock(
   reasonClass: string,
   notes: string
 ): Promise<{ requested: boolean; device_subject_id: string }> {
-  const request = await wardenWireRequest('adminWardenDeviceUnblockRequest', {
-    device_subject_id: deviceSubjectId
-  });
+  const body = {
+    reason_class: reasonClass,
+    notes
+  };
+  const request = await wardenWireRequest(
+    'adminWardenDeviceUnblockRequest',
+    {
+      device_subject_id: deviceSubjectId
+    },
+    body
+  );
   return apiJson<{ requested: boolean; device_subject_id: string }>(request.path, {
     method: 'POST',
     ticket,
     headers: request.headers,
-    body: JSON.stringify({
-      reason_class: reasonClass,
-      notes
-    })
+    body: request.body
   });
 }
 
@@ -323,17 +338,22 @@ export async function blockWardenAccount(
   subjectId: string,
   reasonClass: string
 ): Promise<{ block_id: string; sessions_revoked: number; tickets_revoked: number }> {
-  const request = await wardenWireRequest('adminWardenAccountBlock', { subject_id: subjectId });
+  const body = {
+    reason_class: reasonClass,
+    confirmation: 'block_account'
+  };
+  const request = await wardenWireRequest(
+    'adminWardenAccountBlock',
+    { subject_id: subjectId },
+    body
+  );
   return apiJson<{ block_id: string; sessions_revoked: number; tickets_revoked: number }>(
     request.path,
     {
       method: 'POST',
       ticket,
       headers: request.headers,
-      body: JSON.stringify({
-        reason_class: reasonClass,
-        confirmation: 'block_account'
-      })
+      body: request.body
     }
   );
 }
@@ -344,12 +364,13 @@ export async function resolveWardenFlag(
   status: 'confirmed' | 'cleared' | 'expired',
   summary?: string
 ): Promise<{ resolved: boolean; flag_id: string; status: string }> {
-  const request = await wardenWireRequest('adminWardenFlagResolve', { flag_id: flagId });
+  const body = { status, summary };
+  const request = await wardenWireRequest('adminWardenFlagResolve', { flag_id: flagId }, body);
   return apiJson<{ resolved: boolean; flag_id: string; status: string }>(request.path, {
     method: 'POST',
     ticket,
     headers: request.headers,
-    body: JSON.stringify({ status, summary })
+    body: request.body
   });
 }
 
@@ -372,12 +393,12 @@ export async function uploadWardenArtifact(
     notes?: string;
   }
 ): Promise<WardenArtifactUploadResponse> {
-  const request = await wardenWireRequest('adminWardenArtifactsCollection');
+  const request = await wardenWireRequest('adminWardenArtifactsCollection', {}, payload);
   return apiJson<WardenArtifactUploadResponse>(request.path, {
     method: 'POST',
     ticket,
     headers: request.headers,
-    body: JSON.stringify(payload)
+    body: request.body
   });
 }
 

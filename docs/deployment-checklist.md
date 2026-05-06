@@ -31,6 +31,12 @@ ticket references. Do not paste secrets into the checklist record.
   cookie-style route binding material; no binding value contains raw auth
   tokens, raw hardware IDs, account IDs, selected variant IDs, or full digest
   material.
+- [ ] Protected Warden POST bodies use the account manifest body-shape plan and
+  are canonicalized before handler parsing; captured wire envelopes are not used
+  as operator evidence.
+- [ ] Dynamic protobuf descriptor commitments in the route manifest expire with
+  the release epoch and date bucket and are not reused as a static descriptor
+  catalog.
 - [ ] Hosted frontend development servers are not exposed to the public
   internet.
 - [ ] The opaque live health route succeeds from the process network.

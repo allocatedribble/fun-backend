@@ -2,15 +2,22 @@ use std::{collections::BTreeMap, sync::Mutex};
 
 use fun_warden_core::{
     AccountPolicyScopeDigest, PairwiseDeviceSubjectDigest, ProtectedPackageId,
-    WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION, WardenAccountEndpointPlan, WardenAccountRouteManifest,
-    WardenAccountVariantInput, WardenBackendApiEndpoint, WardenBodyCodec, WardenDateBucket,
-    WardenHttpPathDerivationInput, WardenHttpRouteBindingInput, WardenRouteManifestSignature,
-    WardenRuntimeBinaryDigest, WardenVariantPurpose, derive_account_variant_root,
-    derive_warden_account_route_family_digest, derive_warden_http_route_bindings,
+    WARDEN_ACCOUNT_BODY_SHAPE_SCHEMA_VERSION, WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
+    WardenAccountBodyShapeInput, WardenAccountBodyShapePlan, WardenAccountEndpointBodyShapePlan,
+    WardenAccountEndpointPlan, WardenAccountRouteManifest, WardenAccountVariantInput,
+    WardenBackendApiEndpoint, WardenBodyCodec, WardenDateBucket, WardenHttpPathDerivationInput,
+    WardenHttpRouteBindingInput, WardenRouteManifestSignature, WardenRuntimeBinaryDigest,
+    WardenVariantPurpose, decode_warden_json_body_variant, derive_account_variant_root,
+    derive_warden_account_body_shape_plan, derive_warden_account_route_family_digest,
+    derive_warden_body_shape_digest, derive_warden_http_route_bindings,
     derive_warden_route_nonce_header_name, is_valid_warden_route_nonce,
     render_warden_http_route_template,
 };
-use salvo::{FlowCtrl, http::Method, prelude::*};
+use salvo::{
+    FlowCtrl,
+    http::{Method, ParseError},
+    prelude::*,
+};
 use time::{Duration, OffsetDateTime};
 
 use crate::{
@@ -20,6 +27,7 @@ use crate::{
     },
     error::{BackendError, render_error, render_result},
     http::state_from_depot,
+    request_body::install_canonical_json_payload,
     state::AppState,
     warden,
 };
@@ -187,8 +195,17 @@ pub async fn dispatch_warden_wire_route(
         }
     };
 
-    for (name, value) in resolution.params {
-        req.params_mut().insert(name, value);
+    for (name, value) in &resolution.params {
+        req.params_mut().insert(name, value.clone());
+    }
+    let body_result = async {
+        let state = state_from_depot(depot)?;
+        install_warden_body_variant_payload(state, req, &resolution).await
+    }
+    .await;
+    if let Err(error) = body_result {
+        render_error(res, error);
+        return;
     }
     dispatch_resolved_warden_route(resolution.route, depot, req, res, ctrl).await;
     ctrl.skip_rest();
@@ -241,6 +258,10 @@ struct WardenRouteContext {
 struct RouteResolution {
     route: WireApiRoute,
     params: BTreeMap<&'static str, String>,
+    method: Method,
+    context: WardenRouteContext,
+    plan: WardenAccountEndpointPlan,
+    body_shape_plan: WardenAccountBodyShapePlan,
 }
 
 async fn warden_wire_route_map(
@@ -259,6 +280,13 @@ async fn warden_wire_route_map(
         .filter(|route| is_warden_variant_route(*route))
         .map(endpoint_plan_for_route)
         .collect::<Vec<_>>();
+    let body_shape_plans = endpoint_plans
+        .iter()
+        .map(|plan| WardenAccountEndpointBodyShapePlan {
+            logical_endpoint: plan.logical_endpoint,
+            body_shape_plan: body_shape_plan_for_context(&context, *plan),
+        })
+        .collect::<Vec<_>>();
 
     let mut manifest = WardenAccountRouteManifest {
         schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
@@ -276,6 +304,7 @@ async fn warden_wire_route_map(
         min_client_build_id: String::from(MIN_CLIENT_BUILD_ID),
         account_route_family_digest: context.account_route_family_digest,
         endpoint_plans,
+        body_shape_plans,
         signature: WardenRouteManifestSignature {
             schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
             key_id: release_id(state.config.warden_route_variants.release_epoch),
@@ -337,7 +366,14 @@ async fn resolve_warden_wire_route(
                     .warden_route_nonce_cache
                     .insert_once(replay_key, now, nonce_expires_at)?;
             }
-            return Ok(RouteResolution { route, params });
+            return Ok(RouteResolution {
+                route,
+                params,
+                method: method.clone(),
+                context,
+                plan,
+                body_shape_plan: body_shape_plan_for_context(&context, plan),
+            });
         }
     }
     Err(BackendError::not_found(
@@ -417,6 +453,20 @@ fn endpoint_plan_for_route(route: WireApiRoute) -> WardenAccountEndpointPlan {
         codec: WardenBodyCodec::Json,
         per_request_path_rotation: route_uses_per_request_path_rotation(route),
     }
+}
+
+fn body_shape_plan_for_context(
+    context: &WardenRouteContext,
+    plan: WardenAccountEndpointPlan,
+) -> WardenAccountBodyShapePlan {
+    derive_warden_account_body_shape_plan(WardenAccountBodyShapeInput {
+        account_route_family_digest: context.account_route_family_digest,
+        logical_endpoint: plan.logical_endpoint,
+        body_shape_id: plan.body_shape_id,
+        codec: plan.codec,
+        date_bucket: context.date_bucket,
+        release_epoch: context.release_epoch,
+    })
 }
 
 fn route_logical_endpoint(route: WireApiRoute) -> WardenBackendApiEndpoint {
@@ -530,6 +580,105 @@ fn validate_route_binding_shapes(
     Ok(())
 }
 
+async fn install_warden_body_variant_payload(
+    state: &AppState,
+    req: &mut Request,
+    resolution: &RouteResolution,
+) -> Result<(), BackendError> {
+    if resolution.method != Method::POST || !route_uses_variant_body(resolution.route) {
+        return Ok(());
+    }
+    if resolution.body_shape_plan.codec != WardenBodyCodec::Json {
+        return Err(BackendError::bad_request(
+            "unsupported_warden_body_codec",
+            "Warden request body codec is not enabled.",
+        ));
+    }
+    let max_size = route_body_variant_wire_limit(state, resolution.route);
+    let body = req
+        .payload_with_max_size(max_size)
+        .await
+        .map_err(map_body_payload_error)?
+        .to_vec();
+    let logical_limit = route_logical_body_limit(state, resolution.route);
+    let payload = decode_warden_body_variant_payload(resolution, &body, logical_limit)?;
+    install_canonical_json_payload(req, payload);
+    Ok(())
+}
+
+fn decode_warden_body_variant_payload(
+    resolution: &RouteResolution,
+    body: &[u8],
+    logical_limit: usize,
+) -> Result<Vec<u8>, BackendError> {
+    let value = serde_json::from_slice::<serde_json::Value>(body).map_err(|_| {
+        BackendError::bad_request(
+            "invalid_warden_body_shape",
+            "Warden request body shape is invalid.",
+        )
+    })?;
+    let canonical =
+        decode_warden_json_body_variant(&resolution.body_shape_plan, &value).map_err(|_| {
+            BackendError::bad_request(
+                "invalid_warden_body_shape",
+                "Warden request body shape is invalid.",
+            )
+        })?;
+    if canonical.schema_version != WARDEN_ACCOUNT_BODY_SHAPE_SCHEMA_VERSION
+        || canonical.route_epoch != resolution.context.release_epoch
+        || canonical.logical_endpoint != resolution.plan.logical_endpoint
+        || canonical.codec != resolution.plan.codec
+        || canonical.body_shape_digest
+            != derive_warden_body_shape_digest(&resolution.body_shape_plan)
+    {
+        return Err(BackendError::bad_request(
+            "invalid_warden_body_shape",
+            "Warden request body shape is invalid.",
+        ));
+    }
+    if canonical.payload.len() > logical_limit {
+        return Err(BackendError::payload_too_large());
+    }
+    Ok(canonical.payload)
+}
+
+fn map_body_payload_error(error: ParseError) -> BackendError {
+    if matches!(error, ParseError::PayloadTooLarge) {
+        BackendError::payload_too_large()
+    } else {
+        BackendError::bad_request(
+            "invalid_warden_body_shape",
+            "Warden request body shape is invalid.",
+        )
+    }
+}
+
+fn route_uses_variant_body(route: WireApiRoute) -> bool {
+    !matches!(
+        route,
+        WireApiRoute::WardenVmProgramBundle
+            | WireApiRoute::AdminWardenUsersList
+            | WireApiRoute::AdminWardenUserDetail
+            | WireApiRoute::AdminWardenDeviceDetail
+            | WireApiRoute::AdminWardenArtifactDetail
+    )
+}
+
+fn route_logical_body_limit(state: &AppState, route: WireApiRoute) -> usize {
+    if route == WireApiRoute::AdminWardenArtifactsCollection {
+        state
+            .config
+            .request_body_limits
+            .max_artifact_json_body_bytes()
+    } else {
+        state.config.request_body_limits.max_json_body_bytes()
+    }
+}
+
+fn route_body_variant_wire_limit(state: &AppState, route: WireApiRoute) -> usize {
+    route_logical_body_limit(state, route).saturating_add(8 * 1024)
+}
+
 fn request_counter_from_proof(value: &str) -> Option<u64> {
     let rest = value.strip_prefix("cp_")?;
     let (counter, _token) = rest.split_once('_')?;
@@ -617,6 +766,43 @@ fn sign_warden_route_manifest(
         update_hash_u16(
             &mut hasher,
             if plan.per_request_path_rotation { 1 } else { 0 },
+        );
+    }
+    for plan in &manifest.body_shape_plans {
+        update_hash_u16(&mut hasher, plan.logical_endpoint.discriminant());
+        let body = &plan.body_shape_plan;
+        update_hash_u32(&mut hasher, body.schema_version);
+        update_hash_u16(&mut hasher, body.body_shape_id);
+        update_hash_u16(&mut hasher, body.codec.discriminant());
+        update_hash_part(&mut hasher, &body.field_name_seed_digest);
+        update_hash_part(&mut hasher, &body.field_order_seed_digest);
+        update_hash_u16(
+            &mut hasher,
+            u16::from(body.context_split_plan.fragment_count),
+        );
+        update_hash_u16(
+            &mut hasher,
+            body.context_split_plan.wrapper_family.discriminant(),
+        );
+        update_hash_u16(
+            &mut hasher,
+            u16::from(body.payload_split_plan.fragment_count),
+        );
+        update_hash_u16(
+            &mut hasher,
+            body.payload_split_plan.wrapper_family.discriminant(),
+        );
+        update_hash_u16(&mut hasher, u16::from(body.proof_slot_plan.nonce_slot));
+        update_hash_u16(&mut hasher, u16::from(body.proof_slot_plan.proof_slot));
+        update_hash_u16(&mut hasher, u16::from(body.proof_slot_plan.commitment_slot));
+        update_hash_part(&mut hasher, &body.protobuf_descriptor.descriptor_digest);
+        update_hash_part(
+            &mut hasher,
+            &body.protobuf_descriptor.manifest_binding_digest,
+        );
+        update_hash_part(
+            &mut hasher,
+            &body.protobuf_descriptor.signature.signature_digest,
         );
     }
     WardenRouteManifestSignature {
@@ -1027,15 +1213,18 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        WardenRouteContext, WardenRouteNonceReplayCache, WireApiRoute, derive_route_template,
+        RouteResolution, WardenRouteContext, WardenRouteNonceReplayCache, WireApiRoute,
+        body_shape_plan_for_context, decode_warden_body_variant_payload, derive_route_template,
         endpoint_plan_for_route, is_admin_route, is_admin_wire_path, is_warden_variant_route,
         match_route_template, method_allowed, public_path, readable_path, route_ts_key,
         validate_route_binding_shapes,
     };
     use fun_warden_core::{
         AccountPolicyScopeDigest, PairwiseDeviceSubjectDigest, ProtectedPackageId,
-        WardenDateBucket, WardenDateBucketKind, WardenHttpRouteBindingInput,
-        WardenRuntimeBinaryDigest, derive_warden_http_route_bindings,
+        WARDEN_ACCOUNT_BODY_SHAPE_SCHEMA_VERSION, WardenCanonicalBody, WardenDateBucket,
+        WardenDateBucketKind, WardenHttpRouteBindingInput, WardenRuntimeBinaryDigest,
+        derive_warden_body_shape_digest, derive_warden_http_route_bindings,
+        encode_warden_json_body_variant,
     };
     use salvo::http::Method;
     use time::{Duration, OffsetDateTime};
@@ -1238,5 +1427,98 @@ mod tests {
         assert!(!is_admin_wire_path(public_path(
             WireApiRoute::WardenChallenge
         )));
+    }
+
+    #[test]
+    fn body_shape_manifest_plan_exists_for_every_warden_endpoint() {
+        let context = context(bytes(1));
+        for route in super::ALL_WIRE_API_ROUTES
+            .iter()
+            .copied()
+            .filter(|route| is_warden_variant_route(*route))
+        {
+            let plan = endpoint_plan_for_route(route);
+            let body_plan = body_shape_plan_for_context(&context, plan);
+            assert_eq!(body_plan.body_shape_id, plan.body_shape_id);
+            assert_eq!(body_plan.codec, plan.codec);
+            assert!(body_plan.protobuf_descriptor.expires_with_release_epoch);
+            assert!(body_plan.protobuf_descriptor.expires_with_date_bucket);
+        }
+    }
+
+    #[test]
+    fn body_variant_decoder_installs_canonical_logical_json_payload() {
+        let context = context(bytes(1));
+        let route = WireApiRoute::AdminWardenDeviceBlock;
+        let plan = endpoint_plan_for_route(route);
+        let body_shape_plan = body_shape_plan_for_context(&context, plan);
+        let canonical_payload =
+            br#"{"reason_class":"manual_review","confirmation":"block_device_subject"}"#.to_vec();
+        let canonical = WardenCanonicalBody {
+            schema_version: WARDEN_ACCOUNT_BODY_SHAPE_SCHEMA_VERSION,
+            route_epoch: context.release_epoch,
+            logical_endpoint: plan.logical_endpoint,
+            codec: plan.codec,
+            body_shape_digest: derive_warden_body_shape_digest(&body_shape_plan),
+            context: br#"{"endpoint":"admin_warden_device_block"}"#.to_vec(),
+            payload: canonical_payload.clone(),
+            nonce: b"nonce_AAAAAAAAAAAAAAAA".to_vec(),
+            proof: b"proof_1".to_vec(),
+        };
+        let envelope = encode_warden_json_body_variant(&body_shape_plan, &canonical);
+        let resolution = RouteResolution {
+            route,
+            params: BTreeMap::new(),
+            method: Method::POST,
+            context,
+            plan,
+            body_shape_plan,
+        };
+
+        let payload = decode_warden_body_variant_payload(
+            &resolution,
+            &serde_json::to_vec(&envelope).unwrap(),
+            1024,
+        )
+        .expect("derived body variant should decode");
+
+        assert_eq!(payload, canonical_payload);
+    }
+
+    #[test]
+    fn body_variant_decoder_rejects_stale_release_epoch() {
+        let context = context(bytes(1));
+        let route = WireApiRoute::AdminWardenDeviceBlock;
+        let plan = endpoint_plan_for_route(route);
+        let body_shape_plan = body_shape_plan_for_context(&context, plan);
+        let canonical = WardenCanonicalBody {
+            schema_version: WARDEN_ACCOUNT_BODY_SHAPE_SCHEMA_VERSION,
+            route_epoch: context.release_epoch + 1,
+            logical_endpoint: plan.logical_endpoint,
+            codec: plan.codec,
+            body_shape_digest: derive_warden_body_shape_digest(&body_shape_plan),
+            context: br#"{"endpoint":"admin_warden_device_block"}"#.to_vec(),
+            payload: br#"{"reason_class":"manual_review"}"#.to_vec(),
+            nonce: b"nonce_AAAAAAAAAAAAAAAA".to_vec(),
+            proof: b"proof_1".to_vec(),
+        };
+        let envelope = encode_warden_json_body_variant(&body_shape_plan, &canonical);
+        let resolution = RouteResolution {
+            route,
+            params: BTreeMap::new(),
+            method: Method::POST,
+            context,
+            plan,
+            body_shape_plan,
+        };
+
+        let error = decode_warden_body_variant_payload(
+            &resolution,
+            &serde_json::to_vec(&envelope).unwrap(),
+            1024,
+        )
+        .expect_err("stale body route epoch should be rejected");
+
+        assert_eq!(error.code(), "invalid_warden_body_shape");
     }
 }
