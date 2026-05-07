@@ -12,8 +12,9 @@ use fun_warden_core::{
     DeviceVariantFallbackPolicy, DeviceVariantPolicyMode, DeviceVariantStrategyBinding,
     DeviceVariantSuperinstructionStrategyDigest, ExecutionMode, PackageValidationStatus,
     PolicyDecision, ProtectedFunctionId, ProtectedPackageId, SignedVariantSelectionReceipt,
-    ValidatedDeviceSubject, WardenAccountCodegenVariantPlan, WardenProtectionCoverage,
-    WardenProtectionCoverageRequirement, WardenRuntimeBinaryDigest,
+    ValidatedDeviceSubject, WARDEN_VM_PROGRAM_RUNTIME_BINDING_SCHEMA_VERSION,
+    WardenAccountCodegenVariantPlan, WardenProtectionCoverage, WardenProtectionCoverageRequirement,
+    WardenRuntimeBinaryDigest, WardenRuntimeGenerationId, WardenVmProgramRuntimeBinding,
     WardenVmProgramUnlockCachePolicy, WardenVmProgramUnlockClass,
 };
 use fun_warden_protocol::Digest32;
@@ -35,7 +36,6 @@ use rand_core::{OsRng, RngCore};
 use salvo::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::RwLock;
 
 use crate::{
     authorization::require_backend_capability,
@@ -45,6 +45,12 @@ use crate::{
     request_body::parse_json_limited,
     state::AppState,
     warden::{decode_digest_hex, digest_prefix, encode_hex},
+};
+
+use super::stores::{
+    BundleKey, CodeVariantKey, EquivalenceKey, InMemoryWardenVariantStores, StoredCodeVariantEntry,
+    StoredEquivalenceCertification, StoredVariantCatalog, StoredVmProgramBundle,
+    WardenBundleDiagnostics, WardenVariantStoreDurability, WardenVariantStores,
 };
 
 const WARDEN_HARDWARE_PROOF_MAX_AGE_MS: u64 = 30_000;
@@ -72,128 +78,57 @@ const FORBIDDEN_PUBLIC_DIAGNOSTIC_FIELDS: &[&str] = &[
     "ip_address",
 ];
 
-#[derive(Default)]
 pub struct WardenVariantServiceState {
-    equivalence: RwLock<BTreeMap<EquivalenceKey, StoredEquivalenceCertification>>,
-    catalogs: RwLock<BTreeMap<[u8; 32], StoredVariantCatalog>>,
-    bundles: RwLock<BTreeMap<BundleKey, StoredVmProgramBundle>>,
-    bundle_refs: RwLock<BTreeMap<String, BundleKey>>,
-    unlock_material: RwLock<BTreeMap<String, WardenIssuedVmProgramUnlockMaterial>>,
-    runtime_evidence_count: RwLock<u64>,
+    stores: Arc<dyn WardenVariantStores>,
+}
+
+impl Default for WardenVariantServiceState {
+    fn default() -> Self {
+        Self::ephemeral_dev()
+    }
+}
+
+impl WardenVariantServiceState {
+    #[must_use]
+    pub fn ephemeral_dev() -> Self {
+        Self {
+            stores: Arc::new(InMemoryWardenVariantStores::default()),
+        }
+    }
+
+    #[must_use]
+    #[allow(
+        dead_code,
+        reason = "test and future persistent-store wiring injects explicit store backends"
+    )]
+    pub(crate) fn with_stores(stores: Arc<dyn WardenVariantStores>) -> Self {
+        Self { stores }
+    }
+
+    #[must_use]
+    #[allow(
+        dead_code,
+        reason = "startup production guards inspect store durability when durable backends land"
+    )]
+    pub(crate) fn store_durability(&self) -> WardenVariantStoreDurability {
+        self.stores.durability()
+    }
 }
 
 impl fmt::Debug for WardenVariantServiceState {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let equivalence_count = self
-            .equivalence
-            .try_read()
-            .map(|equivalence| equivalence.len())
-            .unwrap_or_default();
-        let catalog_count = self
-            .catalogs
-            .try_read()
-            .map(|catalogs| catalogs.len())
-            .unwrap_or_default();
-        let bundle_count = self
-            .bundles
-            .try_read()
-            .map(|bundles| bundles.len())
-            .unwrap_or_default();
-        let bundle_reference_count = self
-            .bundle_refs
-            .try_read()
-            .map(|bundle_refs| bundle_refs.len())
-            .unwrap_or_default();
-        let unlock_material_count = self
-            .unlock_material
-            .try_read()
-            .map(|unlock_material| unlock_material.len())
-            .unwrap_or_default();
-        let runtime_evidence_count = self
-            .runtime_evidence_count
-            .try_read()
-            .map(|count| *count)
-            .unwrap_or_default();
-
+        let snapshot = self.stores.snapshot();
         formatter
             .debug_struct("WardenVariantServiceState")
-            .field("equivalence_count", &equivalence_count)
-            .field("catalog_count", &catalog_count)
-            .field("bundle_count", &bundle_count)
-            .field("bundle_reference_count", &bundle_reference_count)
-            .field("unlock_material_count", &unlock_material_count)
-            .field("runtime_evidence_count", &runtime_evidence_count)
+            .field("store_durability", &self.stores.durability())
+            .field("equivalence_count", &snapshot.equivalence_count)
+            .field("catalog_count", &snapshot.catalog_count)
+            .field("bundle_count", &snapshot.bundle_count)
+            .field("bundle_reference_count", &snapshot.bundle_reference_count)
+            .field("unlock_material_count", &snapshot.unlock_material_count)
+            .field("runtime_evidence_count", &snapshot.runtime_evidence_count)
             .finish()
     }
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
-struct EquivalenceKey {
-    package_digest: [u8; 32],
-    function_id: u128,
-    function_descriptor_digest: [u8; 32],
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
-struct BundleKey {
-    package_digest: [u8; 32],
-    strategy_digest: [u8; 32],
-}
-
-#[derive(Debug, Clone)]
-struct StoredEquivalenceCertification {
-    function_contract_digest: [u8; 32],
-    equivalence_digest: [u8; 32],
-    fuzz_seed_summary_digest: Option<[u8; 32]>,
-}
-
-#[derive(Debug, Clone)]
-struct StoredVariantCatalog {
-    package_digest: [u8; 32],
-    runtime_binary_digest: [u8; 32],
-    vm_abi_version: u32,
-    catalog_digest: [u8; 32],
-    ticket_signature_domain_digest: Option<[u8; 32]>,
-    handler_island_plan_digest_prefix: String,
-    selected_code_variant: StoredCodeVariantEntry,
-    selected_selection_digest_prefix: String,
-    selected_backend_policy_epoch: u64,
-    entries: BTreeMap<CodeVariantKey, StoredCodeVariantEntry>,
-}
-
-#[derive(Debug, Clone)]
-struct StoredVmProgramBundle {
-    signed_package_metadata: Value,
-    sealed_vm_program_bundle: Value,
-    diagnostics: WardenBundleDiagnostics,
-}
-
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
-struct CodeVariantKey {
-    function_id: u128,
-    variant_id: u16,
-}
-
-#[derive(Debug, Clone)]
-struct StoredCodeVariantEntry {
-    variant_id: u16,
-    family: WardenServerSelectedVariantFamily,
-    function_id: ProtectedFunctionId,
-    coverage: WardenProtectionCoverage,
-    function_contract_digest: Option<[u8; 32]>,
-    sealed_program_digest: [u8; 32],
-    handler_island_digest: [u8; 32],
-    inflation_digest: [u8; 32],
-    opcode_numbering_digest: [u8; 32],
-    register_remap_digest: [u8; 32],
-    block_layout_digest: [u8; 32],
-    superinstruction_strategy_digest: [u8; 32],
-    unlock_class: WardenVmProgramUnlockClass,
-    profile: WardenCodeVariantProfile,
-    revocation_epoch: u64,
-    strategy_digest: [u8; 32],
-    sealed_bundle_ref: Option<String>,
-    revoked: bool,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -521,6 +456,65 @@ impl WardenVmRunGateOwned {
     }
 }
 
+fn runtime_binding_from_ticket(
+    ticket: &fun_warden_core::DeviceVariantRunTicket,
+) -> Result<WardenVmProgramRuntimeBinding, BackendError> {
+    Ok(WardenVmProgramRuntimeBinding {
+        schema_version: WARDEN_VM_PROGRAM_RUNTIME_BINDING_SCHEMA_VERSION,
+        runtime_generation_id: WardenRuntimeGenerationId::new(ticket.package_version_epoch)
+            .ok_or_else(|| {
+                BackendError::bad_request(
+                    "warden_runtime_generation_invalid",
+                    "Warden runtime generation is invalid.",
+                )
+            })?,
+        route_epoch: ticket.variant_epoch,
+        token_generation_epoch: ticket.signing_key_epoch,
+        hardware_revocation_epoch: ticket.revocation_epoch,
+        package_digest: ticket.package_digest,
+        runtime_binary_digest: ticket.runtime_binary_digest,
+        variant_strategy_digest: ticket.variant_strategy_digest,
+    })
+}
+
+fn ensure_unlock_runtime_binding_current(
+    config: &crate::config::WardenRouteVariantConfig,
+    runtime_binding: &WardenVmProgramRuntimeBinding,
+) -> Result<(), BackendError> {
+    let revocations = &config.emergency_revocations;
+    if runtime_binding.route_epoch < revocations.min_release_epoch
+        || (!config.allow_previous_code_variants_for_rollback
+            && runtime_binding.route_epoch != config.release_epoch)
+    {
+        return Err(BackendError::forbidden(
+            "warden_route_epoch_stale",
+            "Warden route epoch is stale.",
+        ));
+    }
+    if runtime_binding.runtime_generation_id.get() < revocations.min_release_epoch
+        || (!config.allow_previous_code_variants_for_rollback
+            && runtime_binding.runtime_generation_id.get() != config.release_epoch)
+    {
+        return Err(BackendError::forbidden(
+            "warden_runtime_generation_stale",
+            "Warden runtime generation is stale.",
+        ));
+    }
+    if runtime_binding.token_generation_epoch < revocations.min_token_generation_epoch {
+        return Err(BackendError::forbidden(
+            "warden_token_generation_stale",
+            "Warden token generation is stale.",
+        ));
+    }
+    if runtime_binding.hardware_revocation_epoch < revocations.min_hardware_revocation_epoch {
+        return Err(BackendError::forbidden(
+            "warden_hardware_revocation_epoch_stale",
+            "Warden hardware revocation epoch is stale.",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Serialize)]
 struct WardenVmProgramUnlockResponse {
     schema_version: u32,
@@ -626,14 +620,6 @@ struct WardenBundleResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct WardenBundleDiagnostics {
-    package_digest_prefix: String,
-    strategy_digest_prefix: String,
-    sealed_bundle_present: bool,
-    plaintext_bytecode_present: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
 struct WardenVariantServiceDiagnostic {
     schema_version: u32,
     status: &'static str,
@@ -643,7 +629,7 @@ struct WardenVariantServiceDiagnostic {
 }
 
 impl StoredCodeVariantEntry {
-    fn key(&self) -> CodeVariantKey {
+    pub(crate) fn key(&self) -> CodeVariantKey {
         CodeVariantKey {
             function_id: self.function_id.get(),
             variant_id: self.variant_id,
@@ -1533,6 +1519,8 @@ async fn issue_vm_program_unlock_inner(
         state,
         body.selected_code_variant.selected_by_backend_policy_epoch,
     )?;
+    let runtime_binding = runtime_binding_from_ticket(&body.run_gate.ticket)?;
+    ensure_unlock_runtime_binding_current(&state.config.warden_route_variants, &runtime_binding)?;
     ensure_account_codegen_strategy_digest(&codegen_plan, strategy_digest)?;
     ensure_selected_variant_uses_account_bundle_ref(
         &body.selected_code_variant,
@@ -1587,6 +1575,7 @@ async fn issue_vm_program_unlock_inner(
         WardenVmProgramUnlockMaterialRequest {
             run_gate: body.run_gate.as_input(),
             hardware_run_proof: &body.hardware_run_proof,
+            runtime_binding,
             sealed_vm_program_digest,
             program_key_commitment_digest,
             function_id: body.function_id,
@@ -1630,7 +1619,22 @@ async fn issue_vm_program_unlock_inner(
 
 impl WardenVariantServiceState {
     async fn store_catalog(&self, strategy_digest: [u8; 32], catalog: StoredVariantCatalog) {
-        self.catalogs.write().await.insert(strategy_digest, catalog);
+        self.stores.store_catalog(strategy_digest, catalog).await;
+    }
+
+    async fn load_catalog(
+        &self,
+        strategy_digest: [u8; 32],
+    ) -> Result<StoredVariantCatalog, BackendError> {
+        self.stores
+            .load_catalog(strategy_digest)
+            .await
+            .ok_or_else(|| {
+                BackendError::forbidden(
+                    "warden_variant_strategy_unknown",
+                    "Variant strategy is not in a signed backend catalog.",
+                )
+            })
     }
 
     async fn ensure_catalog_known(
@@ -1640,13 +1644,7 @@ impl WardenVariantServiceState {
         runtime_binary_digest: [u8; 32],
         vm_abi_version: u32,
     ) -> Result<(), BackendError> {
-        let catalogs = self.catalogs.read().await;
-        let Some(catalog) = catalogs.get(&strategy_digest) else {
-            return Err(BackendError::forbidden(
-                "warden_variant_strategy_unknown",
-                "Variant strategy is not in a signed backend catalog.",
-            ));
-        };
+        let catalog = self.load_catalog(strategy_digest).await?;
         if catalog.package_digest != package_digest
             || catalog.runtime_binary_digest != runtime_binary_digest
             || catalog.vm_abi_version != vm_abi_version
@@ -1666,13 +1664,7 @@ impl WardenVariantServiceState {
         strategy_digest: [u8; 32],
         minimum_allowed_revocation_epoch: u64,
     ) -> Result<(), BackendError> {
-        let catalogs = self.catalogs.read().await;
-        let Some(catalog) = catalogs.get(&strategy_digest) else {
-            return Err(BackendError::forbidden(
-                "warden_variant_strategy_unknown",
-                "Variant strategy is not in a signed backend catalog.",
-            ));
-        };
+        let catalog = self.load_catalog(strategy_digest).await?;
         if catalog.selected_code_variant.revoked
             || catalog.selected_code_variant.revocation_epoch < minimum_allowed_revocation_epoch
         {
@@ -1689,13 +1681,7 @@ impl WardenVariantServiceState {
         strategy_digest: [u8; 32],
         selected: &WardenServerSelectedCodeVariant,
     ) -> Result<(), BackendError> {
-        let catalogs = self.catalogs.read().await;
-        let Some(catalog) = catalogs.get(&strategy_digest) else {
-            return Err(BackendError::forbidden(
-                "warden_variant_strategy_unknown",
-                "Variant strategy is not in a signed backend catalog.",
-            ));
-        };
+        let catalog = self.load_catalog(strategy_digest).await?;
         if catalog.selected_backend_policy_epoch != selected.selected_by_backend_policy_epoch
             || catalog.selected_selection_digest_prefix != selected.selection_digest_prefix
             || !catalog
@@ -1738,13 +1724,7 @@ impl WardenVariantServiceState {
         sealed_program_digest: [u8; 32],
         unlock_class: WardenVmProgramUnlockClass,
     ) -> Result<StoredCodeVariantEntry, BackendError> {
-        let catalogs = self.catalogs.read().await;
-        let Some(catalog) = catalogs.get(&strategy_digest) else {
-            return Err(BackendError::forbidden(
-                "warden_variant_strategy_unknown",
-                "Variant strategy is not in a signed backend catalog.",
-            ));
-        };
+        let catalog = self.load_catalog(strategy_digest).await?;
         let Some(entry) = catalog.entries.get(&CodeVariantKey {
             function_id: function_id.get(),
             variant_id,
@@ -1782,27 +1762,9 @@ impl WardenVariantServiceState {
         function_id: ProtectedFunctionId,
         variant_id: u16,
     ) -> Result<(), BackendError> {
-        let mut catalogs = self.catalogs.write().await;
-        let Some(catalog) = catalogs.get_mut(&strategy_digest) else {
-            return Err(BackendError::forbidden(
-                "warden_variant_strategy_unknown",
-                "Variant strategy is not in a signed backend catalog.",
-            ));
-        };
-        let Some(entry) = catalog.entries.get_mut(&CodeVariantKey {
-            function_id: function_id.get(),
-            variant_id,
-        }) else {
-            return Err(BackendError::forbidden(
-                "warden_code_variant_unknown",
-                "Warden code variant is not in the signed backend catalog.",
-            ));
-        };
-        entry.revoked = true;
-        if catalog.selected_code_variant.key() == entry.key() {
-            catalog.selected_code_variant.revoked = true;
-        }
-        Ok(())
+        self.stores
+            .revoke_code_variant(strategy_digest, function_id, variant_id)
+            .await
     }
 
     async fn store_ticket(
@@ -1810,10 +1772,12 @@ impl WardenVariantServiceState {
         strategy_digest: [u8; 32],
         ticket: &fun_warden_core::DeviceVariantRunTicket,
     ) {
-        if let Some(catalog) = self.catalogs.write().await.get_mut(&strategy_digest) {
-            catalog.ticket_signature_domain_digest =
-                Some(ticket.ticket_signature_domain_digest.as_bytes());
-        }
+        self.stores
+            .store_ticket_signature_domain(
+                strategy_digest,
+                ticket.ticket_signature_domain_digest.as_bytes(),
+            )
+            .await;
     }
 
     async fn store_bundle(
@@ -1825,6 +1789,14 @@ impl WardenVariantServiceState {
         sealed_vm_program_bundle: Value,
     ) -> Result<(), BackendError> {
         validate_public_reference(&sealed_bundle_ref)?;
+        let plaintext_bytecode_present =
+            json_contains_key(&sealed_vm_program_bundle, "plaintext_bytecode");
+        if plaintext_bytecode_present {
+            return Err(BackendError::bad_request(
+                "warden_plaintext_bytecode_forbidden",
+                "Sealed VM bundle response cannot include plaintext bytecode.",
+            ));
+        }
         if json_contains_forbidden_field(&signed_package_metadata)
             || json_contains_forbidden_field(&sealed_vm_program_bundle)
         {
@@ -1837,42 +1809,23 @@ impl WardenVariantServiceState {
             package_digest_prefix: digest_prefix(&package_digest),
             strategy_digest_prefix: digest_prefix(&strategy_digest),
             sealed_bundle_present: true,
-            plaintext_bytecode_present: json_contains_key(
-                &sealed_vm_program_bundle,
-                "plaintext_bytecode",
-            ),
+            plaintext_bytecode_present,
         };
-        if diagnostics.plaintext_bytecode_present {
-            return Err(BackendError::bad_request(
-                "warden_plaintext_bytecode_forbidden",
-                "Sealed VM bundle response cannot include plaintext bytecode.",
-            ));
-        }
         let key = BundleKey {
             package_digest,
             strategy_digest,
         };
-        {
-            let mut refs = self.bundle_refs.write().await;
-            if let Some(existing) = refs.get(&sealed_bundle_ref)
-                && existing != &key
-            {
-                return Err(BackendError::forbidden(
-                    "warden_bundle_reference_collision",
-                    "Warden sealed bundle reference is already bound to another strategy.",
-                ));
-            }
-            refs.insert(sealed_bundle_ref, key);
-        }
-        self.bundles.write().await.insert(
-            key,
-            StoredVmProgramBundle {
-                signed_package_metadata,
-                sealed_vm_program_bundle,
-                diagnostics,
-            },
-        );
-        Ok(())
+        self.stores
+            .store_bundle(
+                sealed_bundle_ref,
+                key,
+                StoredVmProgramBundle {
+                    signed_package_metadata,
+                    sealed_vm_program_bundle,
+                    diagnostics,
+                },
+            )
+            .await
     }
 
     async fn load_bundle_by_ref(
@@ -1880,25 +1833,12 @@ impl WardenVariantServiceState {
         sealed_bundle_ref: &str,
     ) -> Result<WardenBundleResponse, BackendError> {
         validate_public_reference(sealed_bundle_ref)?;
-        let refs = self.bundle_refs.read().await;
-        let Some(key) = refs.get(sealed_bundle_ref).copied() else {
-            return Err(BackendError::bad_request(
-                "warden_bundle_not_found",
-                "Sealed VM program bundle was not found.",
-            ));
-        };
-        let bundles = self.bundles.read().await;
-        let Some(bundle) = bundles.get(&key) else {
-            return Err(BackendError::bad_request(
-                "warden_bundle_not_found",
-                "Sealed VM program bundle was not found.",
-            ));
-        };
+        let bundle = self.stores.load_bundle_by_ref(sealed_bundle_ref).await?;
         Ok(WardenBundleResponse {
             schema_version: 1,
-            sealed_vm_program_bundle: bundle.sealed_vm_program_bundle.clone(),
-            signed_package_metadata: bundle.signed_package_metadata.clone(),
-            redacted_bundle_diagnostics: bundle.diagnostics.clone(),
+            sealed_vm_program_bundle: bundle.sealed_vm_program_bundle,
+            signed_package_metadata: bundle.signed_package_metadata,
+            redacted_bundle_diagnostics: bundle.diagnostics,
         })
     }
 
@@ -1907,7 +1847,7 @@ impl WardenVariantServiceState {
         handle: String,
         material: WardenIssuedVmProgramUnlockMaterial,
     ) {
-        self.unlock_material.write().await.insert(handle, material);
+        self.stores.store_unlock_material(handle, material).await;
     }
 
     async fn store_equivalence_report(
@@ -1933,18 +1873,20 @@ impl WardenVariantServiceState {
             && report.fuzz_cases > 0
             && report.failure_class.is_none();
         if certified {
-            self.equivalence.write().await.insert(
-                EquivalenceKey {
-                    package_digest,
-                    function_id: report.function_id.get(),
-                    function_descriptor_digest,
-                },
-                StoredEquivalenceCertification {
-                    function_contract_digest,
-                    equivalence_digest,
-                    fuzz_seed_summary_digest,
-                },
-            );
+            self.stores
+                .store_equivalence_certification(
+                    EquivalenceKey {
+                        package_digest,
+                        function_id: report.function_id.get(),
+                        function_descriptor_digest,
+                    },
+                    StoredEquivalenceCertification {
+                        function_contract_digest,
+                        equivalence_digest,
+                        fuzz_seed_summary_digest,
+                    },
+                )
+                .await;
         }
         Ok(WardenEquivalenceReportResponse {
             schema_version: 1,
@@ -1961,12 +1903,15 @@ impl WardenVariantServiceState {
         function_id: ProtectedFunctionId,
         function_descriptor_digest: [u8; 32],
     ) -> Result<(), BackendError> {
-        let equivalence = self.equivalence.read().await;
-        let Some(certification) = equivalence.get(&EquivalenceKey {
-            package_digest,
-            function_id: function_id.get(),
-            function_descriptor_digest,
-        }) else {
+        let Some(certification) = self
+            .stores
+            .load_equivalence_certification(EquivalenceKey {
+                package_digest,
+                function_id: function_id.get(),
+                function_descriptor_digest,
+            })
+            .await
+        else {
             return Err(BackendError::forbidden(
                 "warden_equivalence_missing",
                 "Protected function equivalence certification is required.",
@@ -2004,12 +1949,14 @@ impl WardenVariantServiceState {
                 "Runtime evidence contains forbidden raw fields.",
             ));
         }
-        let mut count = self.runtime_evidence_count.write().await;
-        *count = count.saturating_add(1);
+        let stored_event_count = self
+            .stores
+            .record_runtime_evidence(package_digest, runtime_binary_digest)
+            .await;
         Ok(WardenRuntimeEvidenceResponse {
             schema_version: 1,
             accepted: true,
-            stored_event_count: *count,
+            stored_event_count,
             redacted_diagnostics: WardenVariantServiceDiagnostic {
                 schema_version: 1,
                 status: "accepted",
@@ -2463,32 +2410,36 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CodeVariantKey, StoredCodeVariantEntry, StoredVariantCatalog,
         WARDEN_HARDWARE_PROOF_MAX_AGE_MS, WardenCodeVariantProfile,
         WardenCodeVariantSelectionInput, WardenPlatformCapabilityClass,
         WardenServerRunSecretShareHandle, WardenServerSelectedCodeVariant,
         WardenServerSelectedVariantFamily, WardenVariantServiceState,
         account_derived_sealed_bundle_ref, ensure_account_codegen_strategy_digest,
         ensure_hardware_proof_fresh, ensure_selected_variant_uses_account_bundle_ref,
-        ensure_unlock_material_ttl_fits_ticket, json_contains_forbidden_field,
-        validate_code_variant_coverage, variant_backend_policy_requires_update,
-        variant_build_requires_update, variant_coverage_allowed_for_selection,
-        variant_family_allowed_by_authority, variant_family_allowed_by_platform,
-        variant_package_runtime_requires_update, variant_selection_score,
+        ensure_unlock_material_ttl_fits_ticket, ensure_unlock_runtime_binding_current,
+        json_contains_forbidden_field, validate_code_variant_coverage,
+        variant_backend_policy_requires_update, variant_build_requires_update,
+        variant_coverage_allowed_for_selection, variant_family_allowed_by_authority,
+        variant_family_allowed_by_platform, variant_package_runtime_requires_update,
+        variant_selection_score,
     };
     use fun_warden_core::{
         AccountPolicyScopeDigest, ChallengeNonceDigest, DeviceSubjectConfidenceClass,
         DeviceVariantAotArtifactDigests, DeviceVariantExecutionModes, DeviceVariantStrategyDigest,
         PairwiseDeviceSubjectDigest, PolicyDecision, ProtectedFunctionId, ProtectedPackageId,
-        WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION, WardenAccountCodegenVariantPlan,
-        WardenAccountVariantInput, WardenDateBucket, WardenDateBucketKind,
-        WardenProtectionCoverage, WardenProtectionCoverageRequirement, WardenRuntimeBinaryDigest,
-        WardenVariantPurpose, WardenVmProgramUnlockClass, derive_account_variant_root,
+        WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION, WARDEN_VM_PROGRAM_RUNTIME_BINDING_SCHEMA_VERSION,
+        WardenAccountCodegenVariantPlan, WardenAccountVariantInput, WardenDateBucket,
+        WardenDateBucketKind, WardenProtectionCoverage, WardenProtectionCoverageRequirement,
+        WardenRuntimeBinaryDigest, WardenRuntimeGenerationId, WardenVariantPurpose,
+        WardenVmProgramRuntimeBinding, WardenVmProgramUnlockClass, derive_account_variant_root,
         derive_warden_account_codegen_variant_plan,
     };
     use fun_warden_vm::{WARDEN_VM_PROGRAM_GATE_SCHEMA_VERSION, WardenHardwareRunProof};
 
-    use crate::config::WardenRouteVariantConfig;
+    use crate::{
+        config::{WardenRouteEmergencyRevocations, WardenRouteVariantConfig},
+        warden::stores::{CodeVariantKey, StoredCodeVariantEntry, StoredVariantCatalog},
+    };
 
     fn stored_entry(
         function_id: ProtectedFunctionId,
@@ -2591,6 +2542,23 @@ mod tests {
             .expect("codegen plan")
     }
 
+    fn unlock_runtime_binding_for_config(
+        config: &WardenRouteVariantConfig,
+    ) -> WardenVmProgramRuntimeBinding {
+        WardenVmProgramRuntimeBinding {
+            schema_version: WARDEN_VM_PROGRAM_RUNTIME_BINDING_SCHEMA_VERSION,
+            runtime_generation_id: WardenRuntimeGenerationId::new(config.release_epoch)
+                .expect("release epoch is a runtime generation"),
+            route_epoch: config.release_epoch,
+            token_generation_epoch: 51,
+            hardware_revocation_epoch: 61,
+            package_digest: ProtectedPackageId::new(config.package_digest).expect("package"),
+            runtime_binary_digest: WardenRuntimeBinaryDigest::new(config.runtime_binary_digest)
+                .expect("runtime"),
+            variant_strategy_digest: DeviceVariantStrategyDigest::new([71; 32]).expect("strategy"),
+        }
+    }
+
     async fn store_catalog_with_entries(
         service: &WardenVariantServiceState,
         strategy_digest: [u8; 32],
@@ -2642,7 +2610,7 @@ mod tests {
     }
 
     #[test]
-    fn server_share_handle_debug_redacts_handle_material() {
+    fn backend_logs_redact_unlock_material() {
         let handle = WardenServerRunSecretShareHandle {
             transport: "backend_held_short_lived",
             handle: "unlock-share-secret-handle".to_owned(),
@@ -2653,6 +2621,70 @@ mod tests {
 
         assert!(debug.contains("backend_held_short_lived"));
         assert!(!debug.contains("unlock-share-secret-handle"));
+    }
+
+    #[test]
+    fn backend_refuses_unlock_on_old_route_epoch() {
+        let config = WardenRouteVariantConfig::test_default();
+        let mut runtime_binding = unlock_runtime_binding_for_config(&config);
+        runtime_binding.route_epoch = runtime_binding.route_epoch.saturating_sub(1);
+
+        let error = ensure_unlock_runtime_binding_current(&config, &runtime_binding)
+            .expect_err("old route epoch must reject");
+
+        assert_eq!(error.code(), "warden_route_epoch_stale");
+    }
+
+    #[test]
+    fn backend_refuses_unlock_on_old_runtime_generation() {
+        let config = WardenRouteVariantConfig::test_default();
+        let mut runtime_binding = unlock_runtime_binding_for_config(&config);
+        runtime_binding.runtime_generation_id =
+            WardenRuntimeGenerationId::new(config.release_epoch.saturating_sub(1))
+                .expect("old runtime generation");
+
+        let error = ensure_unlock_runtime_binding_current(&config, &runtime_binding)
+            .expect_err("old runtime generation must reject");
+
+        assert_eq!(error.code(), "warden_runtime_generation_stale");
+    }
+
+    #[test]
+    fn backend_refuses_unlock_on_token_generation_change() {
+        let mut config = WardenRouteVariantConfig::test_default();
+        let runtime_binding = unlock_runtime_binding_for_config(&config);
+        config.emergency_revocations = WardenRouteEmergencyRevocations::new(
+            0,
+            0,
+            runtime_binding.token_generation_epoch + 1,
+            0,
+            Vec::new(),
+        )
+        .expect("revocation config");
+
+        let error = ensure_unlock_runtime_binding_current(&config, &runtime_binding)
+            .expect_err("old token generation must reject");
+
+        assert_eq!(error.code(), "warden_token_generation_stale");
+    }
+
+    #[test]
+    fn backend_refuses_unlock_on_hardware_revocation_epoch_change() {
+        let mut config = WardenRouteVariantConfig::test_default();
+        let runtime_binding = unlock_runtime_binding_for_config(&config);
+        config.emergency_revocations = WardenRouteEmergencyRevocations::new(
+            0,
+            0,
+            0,
+            runtime_binding.hardware_revocation_epoch + 1,
+            Vec::new(),
+        )
+        .expect("revocation config");
+
+        let error = ensure_unlock_runtime_binding_current(&config, &runtime_binding)
+            .expect_err("old hardware revocation epoch must reject");
+
+        assert_eq!(error.code(), "warden_hardware_revocation_epoch_stale");
     }
 
     #[test]
@@ -2813,6 +2845,23 @@ mod tests {
             .await
             .expect_err("another account ref must not resolve");
         assert_eq!(error.code(), "warden_bundle_not_found");
+    }
+
+    #[tokio::test]
+    async fn backend_never_returns_plaintext_vm_bytecode() {
+        let service = WardenVariantServiceState::default();
+        let error = service
+            .store_bundle(
+                [1; 32],
+                [2; 32],
+                "warden-bundles/package/plaintext".to_owned(),
+                json!({"schema_version": 1, "signed": true}),
+                json!({"schema_version": 1, "plaintext_bytecode": "00"}),
+            )
+            .await
+            .expect_err("plaintext bytecode must not enter the bundle store");
+
+        assert_eq!(error.code(), "warden_plaintext_bytecode_forbidden");
     }
 
     #[tokio::test]

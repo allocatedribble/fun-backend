@@ -1,12 +1,23 @@
 pub mod admin;
+pub(crate) mod admin_revocation;
 pub mod artifacts;
 pub mod attest;
 pub mod audit;
+pub(crate) mod body_codec;
 pub mod challenge;
 pub mod device_subjects;
+pub(crate) mod equivalence_report;
 pub mod policy;
 pub mod repository;
+pub(crate) mod route_manifest;
+pub(crate) mod route_verify;
+pub(crate) mod runtime_evidence;
+pub(crate) mod stores;
+pub(crate) mod variant_catalog;
 pub mod variant_service;
+pub(crate) mod variant_ticket;
+pub(crate) mod vm_program_bundle;
+pub(crate) mod vm_program_unlock;
 
 use crate::error::BackendError;
 

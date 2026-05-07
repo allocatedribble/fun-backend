@@ -1,0 +1,1 @@
+//! Warden administrative revocation boundary.
