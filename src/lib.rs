@@ -29,10 +29,16 @@ mod validation;
 mod warden;
 mod wire_api;
 
+pub use observability::{
+    TELEMETRY_BUDGET_CLASS as BACKEND_TELEMETRY_BUDGET_CLASS,
+    TELEMETRY_RETENTION_CLASS as BACKEND_TELEMETRY_RETENTION_CLASS,
+};
+
 use std::sync::Arc;
 
+use fun_data::telemetry::{ProjectTelemetryFunnelConfig, approved_tracing_bridge};
 use salvo::{affix_state, http::request::SecureMaxSize, prelude::*};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{
     config::{Config, RequestBodyLimits},
@@ -42,11 +48,7 @@ use crate::{
 
 pub async fn serve() -> Result<(), error::BackendError> {
     let _ = dotenvy::dotenv();
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .with_target(true)
-        .compact()
-        .init();
+    install_tracing();
 
     let config = Arc::new(Config::from_env()?);
     let pool = db::connect(&config).await?;
@@ -63,6 +65,16 @@ pub async fn serve() -> Result<(), error::BackendError> {
     let acceptor = TcpListener::new(config.bind_addr).bind().await;
     Server::new(acceptor).serve(router).await;
     Ok(())
+}
+
+fn install_tracing() {
+    let (_funnel, telemetry_layer) =
+        approved_tracing_bridge(ProjectTelemetryFunnelConfig::release(0));
+    tracing_subscriber::registry()
+        .with(EnvFilter::from_default_env())
+        .with(tracing_subscriber::fmt::layer().with_target(true).compact())
+        .with(telemetry_layer)
+        .init();
 }
 
 fn router(state: Arc<AppState>) -> Router {
@@ -133,6 +145,18 @@ fn api_router(
                 .get(observer_bridge::get_raw_artifact),
         )
         .push(
+            Router::with_path(path(WireApiRoute::AdminObserverTelemetryBundles))
+                .post(observer_bridge::ingest_telemetry_bundle),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverTelemetryBundleDetail))
+                .get(observer_bridge::read_telemetry_bundle),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverTelemetryBundleRaw))
+                .get(observer_bridge::download_telemetry_bundle),
+        )
+        .push(
             Router::with_path(path(WireApiRoute::AdminObserverReportsCollection))
                 .get(observer_bridge::list_reports),
         )
@@ -149,12 +173,20 @@ fn api_router(
                 .get(observer_bridge::list_benchmark_runs),
         )
         .push(
+            Router::with_path(path(WireApiRoute::AdminObserverBenchmarkBundles))
+                .post(observer_bridge::ingest_benchmark_bundle),
+        )
+        .push(
             Router::with_path(path(WireApiRoute::AdminObserverBenchmarkRunDetail))
                 .get(observer_bridge::get_benchmark_run),
         )
         .push(
             Router::with_path(path(WireApiRoute::AdminObserverBenchmarkCompare))
                 .get(observer_bridge::compare_benchmarks),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverDiagnosticBundles))
+                .post(observer_bridge::ingest_diagnostic_bundle),
         )
         .push(
             Router::with_path(path(WireApiRoute::AdminObserverDx12Parity))
@@ -175,6 +207,10 @@ fn api_router(
         .push(
             Router::with_path(path(WireApiRoute::AdminObserverDatasetTable))
                 .get(observer_bridge::dataset_table),
+        )
+        .push(
+            Router::with_path(path(WireApiRoute::AdminObserverWardenWorkflowBundles))
+                .post(observer_bridge::ingest_warden_workflow_bundle),
         )
         .push(
             Router::with_path(path(WireApiRoute::AdminUserRoleGrant))

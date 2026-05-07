@@ -29,11 +29,17 @@ metadata and release epoch in the deployment secret/release record:
 `FUN_BACKEND_WARDEN_BODY_SHAPE_SET_EPOCH`,
 `FUN_BACKEND_WARDEN_BACKEND_ROUTE_POLICY_EPOCH`,
 `FUN_BACKEND_WARDEN_ROUTE_PACKAGE_DIGEST_BASE64`, and
-`FUN_BACKEND_WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_BASE64`. The hosted frontend
-must not bundle Warden variant IDs, the Warden variant catalog, or concrete
-Warden variant paths; it loads the actor's compact route manifest only after
-authenticated capability discovery and derives request paths, Warden query
-names, Warden header names, and cookie-style route binding material locally.
+`FUN_BACKEND_WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_BASE64`. Route-manifest signing
+uses `FUN_BACKEND_WARDEN_ROUTE_MANIFEST_SIGNING_KEY_BASE64` and
+`FUN_BACKEND_WARDEN_ROUTE_MANIFEST_SIGNING_KEY_ID`; publish the matching
+Ed25519 public key to the hosted client as
+`VITE_FUN_WARDEN_ROUTE_MANIFEST_PUBLIC_KEY_HEX`. The hosted frontend must not
+bundle Warden variant IDs, the Warden variant catalog, concrete Warden variant
+paths, or handwritten Warden crypto derivation; it loads the actor's signed
+compact route manifest only after authenticated capability discovery, verifies
+the Ed25519 signature, and calls the Rust/Wasm derive module for request paths,
+Warden query names, Warden header names, body variants, and cookie-style route
+binding material.
 Route binding values are nonce/body/codec/family/date/release commitments and
 request-counter proofs only; do not treat them as bearer credentials or paste
 them into incident notes. High-risk variant-ticket and VM-program routes carry
@@ -146,7 +152,7 @@ the new active key are loaded at the same time.
 5. Deploy and confirm the opaque ready health route returns `ready`.
 6. Run a dry-run against production:
 
-```powershell
+```text
 cargo run --bin rotate-data-keys -- --all-old --to active --dry-run --operator secops --job-id data-key-YYYYMMDD
 ```
 
@@ -156,7 +162,7 @@ Resolve failures before mutating rows.
 
 7. Rotate rows in bounded batches:
 
-```powershell
+```text
 cargo run --bin rotate-data-keys -- --all-old --to active --batch-size 500 --operator secops --job-id data-key-YYYYMMDD
 ```
 
@@ -284,7 +290,7 @@ and writes Warden audit rows. Use `reason_code` values from the allowlist:
 
 Permanent privacy deletion/anonymization uses the maintenance command:
 
-```powershell
+```text
 cargo run --bin privacy-maintenance -- delete-account --subject-id <subject_uuid> --confirm-subject-id <subject_uuid> --actor-account-id <actor_account_uuid>
 ```
 

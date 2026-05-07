@@ -30,8 +30,13 @@ authenticated bootstrap route that currently requires the `developer` account
 role and installs the actor's compact route manifest in memory. The manifest
 contains endpoint shape IDs, codec/body/header shape IDs, validity windows, and
 a route-family digest; it does not list concrete Warden paths or a shared route
-catalog. The client derives the concrete path, Warden query-prefix names,
-Warden header names, and cookie-style route binding material for each request.
+catalog. The route manifest is delivered as a `WardenSignedRouteManifest` and
+the client verifies its Ed25519 signature over canonical Rust bytes against the
+build-pinned route-manifest public key before protected Warden access. The
+hosted TypeScript code does not implement route/body cryptographic derivation;
+it loads the Rust/Wasm derive module on demand and asks that module to derive
+the concrete path, Warden query-prefix names, Warden header names, body
+variants, and cookie-style route binding material for each request.
 The derived query prefix carries route nonce, body shape, codec, route-family,
 date-bucket, and request-counter proof values. Derived headers carry route
 epoch, release, body digest, replay nonce, and codec commitments. Cookie-style
@@ -124,15 +129,15 @@ must fetch a new manifest after update or re-authentication.
 
 Protected Warden POST bodies are also manifest-derived. The manifest includes a
 per-endpoint body-shape plan with account/date/release/endpoint-specific field
-name seeds, fragment wrapper families, proof slot placement, and descriptor
-commitments. JSON clients encode the logical request into an opaque envelope;
-the backend decodes that envelope to canonical logical JSON, verifies the
-canonical request digest, checks release epoch, endpoint, codec, and body-shape
-digest, then installs only the canonical payload for the existing handler. The
-core also exposes MessagePack and stable protobuf envelope canonicalizers that
-produce the same logical request digest; dynamic protobuf descriptor metadata is
-signed into the route manifest and expires with the date bucket and release
-epoch.
+name seeds, fragment wrapper families, proof slot placement, codec choice, and
+descriptor commitments. Clients encode the logical request with the advertised
+JSON, MessagePack, or stable protobuf envelope codec; the backend preserves the
+raw transport bytes, verifies the raw transport digest, decodes to canonical
+logical JSON, checks release epoch, endpoint, codec, and body-shape digest, then
+installs only the canonical payload for the existing handler. All advertised
+codecs produce the same canonical logical request digest. Dynamic protobuf
+descriptor metadata is signed into the route manifest and expires with the date
+bucket and release epoch.
 
 After dynamic route validation, the backend stores a
 `WardenAccountRoutedRequestEnvelope` on the request extension chain. It carries

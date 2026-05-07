@@ -40,6 +40,10 @@ const MAX_ARTIFACT_BYTES_ENV: &str = "FUN_BACKEND_MAX_ARTIFACT_BYTES";
 const OBSERVER_STORAGE_ROOT_ENV: &str = "FUN_BACKEND_OBSERVER_STORAGE_ROOT";
 const ENABLE_READABLE_API_ROUTES_ENV: &str = "FUN_BACKEND_ENABLE_READABLE_API_ROUTES";
 const WARDEN_VARIANT_SEED_ENV: &str = "FUN_BACKEND_WARDEN_VARIANT_SEED_BASE64";
+const WARDEN_ROUTE_MANIFEST_SIGNING_KEY_ENV: &str =
+    "FUN_BACKEND_WARDEN_ROUTE_MANIFEST_SIGNING_KEY_BASE64";
+const WARDEN_ROUTE_MANIFEST_SIGNING_KEY_ID_ENV: &str =
+    "FUN_BACKEND_WARDEN_ROUTE_MANIFEST_SIGNING_KEY_ID";
 const WARDEN_VARIANT_SEED_ID_ENV: &str = "FUN_BACKEND_WARDEN_VARIANT_SEED_ID";
 const WARDEN_VARIANT_SEED_VERSION_ENV: &str = "FUN_BACKEND_WARDEN_VARIANT_SEED_VERSION";
 const WARDEN_ROUTE_RELEASE_EPOCH_ENV: &str = "FUN_BACKEND_WARDEN_ROUTE_RELEASE_EPOCH";
@@ -131,6 +135,8 @@ impl WardenRouteEmergencyRevocations {
 #[derive(Clone, PartialEq, Eq)]
 pub struct WardenRouteVariantConfig {
     pub global_seed: [u8; KEY_BYTES],
+    pub manifest_signing_key: [u8; KEY_BYTES],
+    pub manifest_signing_key_id: u64,
     pub seed_id: u64,
     pub seed_version: u64,
     pub release_epoch: u64,
@@ -150,6 +156,8 @@ impl fmt::Debug for WardenRouteVariantConfig {
         formatter
             .debug_struct("WardenRouteVariantConfig")
             .field("global_seed", &"<redacted:32>")
+            .field("manifest_signing_key", &"<redacted:32>")
+            .field("manifest_signing_key_id", &self.manifest_signing_key_id)
             .field("seed_id", &self.seed_id)
             .field("seed_version", &self.seed_version)
             .field("release_epoch", &self.release_epoch)
@@ -185,6 +193,8 @@ impl WardenRouteVariantConfig {
     )]
     pub fn new(
         global_seed: [u8; KEY_BYTES],
+        manifest_signing_key: [u8; KEY_BYTES],
+        manifest_signing_key_id: u64,
         seed_id: u64,
         seed_version: u64,
         release_epoch: u64,
@@ -199,6 +209,10 @@ impl WardenRouteVariantConfig {
         emergency_revocations: WardenRouteEmergencyRevocations,
     ) -> Result<Self, BackendError> {
         validate_nonzero_u64(WARDEN_VARIANT_SEED_ID_ENV, seed_id)?;
+        validate_nonzero_u64(
+            WARDEN_ROUTE_MANIFEST_SIGNING_KEY_ID_ENV,
+            manifest_signing_key_id,
+        )?;
         validate_nonzero_u64(WARDEN_VARIANT_SEED_VERSION_ENV, seed_version)?;
         validate_nonzero_u64(WARDEN_ROUTE_RELEASE_EPOCH_ENV, release_epoch)?;
         validate_nonzero_u64(WARDEN_CODEC_SET_EPOCH_ENV, codec_set_epoch)?;
@@ -209,6 +223,7 @@ impl WardenRouteVariantConfig {
         )?;
         validate_client_build_id(&min_client_build_id)?;
         validate_nonzero_bytes(WARDEN_VARIANT_SEED_ENV, &global_seed)?;
+        validate_nonzero_bytes(WARDEN_ROUTE_MANIFEST_SIGNING_KEY_ENV, &manifest_signing_key)?;
         validate_nonzero_bytes(WARDEN_ROUTE_RELEASE_SALT_ENV, &release_salt_digest)?;
         validate_nonzero_bytes(WARDEN_ROUTE_PACKAGE_DIGEST_ENV, &package_digest)?;
         validate_nonzero_bytes(
@@ -227,6 +242,8 @@ impl WardenRouteVariantConfig {
         }
         Ok(Self {
             global_seed,
+            manifest_signing_key,
+            manifest_signing_key_id,
             seed_id,
             seed_version,
             release_epoch,
@@ -245,6 +262,8 @@ impl WardenRouteVariantConfig {
     pub fn test_default() -> Self {
         Self::new(
             *b"fun-warden-route-seed-dev-000001",
+            *b"fun-warden-route-sign-dev-000001",
+            1,
             1,
             1,
             2_026_050_501,
@@ -547,6 +566,8 @@ fn warden_route_variant_config_from_env() -> Result<WardenRouteVariantConfig, Ba
     let release_epoch = env_u64(WARDEN_ROUTE_RELEASE_EPOCH_ENV, 1)?;
     WardenRouteVariantConfig::new(
         decode_key(WARDEN_VARIANT_SEED_ENV)?,
+        decode_key(WARDEN_ROUTE_MANIFEST_SIGNING_KEY_ENV)?,
+        env_u64(WARDEN_ROUTE_MANIFEST_SIGNING_KEY_ID_ENV, 1)?,
         env_u64(WARDEN_VARIANT_SEED_ID_ENV, 1)?,
         env_u64(WARDEN_VARIANT_SEED_VERSION_ENV, 1)?,
         release_epoch,
@@ -1136,6 +1157,7 @@ mod tests {
             "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=",
             "ZnVuLXdhcmRlbi1yb290LWtleS1kZXYtMDAwMDAwMDE=",
             "ZnVuLXdhcmRlbi1yb3V0ZS1zZWVkLWRldi0wMDAwMDE=",
+            "ZnVuLXdhcmRlbi1yb3V0ZS1zaWduLWRldi0wMDAwMDE=",
             "ZnVuLXdhcmRlbi1wYWNrYWdlLWRpZ2VzdC0wMDAwMDE=",
             "ZnVuLXdhcmRlbi1ydW50aW1lLWRpZ2VzdC0wMDAwMDE=",
             "ZnVuLWJhY2tlbmQtZGV2LWRhdGEta2V5LTAwMDAwMDE=",
@@ -1156,6 +1178,8 @@ mod tests {
 
         let config = WardenRouteVariantConfig::new(
             [1; 32],
+            [2; 32],
+            5,
             2,
             4,
             7,
@@ -1189,6 +1213,8 @@ mod tests {
         assert!(
             WardenRouteVariantConfig::new(
                 [1; 32],
+                [2; 32],
+                5,
                 2,
                 4,
                 7,
@@ -1207,6 +1233,8 @@ mod tests {
 
         let bad_client_build = WardenRouteVariantConfig::new(
             [1; 32],
+            [2; 32],
+            5,
             2,
             4,
             7,

@@ -13,14 +13,14 @@ per account/session token by the backend.
 
 Install k6 locally:
 
-```powershell
+```text
 winget install k6.k6
 k6 version
 ```
 
 Docker fallback:
 
-```powershell
+```text
 docker pull grafana/k6:0.53.0
 Get-Content -Raw load-tests/auth-smoke.js | docker run --rm -i -e FUN_BACKEND_BASE_URL=http://host.docker.internal:8787 grafana/k6:0.53.0 run -
 ```
@@ -31,7 +31,7 @@ server. When using native k6, `http://127.0.0.1:<port>` is correct.
 
 ## Shared Environment
 
-```powershell
+```text
 $env:FUN_BACKEND_BASE_URL="http://127.0.0.1:8787"
 ```
 
@@ -53,7 +53,7 @@ customer emails, raw production tickets, or production artifacts.
 Setup creates and verifies disposable users through the development-only
 verification token path, so the server must run on loopback with:
 
-```powershell
+```text
 $env:FUN_BACKEND_DEV_MODE="true"
 $env:FUN_BACKEND_DEV_RETURN_VERIFICATION_TOKEN="true"
 k6 run load-tests/auth-smoke.js
@@ -61,7 +61,7 @@ k6 run load-tests/auth-smoke.js
 
 Optional controls:
 
-```powershell
+```text
 $env:FUN_BACKEND_AUTH_USERS="24"
 $env:FUN_BACKEND_AUTH_RATE="20"
 $env:FUN_BACKEND_AUTH_DURATION="45s"
@@ -82,7 +82,7 @@ $env:FUN_BACKEND_AUTH_PREFIX="auth-smoke-local"
 Provide either a narrow Warden ticket plus a route-manifest bearer for the same
 developer account, or fake local admin credentials:
 
-```powershell
+```text
 $env:FUN_BACKEND_WARDEN_TICKET_TOKEN="<redacted local warden_read ticket>"
 $env:FUN_BACKEND_WARDEN_ROUTE_TOKEN="<redacted local developer session or ticket>"
 k6 run load-tests/warden-admin-search.js
@@ -90,7 +90,7 @@ k6 run load-tests/warden-admin-search.js
 
 or:
 
-```powershell
+```text
 $env:FUN_BACKEND_ADMIN_EMAIL="admin@local.fun.test"
 $env:FUN_BACKEND_ADMIN_PASSWORD="<redacted local password>"
 k6 run load-tests/warden-admin-search.js
@@ -98,7 +98,7 @@ k6 run load-tests/warden-admin-search.js
 
 Optional controls:
 
-```powershell
+```text
 $env:FUN_BACKEND_WARDEN_SEARCH_RATE="8"
 $env:FUN_BACKEND_WARDEN_SEARCH_DURATION="45s"
 $env:FUN_BACKEND_WARDEN_DISPLAY_QUERY="Perf Operator 9"
@@ -118,7 +118,7 @@ $env:FUN_BACKEND_WARDEN_STATUS_QUERY="active"
 Provide either a narrow artifact upload ticket plus a route-manifest bearer for
 the same developer account, or fake local admin credentials:
 
-```powershell
+```text
 $env:FUN_BACKEND_ARTIFACT_TICKET_TOKEN="<redacted local warden_artifact_upload ticket>"
 $env:FUN_BACKEND_WARDEN_ROUTE_TOKEN="<redacted local developer session or ticket>"
 k6 run load-tests/artifact-upload.js
@@ -126,7 +126,7 @@ k6 run load-tests/artifact-upload.js
 
 or:
 
-```powershell
+```text
 $env:FUN_BACKEND_ADMIN_EMAIL="admin@local.fun.test"
 $env:FUN_BACKEND_ADMIN_PASSWORD="<redacted local password>"
 k6 run load-tests/artifact-upload.js
@@ -134,7 +134,7 @@ k6 run load-tests/artifact-upload.js
 
 Optional controls:
 
-```powershell
+```text
 $env:FUN_BACKEND_ARTIFACT_RATE="1"
 $env:FUN_BACKEND_ARTIFACT_DURATION="30s"
 $env:FUN_BACKEND_ARTIFACT_OVER_LIMIT_BYTES="16777217"
@@ -144,7 +144,7 @@ $env:FUN_BACKEND_ARTIFACT_OVER_LIMIT_BYTES="16777217"
 
 Save compact summaries under an untracked local artifact path, for example:
 
-```powershell
+```text
 k6 run --summary-export target/load-test-auth-smoke.json load-tests/auth-smoke.js
 k6 run --summary-export target/load-test-warden-admin-search.json load-tests/warden-admin-search.js
 k6 run --summary-export target/load-test-artifact-upload.json load-tests/artifact-upload.js

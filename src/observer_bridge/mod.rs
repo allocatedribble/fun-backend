@@ -5,6 +5,8 @@ use fun_observer_core::{
     Capability, DatasetService, Dx12Service, FunBackendBridgeAuthMode, GenerateReportRequestV1,
     OBSERVER_SCHEMA_VERSION, ObserverError, ObserverStatusCode, Principal,
     RegisterArtifactRequestV1, RegisterDatasetRequestV1, ReportService,
+    TELEMETRY_VENDOR_PROTOBUF_CONTENT_TYPE, TelemetryBundleIngestKindV1,
+    TelemetryBundleIngestRequestV1, TelemetryBundleReadModeV1, TelemetryBundleService,
 };
 use salvo::{
     http::{StatusCode, header},
@@ -59,6 +61,21 @@ const OBSERVER_ROUTE_CONTRACTS: &[ObserverRouteContract] = &[
         methods: GET,
     },
     ObserverRouteContract {
+        route: WireApiRoute::AdminObserverTelemetryBundles,
+        required_capability: AuthCapability::ObserverArtifactsWrite,
+        methods: POST,
+    },
+    ObserverRouteContract {
+        route: WireApiRoute::AdminObserverTelemetryBundleDetail,
+        required_capability: AuthCapability::ObserverArtifactsRead,
+        methods: GET,
+    },
+    ObserverRouteContract {
+        route: WireApiRoute::AdminObserverTelemetryBundleRaw,
+        required_capability: AuthCapability::ObserverArtifactsRawRead,
+        methods: GET,
+    },
+    ObserverRouteContract {
         route: WireApiRoute::AdminObserverReportsCollection,
         required_capability: AuthCapability::ObserverReportsRead,
         methods: GET,
@@ -79,6 +96,11 @@ const OBSERVER_ROUTE_CONTRACTS: &[ObserverRouteContract] = &[
         methods: GET,
     },
     ObserverRouteContract {
+        route: WireApiRoute::AdminObserverBenchmarkBundles,
+        required_capability: AuthCapability::ObserverArtifactsWrite,
+        methods: POST,
+    },
+    ObserverRouteContract {
         route: WireApiRoute::AdminObserverBenchmarkRunDetail,
         required_capability: AuthCapability::ObserverBenchmarksRead,
         methods: GET,
@@ -87,6 +109,11 @@ const OBSERVER_ROUTE_CONTRACTS: &[ObserverRouteContract] = &[
         route: WireApiRoute::AdminObserverBenchmarkCompare,
         required_capability: AuthCapability::ObserverBenchmarksRead,
         methods: GET,
+    },
+    ObserverRouteContract {
+        route: WireApiRoute::AdminObserverDiagnosticBundles,
+        required_capability: AuthCapability::ObserverArtifactsWrite,
+        methods: POST,
     },
     ObserverRouteContract {
         route: WireApiRoute::AdminObserverDx12Parity,
@@ -112,6 +139,11 @@ const OBSERVER_ROUTE_CONTRACTS: &[ObserverRouteContract] = &[
         route: WireApiRoute::AdminObserverDatasetTable,
         required_capability: AuthCapability::ObserverDatasetsRead,
         methods: GET,
+    },
+    ObserverRouteContract {
+        route: WireApiRoute::AdminObserverWardenWorkflowBundles,
+        required_capability: AuthCapability::ObserverArtifactsWrite,
+        methods: POST,
     },
 ];
 
@@ -145,6 +177,14 @@ struct PagingQuery {
 struct CompareQuery {
     baseline_run_id: Option<String>,
     current_run_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TelemetryReadQuery {
+    mode: Option<TelemetryBundleReadModeV1>,
+    offset: Option<usize>,
+    limit: Option<usize>,
 }
 
 #[handler]
@@ -233,6 +273,118 @@ pub async fn get_raw_artifact(depot: &Depot, req: &mut Request, res: &mut Respon
     match result {
         Ok(raw) => {
             let _ = res.add_header(header::CONTENT_TYPE, "application/octet-stream", true);
+            let _ = res.add_header("x-fun-artifact-id", raw.metadata.artifact_id.as_str(), true);
+            if res.write_body(raw.bytes).is_err() {
+                res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        }
+        Err(error) => render_error(res, error),
+    }
+}
+
+#[handler]
+pub async fn ingest_telemetry_bundle(depot: &Depot, req: &mut Request, res: &mut Response) {
+    ingest_bundle_for_kind(depot, req, res, TelemetryBundleIngestKindV1::Telemetry).await;
+}
+
+#[handler]
+pub async fn ingest_benchmark_bundle(depot: &Depot, req: &mut Request, res: &mut Response) {
+    ingest_bundle_for_kind(depot, req, res, TelemetryBundleIngestKindV1::Benchmark).await;
+}
+
+#[handler]
+pub async fn ingest_diagnostic_bundle(depot: &Depot, req: &mut Request, res: &mut Response) {
+    ingest_bundle_for_kind(depot, req, res, TelemetryBundleIngestKindV1::Diagnostic).await;
+}
+
+#[handler]
+pub async fn ingest_warden_workflow_bundle(depot: &Depot, req: &mut Request, res: &mut Response) {
+    ingest_bundle_for_kind(depot, req, res, TelemetryBundleIngestKindV1::WardenWorkflow).await;
+}
+
+async fn ingest_bundle_for_kind(
+    depot: &Depot,
+    req: &mut Request,
+    res: &mut Response,
+    ingest_kind: TelemetryBundleIngestKindV1,
+) {
+    let result = async {
+        let state = state_from_depot(depot)?;
+        let auth =
+            bridge_auth_for_capability(state, req, AuthCapability::ObserverArtifactsWrite).await?;
+        let content_type = request_content_type(req)?;
+        let bytes = parse_binary_limited(req, state.observer.max_api_bytes()).await?;
+        observer_result(
+            state
+                .observer
+                .ingest_telemetry_bundle(
+                    &auth,
+                    TelemetryBundleIngestRequestV1 {
+                        ingest_kind,
+                        content_type,
+                        source_path: source_path_header(req),
+                        allow_uncompressed_fixture: allow_uncompressed_fixture(req),
+                        bytes,
+                    },
+                )
+                .await,
+        )
+    }
+    .await;
+    render_result(res, result);
+}
+
+#[handler]
+pub async fn read_telemetry_bundle(depot: &Depot, req: &mut Request, res: &mut Response) {
+    let result = async {
+        let state = state_from_depot(depot)?;
+        let auth =
+            bridge_auth_for_capability(state, req, AuthCapability::ObserverArtifactsRead).await?;
+        let artifact_id = artifact_id_param(req)?;
+        let query = req
+            .parse_queries::<TelemetryReadQuery>()
+            .map_err(|_error| {
+                BackendError::bad_request("invalid_telemetry_query", "Telemetry query is invalid.")
+            })?;
+        observer_result(
+            state
+                .observer
+                .read_telemetry_bundle(
+                    &auth,
+                    &artifact_id,
+                    query.mode.unwrap_or(TelemetryBundleReadModeV1::Summary),
+                    query.offset.unwrap_or(0),
+                    query.limit.unwrap_or(50),
+                )
+                .await,
+        )
+    }
+    .await;
+    render_result(res, result);
+}
+
+#[handler]
+pub async fn download_telemetry_bundle(depot: &Depot, req: &mut Request, res: &mut Response) {
+    let result = async {
+        let state = state_from_depot(depot)?;
+        let auth = bridge_auth_for_capability(state, req, AuthCapability::ObserverArtifactsRawRead)
+            .await?;
+        let artifact_id = artifact_id_param(req)?;
+        observer_result(
+            state
+                .observer
+                .download_telemetry_bundle(&auth, &artifact_id)
+                .await,
+        )
+    }
+    .await;
+    match result {
+        Ok(raw) => {
+            let _ = res.add_header(
+                header::CONTENT_TYPE,
+                TELEMETRY_VENDOR_PROTOBUF_CONTENT_TYPE,
+                true,
+            );
             let _ = res.add_header("x-fun-artifact-id", raw.metadata.artifact_id.as_str(), true);
             if res.write_body(raw.bytes).is_err() {
                 res.status_code(StatusCode::INTERNAL_SERVER_ERROR);
@@ -485,6 +637,52 @@ fn discoverable_routes(actor: &AuthorizedBackendActor) -> ObserverRouteDiscovery
 fn paging_query(req: &mut Request) -> Result<PagingQuery, BackendError> {
     req.parse_queries::<PagingQuery>()
         .map_err(|_error| BackendError::bad_request("invalid_paging", "Paging query is invalid."))
+}
+
+async fn parse_binary_limited(req: &mut Request, max_size: usize) -> Result<Vec<u8>, BackendError> {
+    req.payload_with_max_size(max_size)
+        .await
+        .map(|bytes| bytes.to_vec())
+        .map_err(|error| {
+            if matches!(error, salvo::http::ParseError::PayloadTooLarge) {
+                BackendError::payload_too_large()
+            } else {
+                BackendError::bad_request(
+                    "invalid_binary_payload",
+                    "Could not read binary request body.",
+                )
+            }
+        })
+}
+
+fn request_content_type(req: &Request) -> Result<String, BackendError> {
+    req.headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            BackendError::bad_request(
+                "unsupported_content_type",
+                "Telemetry uploads must use the protobuf content type.",
+            )
+        })
+}
+
+fn allow_uncompressed_fixture(req: &Request) -> bool {
+    cfg!(test)
+        || req
+            .headers()
+            .get("x-fun-dev-fixture")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+}
+
+fn source_path_header(req: &Request) -> Option<String> {
+    req.headers()
+        .get("x-fun-source-path")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
 }
 
 fn compare_request(req: &mut Request) -> Result<BenchmarkCompareRequestV1, BackendError> {

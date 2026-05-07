@@ -27,6 +27,10 @@ ticket references. Do not paste secrets into the checklist record.
 - [ ] `FUN_BACKEND_WARDEN_ROUTE_PACKAGE_DIGEST_BASE64` and
   `FUN_BACKEND_WARDEN_ROUTE_RUNTIME_BINARY_DIGEST_BASE64` match the deployed
   Warden package/runtime.
+- [ ] `FUN_BACKEND_WARDEN_ROUTE_MANIFEST_SIGNING_KEY_BASE64` is present in the
+  deployment secret store, `FUN_BACKEND_WARDEN_ROUTE_MANIFEST_SIGNING_KEY_ID`
+  matches the release key record, and the matching Ed25519 public key is pinned
+  in the hosted frontend as `VITE_FUN_WARDEN_ROUTE_MANIFEST_PUBLIC_KEY_HEX`.
 - [ ] Emergency revocation floors are reviewed:
   `FUN_BACKEND_WARDEN_MIN_SEED_VERSION`,
   `FUN_BACKEND_WARDEN_MIN_RELEASE_EPOCH`,
@@ -35,14 +39,16 @@ ticket references. Do not paste secrets into the checklist record.
   `FUN_BACKEND_WARDEN_REVOKED_ROUTE_FAMILY_DIGESTS_BASE64`.
 - [ ] `FUN_BACKEND_WARDEN_ALLOW_PREVIOUS_CODE_VARIANTS_FOR_ROLLBACK=false`
   unless an explicitly approved rollback window is active.
-- [ ] Hosted frontend bundles no Warden route variants or concrete Warden
-  paths; compact Warden route manifests load only after account authentication
-  and `developer` role discovery.
+- [ ] Hosted frontend bundles no Warden route variants, concrete Warden paths,
+  or handwritten Warden crypto derivation; compact signed Warden route
+  manifests load only after account authentication and `developer` role
+  discovery, then the Rust/Wasm derive module loads on demand.
 - [ ] Hosted frontend Warden build ID and release epoch match backend manifest
   policy; stale clients receive `update_required` and no new Warden manifest.
 - [ ] Warden route manifests contain only shape IDs, validity windows, and
   derivation digests; they do not list a static route family shared across
-  accounts.
+  accounts, and clients verify the Ed25519 signature over the canonical Rust
+  manifest bytes before deriving routes.
 - [ ] Warden requests validate derived query names, header names, and
   cookie-style route binding material; no binding value contains raw auth
   tokens, raw hardware IDs, account IDs, selected variant IDs, or full digest

@@ -11,7 +11,7 @@ import {
   wardenClientBuildId,
   wardenWireRequest,
   wirePath,
-  type WardenAccountRouteManifest
+  type WardenSignedRouteManifest
 } from './wireApi';
 
 export type ApiFailure = {
@@ -56,7 +56,7 @@ export function isUpdateRequiredError(error: unknown): boolean {
   );
 }
 
-export type WardenWireRouteMapResponse = WardenAccountRouteManifest;
+export type WardenWireRouteMapResponse = WardenSignedRouteManifest;
 
 const wardenResponseSchema = 'json_sha256_body_v1';
 const wardenResponseSignatureAlgorithm = 'ed25519_sha256_body_v1';
@@ -298,7 +298,7 @@ export async function loadWardenWireRoutes(
     },
     wardenResponse: true
   });
-  installWardenRouteManifest(response);
+  await installWardenRouteManifest(response);
   return response;
 }
 

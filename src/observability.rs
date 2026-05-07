@@ -13,6 +13,9 @@ use crate::{
     error::BackendError, http::state_from_depot, tokens::LookupHasher, warden::digest_prefix,
 };
 
+pub const TELEMETRY_BUDGET_CLASS: &str = "HotPathCounters";
+pub const TELEMETRY_RETENTION_CLASS: &str = "KeepSummary";
+
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const REQUEST_ORIGIN_HEADER: &str = "x-fun-request-origin";
 

@@ -22,7 +22,7 @@ commands.
 
 Run against a migrated disposable PostgreSQL database:
 
-```powershell
+```text
 psql "$env:DATABASE_URL" -f scripts/explain-auth-lookups.sql
 psql "$env:DATABASE_URL" -f scripts/explain-admin-search.sql
 ```
@@ -79,7 +79,7 @@ k6 smoke baseline:
 
 k6 command notes:
 
-```powershell
+```text
 Get-Content -Raw load-tests/auth-smoke.js | docker run --rm -i -e FUN_BACKEND_BASE_URL=http://host.docker.internal:18787 -e FUN_BACKEND_AUTH_USERS=8 -e FUN_BACKEND_AUTH_RATE=6 -e FUN_BACKEND_AUTH_DURATION=20s -e FUN_BACKEND_AUTH_PREFIX=pass17-auth3 grafana/k6:0.53.0 run -
 Get-Content -Raw load-tests/warden-admin-search.js | docker run --rm -i -e FUN_BACKEND_BASE_URL=http://host.docker.internal:18787 -e FUN_BACKEND_ADMIN_EMAIL=pass17-admin@load.fun.test -e FUN_BACKEND_ADMIN_PASSWORD="<redacted fake local password>" -e FUN_BACKEND_WARDEN_SEARCH_RATE=3 -e FUN_BACKEND_WARDEN_SEARCH_DURATION=15s -e FUN_BACKEND_WARDEN_DISPLAY_QUERY="Pass 17" -e FUN_BACKEND_WARDEN_EMAIL_QUERY=pass17-admin@load.fun.test grafana/k6:0.53.0 run -
 Get-Content -Raw load-tests/artifact-upload.js | docker run --rm -i -e FUN_BACKEND_BASE_URL=http://host.docker.internal:18787 -e FUN_BACKEND_ADMIN_EMAIL=pass17-admin@load.fun.test -e FUN_BACKEND_ADMIN_PASSWORD="<redacted fake local password>" -e FUN_BACKEND_ARTIFACT_RATE=1 -e FUN_BACKEND_ARTIFACT_DURATION=5s -e FUN_BACKEND_ARTIFACT_OVER_LIMIT_BYTES=16777217 grafana/k6:0.53.0 run -

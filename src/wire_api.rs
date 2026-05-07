@@ -11,16 +11,15 @@ use fun_warden_core::{
     WardenAccountBodyShapeInput, WardenAccountBodyShapePlan, WardenAccountCodegenVariantPlan,
     WardenAccountEndpointBodyShapePlan, WardenAccountEndpointPlan, WardenAccountRouteManifest,
     WardenAccountRoutedRequestEnvelope, WardenAccountVariantInput, WardenAccountVariantRoot,
-    WardenBackendApiEndpoint, WardenBodyCodec, WardenClientUpdateRequiredResponse,
-    WardenDateBucket, WardenHttpPathDerivationInput, WardenHttpRouteBindingInput,
-    WardenHttpRouteBindings, WardenRouteManifestSignature, WardenRuntimeBinaryDigest,
-    WardenUpdateRequiredReason, WardenVariantPurpose, canonical_warden_body_digest,
-    decode_warden_json_body_variant, derive_account_variant_root,
+    WardenBackendApiEndpoint, WardenClientUpdateRequiredResponse, WardenDateBucket,
+    WardenHttpPathDerivationInput, WardenHttpRouteBindingInput, WardenHttpRouteBindings,
+    WardenRuntimeBinaryDigest, WardenSignedRouteManifest, WardenUpdateRequiredReason,
+    WardenVariantPurpose, canonical_warden_body_digest, derive_account_variant_root,
     derive_warden_account_body_shape_plan, derive_warden_account_codegen_variant_plan,
     derive_warden_account_endpoint_plan, derive_warden_account_route_family_digest,
     derive_warden_body_shape_digest, derive_warden_http_route_bindings,
     derive_warden_route_nonce_header_name, is_valid_warden_route_nonce,
-    render_warden_http_route_template,
+    raw_warden_transport_body_digest, render_warden_http_route_template, sign_route_manifest,
 };
 use salvo::{
     FlowCtrl,
@@ -38,14 +37,13 @@ use crate::{
     config::WardenRouteVariantConfig,
     error::{BackendError, render_error},
     http::state_from_depot,
-    request_body::install_canonical_json_payload,
+    request_body::{install_canonical_json_payload, install_warden_encoded_body},
     state::AppState,
     warden,
 };
 
 const WARDEN_ROUTE_MANIFEST_TTL: Duration = Duration::minutes(10);
 const WARDEN_ROUTE_MANIFEST_SKEW: Duration = Duration::seconds(30);
-const WARDEN_ROUTE_MANIFEST_SIGNATURE_ALGORITHM: &str = "blake3_keyed_route_manifest_mac_v1";
 const WARDEN_CLIENT_BUILD_ID_HEADER: &str = "x-fun-warden-client-build";
 const WARDEN_RESPONSE_SCHEMA_HEADER: &str = "x-fun-warden-response-schema";
 const WARDEN_RESPONSE_DIGEST_HEADER: &str = "x-fun-warden-response-digest";
@@ -130,17 +128,23 @@ define_wire_api_routes! {
     AdminObserverArtifactsCollection => { ts: "adminObserverArtifactsCollection", readable: "api/admin/observer/artifacts", public: "o8/a1", admin: true },
     AdminObserverArtifactDetail => { ts: "adminObserverArtifactDetail", readable: "api/admin/observer/artifacts/<artifact_id>", public: "o8/a1/<artifact_id>", admin: true },
     AdminObserverArtifactRaw => { ts: "adminObserverArtifactRaw", readable: "api/admin/observer/artifacts/<artifact_id>/raw", public: "o8/a1/<artifact_id>/raw", admin: true },
+    AdminObserverTelemetryBundles => { ts: "adminObserverTelemetryBundles", readable: "api/admin/observer/telemetry/bundles", public: "o8/t1", admin: true },
+    AdminObserverTelemetryBundleDetail => { ts: "adminObserverTelemetryBundleDetail", readable: "api/admin/observer/telemetry/bundles/<artifact_id>", public: "o8/t1/<artifact_id>", admin: true },
+    AdminObserverTelemetryBundleRaw => { ts: "adminObserverTelemetryBundleRaw", readable: "api/admin/observer/telemetry/bundles/<artifact_id>/raw", public: "o8/t1/<artifact_id>/raw", admin: true },
     AdminObserverReportsCollection => { ts: "adminObserverReportsCollection", readable: "api/admin/observer/reports", public: "o8/r2", admin: true },
     AdminObserverReportGenerate => { ts: "adminObserverReportGenerate", readable: "api/admin/observer/reports/generate", public: "o8/r2/g7", admin: true },
     AdminObserverReportDetail => { ts: "adminObserverReportDetail", readable: "api/admin/observer/reports/<report_id>", public: "o8/r2/<report_id>", admin: true },
     AdminObserverBenchmarkRuns => { ts: "adminObserverBenchmarkRuns", readable: "api/admin/observer/benchmarks/runs", public: "o8/b1/runs", admin: true },
+    AdminObserverBenchmarkBundles => { ts: "adminObserverBenchmarkBundles", readable: "api/admin/observer/benchmarks/bundles", public: "o8/b1/bundles", admin: true },
     AdminObserverBenchmarkRunDetail => { ts: "adminObserverBenchmarkRunDetail", readable: "api/admin/observer/benchmarks/runs/<run_id>", public: "o8/b1/runs/<run_id>", admin: true },
     AdminObserverBenchmarkCompare => { ts: "adminObserverBenchmarkCompare", readable: "api/admin/observer/benchmarks/compare", public: "o8/b1/compare", admin: true },
+    AdminObserverDiagnosticBundles => { ts: "adminObserverDiagnosticBundles", readable: "api/admin/observer/diagnostics/bundles", public: "o8/g1/bundles", admin: true },
     AdminObserverDx12Parity => { ts: "adminObserverDx12Parity", readable: "api/admin/observer/dx12/parity", public: "o8/d1/parity", admin: true },
     AdminObserverDx12Regression => { ts: "adminObserverDx12Regression", readable: "api/admin/observer/dx12/regression", public: "o8/d1/regression", admin: true },
     AdminObserverDatasetsCollection => { ts: "adminObserverDatasetsCollection", readable: "api/admin/observer/datasets", public: "o8/s1", admin: true },
     AdminObserverDatasetSummary => { ts: "adminObserverDatasetSummary", readable: "api/admin/observer/datasets/<dataset_id>/summary", public: "o8/s1/<dataset_id>/summary", admin: true },
     AdminObserverDatasetTable => { ts: "adminObserverDatasetTable", readable: "api/admin/observer/datasets/<dataset_id>/table", public: "o8/s1/<dataset_id>/table", admin: true },
+    AdminObserverWardenWorkflowBundles => { ts: "adminObserverWardenWorkflowBundles", readable: "api/admin/observer/warden/workflow-bundles", public: "o8/w1/bundles", admin: true },
     AdminUserRoleGrant => { ts: "adminUserRoleGrant", readable: "api/admin/users/<subject_id>/roles", public: "u4/<subject_id>/r7", admin: true },
     AdminUserRoleRevoke => { ts: "adminUserRoleRevoke", readable: "api/admin/users/<subject_id>/roles/<role_name>", public: "u4/<subject_id>/r7/<role_name>", admin: true },
     WardenChallenge => { ts: "wardenChallenge", readable: "api/warden/challenge", public: "x0", admin: false },
@@ -285,7 +289,7 @@ pub async fn dispatch_warden_wire_route(
     ctrl.skip_rest();
 }
 
-pub type WardenWireRouteMapResponse = WardenAccountRouteManifest;
+pub type WardenWireRouteMapResponse = WardenSignedRouteManifest;
 
 #[derive(Default)]
 pub struct WardenRouteNonceReplayCache {
@@ -583,11 +587,13 @@ async fn warden_wire_route_map(
     let context = warden_route_context(state, actor, date_bucket, now).await?;
     let manifest_key = context.cache_key;
 
-    state
-        .warden_route_variant_cache
-        .manifest_or_insert_with(manifest_key, now, expires_at, || {
-            build_warden_route_manifest(state, actor, &context, not_before, expires_at)
-        })
+    let manifest = state.warden_route_variant_cache.manifest_or_insert_with(
+        manifest_key,
+        now,
+        expires_at,
+        || build_warden_route_manifest(state, actor, &context, not_before, expires_at),
+    )?;
+    Ok(sign_warden_route_manifest(state, &manifest))
 }
 
 async fn resolve_warden_wire_route(
@@ -791,7 +797,7 @@ fn build_warden_route_manifest(
         })
         .collect::<Vec<_>>();
 
-    let mut manifest = WardenAccountRouteManifest {
+    Ok(WardenAccountRouteManifest {
         schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
         release_epoch: state.config.warden_route_variants.release_epoch,
         seed_id: state.config.warden_route_variants.seed_id,
@@ -816,15 +822,7 @@ fn build_warden_route_manifest(
         account_route_family_digest: context.account_route_family_digest,
         endpoint_plans,
         body_shape_plans,
-        signature: WardenRouteManifestSignature {
-            schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
-            key_id: release_id(state.config.warden_route_variants.release_epoch),
-            algorithm: String::from(WARDEN_ROUTE_MANIFEST_SIGNATURE_ALGORITHM),
-            signature_digest: [0; 32],
-        },
-    };
-    manifest.signature = sign_warden_route_manifest(state, &manifest);
-    Ok(manifest)
+    })
 }
 
 fn derive_route_template(
@@ -850,12 +848,14 @@ fn endpoint_plan_for_contract(
     context: &WardenRouteContext,
     contract: WardenEndpointRuntimeContract,
 ) -> WardenAccountEndpointPlan {
-    let mut plan = derive_warden_account_endpoint_plan(
+    let plan = derive_warden_account_endpoint_plan(
         context.account_variant_root,
         context.account_route_family_digest,
         contract.logical_endpoint,
     );
-    plan.codec = WardenBodyCodec::Json;
+    debug_assert!(warden::body_codec::is_supported_warden_body_codec(
+        plan.codec
+    ));
     plan
 }
 
@@ -1092,7 +1092,7 @@ async fn install_warden_body_variant_payload(
         req.extensions_mut().insert(resolution.codegen_variant_plan);
         return Ok(());
     }
-    if resolution.body_shape_plan.codec != WardenBodyCodec::Json {
+    if !warden::body_codec::is_supported_warden_body_codec(resolution.body_shape_plan.codec) {
         return Err(BackendError::bad_request(
             "unsupported_warden_body_codec",
             "Warden request body codec is not enabled.",
@@ -1110,6 +1110,7 @@ async fn install_warden_body_variant_payload(
     routed_envelope.canonical_logical_request_digest = decoded.canonical_logical_request_digest;
     req.extensions_mut().insert(routed_envelope);
     req.extensions_mut().insert(resolution.codegen_variant_plan);
+    install_warden_encoded_body(req, decoded.encoded_body);
     install_canonical_json_payload(req, decoded.payload);
     Ok(())
 }
@@ -1117,6 +1118,7 @@ async fn install_warden_body_variant_payload(
 #[derive(Debug, Clone)]
 struct DecodedWardenBodyVariant {
     payload: Vec<u8>,
+    encoded_body: fun_warden_core::WardenEncodedBody,
     canonical_logical_request_digest: [u8; 32],
 }
 
@@ -1125,19 +1127,11 @@ fn decode_warden_body_variant_payload(
     body: &[u8],
     logical_limit: usize,
 ) -> Result<DecodedWardenBodyVariant, BackendError> {
-    let value = serde_json::from_slice::<serde_json::Value>(body).map_err(|_| {
-        BackendError::bad_request(
-            "invalid_warden_body_shape",
-            "Warden request body shape is invalid.",
-        )
-    })?;
-    let canonical =
-        decode_warden_json_body_variant(&resolution.body_shape_plan, &value).map_err(|_| {
-            BackendError::bad_request(
-                "invalid_warden_body_shape",
-                "Warden request body shape is invalid.",
-            )
-        })?;
+    let canonical = warden::body_codec::decode_warden_body_variant(
+        resolution.body_shape_plan.codec,
+        &resolution.body_shape_plan,
+        body,
+    )?;
     if canonical.schema_version != WARDEN_ACCOUNT_BODY_SHAPE_SCHEMA_VERSION
         || canonical.route_epoch != resolution.context.release_epoch
         || canonical.logical_endpoint != resolution.plan.logical_endpoint
@@ -1154,8 +1148,16 @@ fn decode_warden_body_variant_payload(
         return Err(BackendError::payload_too_large());
     }
     let canonical_logical_request_digest = canonical_warden_body_digest(&canonical);
+    let raw_transport_digest = raw_warden_transport_body_digest(resolution.plan.codec, body);
+    let encoded_body = fun_warden_core::WardenEncodedBody {
+        codec: resolution.plan.codec,
+        raw_bytes: body.to_vec(),
+        raw_transport_digest,
+        canonical_logical_digest: canonical_logical_request_digest,
+    };
     Ok(DecodedWardenBodyVariant {
         payload: canonical.payload,
+        encoded_body,
         canonical_logical_request_digest,
     })
 }
@@ -1321,86 +1323,17 @@ fn warden_response_signing_key(root_key: &[u8; 32]) -> SigningKey {
 fn sign_warden_route_manifest(
     state: &AppState,
     manifest: &WardenAccountRouteManifest,
-) -> WardenRouteManifestSignature {
-    let mut hasher = blake3::Hasher::new_keyed(&state.config.warden_route_variants.global_seed);
-    update_hash_part(&mut hasher, b"fun-backend:warden:account_route_manifest:v1");
-    update_hash_u32(&mut hasher, manifest.schema_version);
-    update_hash_u64(&mut hasher, manifest.release_epoch);
-    update_hash_u64(&mut hasher, manifest.seed_id);
-    update_hash_u64(&mut hasher, manifest.seed_version);
-    update_hash_part(&mut hasher, &manifest.release_salt_digest);
-    update_hash_u64(&mut hasher, manifest.codec_set_epoch);
-    update_hash_u64(&mut hasher, manifest.body_shape_set_epoch);
-    update_hash_u64(&mut hasher, manifest.backend_route_policy_epoch);
-    update_hash_u32(&mut hasher, manifest.date_bucket.utc_day);
-    update_hash_u16(&mut hasher, manifest.date_bucket.bucket_kind.discriminant());
-    update_hash_part(
-        &mut hasher,
-        &manifest.account_policy_scope_digest.as_bytes(),
-    );
-    update_hash_part(&mut hasher, &manifest.hardware_subject_digest.as_bytes());
-    update_hash_u64(&mut hasher, manifest.token_generation_epoch);
-    update_hash_part(&mut hasher, &manifest.package_digest.as_bytes());
-    update_hash_part(&mut hasher, &manifest.runtime_binary_digest.as_bytes());
-    update_hash_u64(&mut hasher, manifest.not_before_epoch_ms);
-    update_hash_u64(&mut hasher, manifest.expires_at_epoch_ms);
-    update_hash_part(&mut hasher, manifest.min_client_build_id.as_bytes());
-    update_hash_part(&mut hasher, &manifest.account_route_family_digest);
-    for plan in &manifest.endpoint_plans {
-        update_hash_u16(&mut hasher, plan.logical_endpoint.discriminant());
-        update_hash_u16(&mut hasher, plan.route_shape_id);
-        update_hash_u16(&mut hasher, plan.query_shape_id);
-        update_hash_u16(&mut hasher, plan.cookie_shape_id);
-        update_hash_u16(&mut hasher, plan.header_shape_id);
-        update_hash_u16(&mut hasher, plan.body_shape_id);
-        update_hash_u16(&mut hasher, plan.codec.discriminant());
-        update_hash_u16(
-            &mut hasher,
-            if plan.per_request_path_rotation { 1 } else { 0 },
-        );
-    }
-    for plan in &manifest.body_shape_plans {
-        update_hash_u16(&mut hasher, plan.logical_endpoint.discriminant());
-        let body = &plan.body_shape_plan;
-        update_hash_u32(&mut hasher, body.schema_version);
-        update_hash_u16(&mut hasher, body.body_shape_id);
-        update_hash_u16(&mut hasher, body.codec.discriminant());
-        update_hash_part(&mut hasher, &body.field_name_seed_digest);
-        update_hash_part(&mut hasher, &body.field_order_seed_digest);
-        update_hash_u16(
-            &mut hasher,
-            u16::from(body.context_split_plan.fragment_count),
-        );
-        update_hash_u16(
-            &mut hasher,
-            body.context_split_plan.wrapper_family.discriminant(),
-        );
-        update_hash_u16(
-            &mut hasher,
-            u16::from(body.payload_split_plan.fragment_count),
-        );
-        update_hash_u16(
-            &mut hasher,
-            body.payload_split_plan.wrapper_family.discriminant(),
-        );
-        update_hash_u16(&mut hasher, u16::from(body.proof_slot_plan.nonce_slot));
-        update_hash_u16(&mut hasher, u16::from(body.proof_slot_plan.proof_slot));
-        update_hash_u16(&mut hasher, u16::from(body.proof_slot_plan.commitment_slot));
-        update_hash_part(&mut hasher, &body.protobuf_descriptor.descriptor_digest);
-        update_hash_part(
-            &mut hasher,
-            &body.protobuf_descriptor.manifest_binding_digest,
-        );
-        update_hash_part(
-            &mut hasher,
-            &body.protobuf_descriptor.signature.signature_digest,
-        );
-    }
-    WardenRouteManifestSignature {
-        schema_version: WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
-        key_id: release_id(manifest.release_epoch),
-        algorithm: String::from(WARDEN_ROUTE_MANIFEST_SIGNATURE_ALGORITHM),
-        signature_digest: *hasher.finalize().as_bytes(),
+) -> WardenSignedRouteManifest {
+    let signing_key =
+        SigningKey::from_bytes(&state.config.warden_route_variants.manifest_signing_key);
+    WardenSignedRouteManifest {
+        schema_version: manifest.schema_version,
+        manifest: manifest.clone(),
+        signature: sign_route_manifest(
+            &signing_key,
+            manifest,
+            state.config.warden_route_variants.manifest_signing_key_id,
+        ),
     }
 }
 
@@ -1844,12 +1777,6 @@ fn route_variant_cache_key(
     WardenRouteCacheKey(*hasher.finalize().as_bytes())
 }
 
-fn release_id(release_epoch: u64) -> String {
-    let mut value = String::from("r");
-    value.push_str(&release_epoch.to_string());
-    value
-}
-
 fn digest_route_bytes(domain: &[u8], value: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     update_hash_part(&mut hasher, domain);
@@ -1918,7 +1845,7 @@ mod tests {
         method_allowed, public_path, readable_path, route_ts_key, validate_route_binding_shapes,
         warden_endpoint_contract, warden_endpoint_contracts,
     };
-    use ed25519_dalek::{Verifier as _, VerifyingKey};
+    use ed25519_dalek::{SigningKey, Verifier as _, VerifyingKey};
     use fun_warden_core::{
         AccountPolicyScopeDigest, PairwiseDeviceSubjectDigest, ProtectedPackageId,
         WARDEN_ACCOUNT_BODY_SHAPE_SCHEMA_VERSION, WARDEN_ACCOUNT_VARIANT_SCHEMA_VERSION,
@@ -1929,7 +1856,9 @@ mod tests {
         derive_account_variant_root, derive_warden_account_codegen_variant_plan,
         derive_warden_account_endpoint_plan, derive_warden_account_route_family_digest,
         derive_warden_body_shape_digest, derive_warden_http_route_bindings,
-        encode_warden_json_body_variant, render_warden_http_route_template,
+        encode_warden_json_body_variant, encode_warden_msgpack_body_variant,
+        encode_warden_protobuf_body_variant, raw_warden_transport_body_digest,
+        render_warden_http_route_template, verify_route_manifest,
     };
     use salvo::{
         http::{Method, ResBody, StatusCode},
@@ -2180,6 +2109,39 @@ mod tests {
         )
     }
 
+    fn encode_body_variant_bytes(
+        plan: fun_warden_core::WardenAccountEndpointPlan,
+        body_shape_plan: &fun_warden_core::WardenAccountBodyShapePlan,
+        canonical: &WardenCanonicalBody,
+    ) -> Vec<u8> {
+        crate::warden::body_codec::encode_warden_body_variant(
+            plan.codec,
+            body_shape_plan,
+            canonical,
+        )
+        .expect("encoded body")
+        .raw_bytes
+    }
+
+    fn encode_specific_body_variant_bytes(
+        codec: WardenBodyCodec,
+        body_shape_plan: &fun_warden_core::WardenAccountBodyShapePlan,
+        canonical: &WardenCanonicalBody,
+    ) -> Vec<u8> {
+        match codec {
+            WardenBodyCodec::Json => {
+                serde_json::to_vec(&encode_warden_json_body_variant(body_shape_plan, canonical))
+                    .expect("json body")
+            }
+            WardenBodyCodec::Msgpack => {
+                encode_warden_msgpack_body_variant(body_shape_plan, canonical)
+            }
+            WardenBodyCodec::Protobuf => {
+                encode_warden_protobuf_body_variant(body_shape_plan, canonical)
+            }
+        }
+    }
+
     fn response_body_string(response: &mut Response) -> String {
         match response.take_body() {
             ResBody::Once(bytes) => String::from_utf8(bytes.as_ref().to_vec()).expect("utf8 body"),
@@ -2279,7 +2241,7 @@ mod tests {
             .expect("manifest with linked hardware subject");
 
         assert_eq!(
-            manifest.hardware_subject_digest,
+            manifest.manifest.hardware_subject_digest,
             PairwiseDeviceSubjectDigest::new(bytes(77)).expect("subject")
         );
     }
@@ -2298,6 +2260,29 @@ mod tests {
         let first_manifest = super::warden_wire_route_map(&state, &first, now)
             .await
             .expect("first manifest");
+        let verifying_key = VerifyingKey::from(&SigningKey::from_bytes(
+            &state.config.warden_route_variants.manifest_signing_key,
+        ));
+        verify_route_manifest(&verifying_key, &first_manifest)
+            .expect("route manifest signature verifies");
+
+        let mut mutated_manifest = first_manifest.clone();
+        mutated_manifest.manifest.release_salt_digest[0] ^= 0x55;
+        assert!(
+            verify_route_manifest(&verifying_key, &mutated_manifest).is_err(),
+            "manifest payload mutation must invalidate the signature"
+        );
+        let wrong_key = VerifyingKey::from(&SigningKey::from_bytes(&bytes(99)));
+        assert!(
+            verify_route_manifest(&wrong_key, &first_manifest).is_err(),
+            "wrong key must not verify a route manifest"
+        );
+        let manifest_json = serde_json::to_string(&first_manifest).expect("manifest json");
+        assert!(!manifest_json.contains("global_seed"));
+        assert!(!manifest_json.contains("account_variant_root"));
+        assert!(!manifest_json.contains(&crate::warden::encode_hex(
+            &state.config.warden_route_variants.global_seed
+        )));
 
         let mut rotated_token = first.clone();
         rotated_token.token_generation_epoch += 1;
@@ -2315,20 +2300,20 @@ mod tests {
             .expect("second manifest");
 
         assert_ne!(
-            first_manifest.account_route_family_digest,
-            rotated_token_manifest.account_route_family_digest
+            first_manifest.manifest.account_route_family_digest,
+            rotated_token_manifest.manifest.account_route_family_digest
         );
         assert_ne!(
-            first_manifest.signature.signature_digest,
-            rotated_token_manifest.signature.signature_digest
+            first_manifest.signature.signature_bytes,
+            rotated_token_manifest.signature.signature_bytes
         );
         assert_ne!(
-            first_manifest.account_route_family_digest,
-            second_manifest.account_route_family_digest
+            first_manifest.manifest.account_route_family_digest,
+            second_manifest.manifest.account_route_family_digest
         );
         assert_ne!(
-            first_manifest.hardware_subject_digest,
-            second_manifest.hardware_subject_digest
+            first_manifest.manifest.hardware_subject_digest,
+            second_manifest.manifest.hardware_subject_digest
         );
     }
 
@@ -2994,6 +2979,9 @@ mod tests {
         for contract in warden_endpoint_contracts() {
             let plan = endpoint_plan_for_contract(&context, contract);
             let body_plan = body_shape_plan_for_context(&context, plan);
+            assert!(crate::warden::body_codec::is_supported_warden_body_codec(
+                plan.codec
+            ));
             assert_eq!(body_plan.body_shape_id, plan.body_shape_id);
             assert_eq!(body_plan.codec, plan.codec);
             assert!(body_plan.protobuf_descriptor.expires_with_release_epoch);
@@ -3002,7 +2990,83 @@ mod tests {
     }
 
     #[test]
-    fn body_variant_decoder_installs_canonical_logical_json_payload() {
+    fn backend_does_not_advertise_unimplemented_codecs() {
+        let mut advertised = Vec::new();
+        for epoch in 17..23 {
+            let context = derived_context(epoch, bytes(4), 19_847, epoch);
+            for contract in warden_endpoint_contracts() {
+                let codec = endpoint_plan_for_contract(&context, contract).codec;
+                assert!(crate::warden::body_codec::is_supported_warden_body_codec(
+                    codec
+                ));
+                if !advertised.contains(&codec) {
+                    advertised.push(codec);
+                }
+            }
+        }
+
+        assert!(advertised.contains(&WardenBodyCodec::Json));
+        assert!(advertised.contains(&WardenBodyCodec::Msgpack));
+        assert!(advertised.contains(&WardenBodyCodec::Protobuf));
+    }
+
+    #[test]
+    fn json_msgpack_protobuf_canonicalize_to_same_request() {
+        let mut expected_digest = None;
+        for codec in [
+            WardenBodyCodec::Json,
+            WardenBodyCodec::Msgpack,
+            WardenBodyCodec::Protobuf,
+        ] {
+            let context = context(bytes(1));
+            let route = WireApiRoute::AdminWardenDeviceBlock;
+            let mut plan = endpoint_plan_for_route(&context, route);
+            plan.codec = codec;
+            let body_shape_plan = body_shape_plan_for_context(&context, plan);
+            let canonical_payload =
+                br#"{"reason_class":"manual_review","confirmation":"block_device_subject"}"#
+                    .to_vec();
+            let canonical = WardenCanonicalBody {
+                schema_version: WARDEN_ACCOUNT_BODY_SHAPE_SCHEMA_VERSION,
+                route_epoch: context.release_epoch,
+                logical_endpoint: plan.logical_endpoint,
+                codec: plan.codec,
+                body_shape_digest: derive_warden_body_shape_digest(&body_shape_plan),
+                context: br#"{"endpoint":"admin_warden_device_block"}"#.to_vec(),
+                payload: canonical_payload.clone(),
+                nonce: b"nonce_AAAAAAAAAAAAAAAA".to_vec(),
+                proof: b"proof_1".to_vec(),
+            };
+            let body = encode_body_variant_bytes(plan, &body_shape_plan, &canonical);
+            let routed_envelope = routed_envelope(&context, plan, &body_shape_plan);
+            let resolution = RouteResolution {
+                route,
+                params: BTreeMap::new(),
+                method: Method::POST,
+                context,
+                plan,
+                body_shape_plan,
+                codegen_variant_plan: derive_warden_account_codegen_variant_plan(
+                    context.account_variant_root,
+                )
+                .expect("codegen plan"),
+                routed_envelope,
+            };
+
+            let decoded = decode_warden_body_variant_payload(&resolution, &body, 1024)
+                .expect("derived body variant should decode");
+
+            assert_eq!(decoded.payload, canonical_payload);
+            if let Some(expected) = expected_digest {
+                assert_eq!(decoded.canonical_logical_request_digest, expected);
+            } else {
+                expected_digest = Some(decoded.canonical_logical_request_digest);
+            }
+        }
+    }
+
+    #[test]
+    fn body_variant_decoder_installs_canonical_logical_payload() {
         let context = context(bytes(1));
         let route = WireApiRoute::AdminWardenDeviceBlock;
         let plan = endpoint_plan_for_route(&context, route);
@@ -3020,7 +3084,7 @@ mod tests {
             nonce: b"nonce_AAAAAAAAAAAAAAAA".to_vec(),
             proof: b"proof_1".to_vec(),
         };
-        let envelope = encode_warden_json_body_variant(&body_shape_plan, &canonical);
+        let body = encode_body_variant_bytes(plan, &body_shape_plan, &canonical);
         let routed_envelope = routed_envelope(&context, plan, &body_shape_plan);
         let resolution = RouteResolution {
             route,
@@ -3036,17 +3100,17 @@ mod tests {
             routed_envelope,
         };
 
-        let decoded = decode_warden_body_variant_payload(
-            &resolution,
-            &serde_json::to_vec(&envelope).unwrap(),
-            1024,
-        )
-        .expect("derived body variant should decode");
+        let decoded = decode_warden_body_variant_payload(&resolution, &body, 1024)
+            .expect("derived body variant should decode");
 
         assert_eq!(decoded.payload, canonical_payload);
         assert_eq!(
             decoded.canonical_logical_request_digest,
             canonical_warden_body_digest(&canonical)
+        );
+        assert_eq!(
+            decoded.encoded_body.raw_transport_digest,
+            raw_warden_transport_body_digest(plan.codec, &body)
         );
     }
 
@@ -3067,7 +3131,7 @@ mod tests {
             nonce: b"nonce_AAAAAAAAAAAAAAAA".to_vec(),
             proof: b"proof_1".to_vec(),
         };
-        let envelope = encode_warden_json_body_variant(&body_shape_plan, &canonical);
+        let body = encode_body_variant_bytes(plan, &body_shape_plan, &canonical);
         let routed_envelope = routed_envelope(&context, plan, &body_shape_plan);
         let resolution = RouteResolution {
             route,
@@ -3083,12 +3147,8 @@ mod tests {
             routed_envelope,
         };
 
-        let error = decode_warden_body_variant_payload(
-            &resolution,
-            &serde_json::to_vec(&envelope).unwrap(),
-            1024,
-        )
-        .expect_err("stale body route epoch should be rejected");
+        let error = decode_warden_body_variant_payload(&resolution, &body, 1024)
+            .expect_err("stale body route epoch should be rejected");
 
         assert_eq!(error.code(), "invalid_warden_body_shape");
     }
@@ -3110,7 +3170,7 @@ mod tests {
             nonce: b"nonce_AAAAAAAAAAAAAAAA".to_vec(),
             proof: b"proof_1".to_vec(),
         };
-        let envelope = encode_warden_json_body_variant(&body_shape_plan, &canonical);
+        let body = encode_specific_body_variant_bytes(plan.codec, &body_shape_plan, &canonical);
         let routed_envelope = routed_envelope(&context, plan, &body_shape_plan);
         let resolution = RouteResolution {
             route,
@@ -3126,12 +3186,8 @@ mod tests {
             routed_envelope,
         };
 
-        let error = decode_warden_body_variant_payload(
-            &resolution,
-            &serde_json::to_vec(&envelope).unwrap(),
-            1024,
-        )
-        .expect_err("wrong body shape digest rejects");
+        let error = decode_warden_body_variant_payload(&resolution, &body, 1024)
+            .expect_err("wrong body shape digest rejects");
 
         assert_eq!(error.code(), "invalid_warden_body_shape");
     }
@@ -3142,18 +3198,23 @@ mod tests {
         let route = WireApiRoute::AdminWardenDeviceBlock;
         let plan = endpoint_plan_for_route(&context, route);
         let body_shape_plan = body_shape_plan_for_context(&context, plan);
+        let wrong_codec = if plan.codec == WardenBodyCodec::Json {
+            WardenBodyCodec::Msgpack
+        } else {
+            WardenBodyCodec::Json
+        };
         let canonical = WardenCanonicalBody {
             schema_version: WARDEN_ACCOUNT_BODY_SHAPE_SCHEMA_VERSION,
             route_epoch: context.release_epoch,
             logical_endpoint: plan.logical_endpoint,
-            codec: WardenBodyCodec::Msgpack,
+            codec: wrong_codec,
             body_shape_digest: derive_warden_body_shape_digest(&body_shape_plan),
             context: br#"{"endpoint":"admin_warden_device_block"}"#.to_vec(),
             payload: br#"{"reason_class":"manual_review"}"#.to_vec(),
             nonce: b"nonce_AAAAAAAAAAAAAAAA".to_vec(),
             proof: b"proof_1".to_vec(),
         };
-        let envelope = encode_warden_json_body_variant(&body_shape_plan, &canonical);
+        let body = encode_specific_body_variant_bytes(plan.codec, &body_shape_plan, &canonical);
         let routed_envelope = routed_envelope(&context, plan, &body_shape_plan);
         let resolution = RouteResolution {
             route,
@@ -3169,12 +3230,8 @@ mod tests {
             routed_envelope,
         };
 
-        let error = decode_warden_body_variant_payload(
-            &resolution,
-            &serde_json::to_vec(&envelope).unwrap(),
-            1024,
-        )
-        .expect_err("wrong codec rejects");
+        let error = decode_warden_body_variant_payload(&resolution, &body, 1024)
+            .expect_err("wrong codec rejects");
 
         assert_eq!(error.code(), "invalid_warden_body_shape");
     }

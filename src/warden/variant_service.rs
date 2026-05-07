@@ -13,7 +13,8 @@ use fun_warden_core::{
     DeviceVariantSuperinstructionStrategyDigest, ExecutionMode, PackageValidationStatus,
     PolicyDecision, ProtectedFunctionId, ProtectedPackageId, SignedVariantSelectionReceipt,
     ValidatedDeviceSubject, WARDEN_VM_PROGRAM_RUNTIME_BINDING_SCHEMA_VERSION,
-    WardenAccountCodegenVariantPlan, WardenProtectionCoverage, WardenProtectionCoverageRequirement,
+    WardenAccountCodegenVariantPlan, WardenClientHighAssurancePolicy,
+    WardenClientHighAssuranceReport, WardenProtectionCoverage, WardenProtectionCoverageRequirement,
     WardenRuntimeBinaryDigest, WardenRuntimeGenerationId, WardenVmProgramRuntimeBinding,
     WardenVmProgramUnlockCachePolicy, WardenVmProgramUnlockClass,
 };
@@ -393,6 +394,8 @@ struct WardenVmProgramUnlockRequest {
     policy_epoch: u64,
     unlock_ttl_ms: Option<u64>,
     public_digest_prefix_allowed: Option<bool>,
+    client_high_assurance_report: Option<WardenClientHighAssuranceReport>,
+    client_high_assurance_policy: Option<WardenClientHighAssurancePolicy>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1564,6 +1567,12 @@ async fn issue_vm_program_unlock_inner(
     let unlock_ttl_ms = body
         .unlock_ttl_ms
         .unwrap_or(DEFAULT_VM_PROGRAM_UNLOCK_MATERIAL_TTL_MS);
+    let client_high_assurance_report = body
+        .client_high_assurance_report
+        .unwrap_or_else(WardenClientHighAssuranceReport::software_only);
+    let client_high_assurance_policy = body
+        .client_high_assurance_policy
+        .unwrap_or_else(WardenClientHighAssurancePolicy::software_only);
     ensure_unlock_material_ttl_fits_ticket(
         body.run_gate.now_epoch_ms,
         body.run_gate.ticket.expires_at_epoch_ms,
@@ -1576,6 +1585,8 @@ async fn issue_vm_program_unlock_inner(
             run_gate: body.run_gate.as_input(),
             hardware_run_proof: &body.hardware_run_proof,
             runtime_binding,
+            client_high_assurance_report,
+            client_high_assurance_policy,
             sealed_vm_program_digest,
             program_key_commitment_digest,
             function_id: body.function_id,

@@ -75,17 +75,23 @@ hardening acceptance matrix lives in
   subject. The authenticated manifest contains compact endpoint shape IDs,
   body-shape plans, codec/body/header shape IDs, dynamic protobuf descriptor
   commitments, validity windows, and a route-family digest; it never lists
-  concrete Warden paths. The hosted UI bundles no Warden variant IDs, no Warden
-  variant catalog, and no concrete Warden variant paths; it derives concrete
+  concrete Warden paths. The manifest payload is signed with Ed25519 over
+  canonical Rust bytes and is delivered as a `WardenSignedRouteManifest`. The
+  hosted UI bundles no Warden variant IDs, no Warden variant catalog, no
+  concrete Warden variant paths, and no handwritten cryptographic route
+  derivation; it loads the Rust/Wasm derive module on demand, verifies the
+  pinned route-manifest public key, and asks that module to derive concrete
   paths, query names, header names, cookie-style route binding material, and
-  protected POST body envelopes on demand from the actor's manifest after
-  capability discovery. Derived binding values carry only nonce/body/codec/
+  protected POST body envelopes after capability discovery. Derived binding
+  values carry only nonce/body/codec/
   family/date commitments and request-counter proofs, never bearer tokens, raw
   hardware IDs, full account IDs, or full digest material. Browser clients send
   the cookie-style binding envelope through a derived opaque header; non-browser
-  clients may send equivalent cookie-style headers. Protected Warden JSON bodies
-  vary field names, fragment containers, and proof/commitment slot placement per
-  account/date/release/endpoint, then canonicalize back to the logical request
+  clients may send equivalent cookie-style headers. Protected Warden bodies use
+  the manifest-advertised JSON, MessagePack, or stable protobuf envelope codec;
+  JSON varies field names, MessagePack varies slot order, and protobuf carries
+  manifest-bound slots. All codecs preserve raw transport bytes, verify a raw
+  transport digest, and canonicalize back to the same logical request digest
   before authorization or handler parsing. That bootstrap route currently
   requires the `developer` account role. Variant ticket, VM program bundle, and
   VM program unlock paths also bind a fresh per-request nonce carried in a
@@ -129,7 +135,11 @@ hardening acceptance matrix lives in
   opaque under the `o8/...` route family, while loopback-readable aliases use
   `api/admin/observer/...` when readable routes are explicitly enabled. Route
   discovery is authenticated and returns only routes backed by the caller's
-  observer capabilities.
+  observer capabilities. The bridge includes compressed protobuf bundle ingest
+  for telemetry, benchmark, diagnostics, and Warden workflow bundles; summary
+  and paged-detail reads require `observer_artifacts_read`, ingest requires
+  `observer_artifacts_write`, and raw `.funpb.zst` download requires
+  `observer_artifacts_raw_read`.
 - The observer bridge maps backend accounts, sessions, tickets, and
   capabilities into `fun_observer_core::AuthContext`; `fun-observer-core` does
   not parse backend bearer tokens. Raw artifacts require
@@ -274,7 +284,7 @@ audit/build, and gitleaks.
 
 Local PostgreSQL is provided by Docker Compose:
 
-```powershell
+```text
 copy .env.example .env
 docker compose up -d postgres
 ```
@@ -321,6 +331,15 @@ signatures, artifact lookup, and abuse discriminators. Domain key IDs such as
 `warden:device_lookup:v1` are stored or returned where an envelope needs a
 verifier label; raw Warden key material is never logged or returned.
 
+Warden route manifests are signed by the backend with
+`FUN_BACKEND_WARDEN_ROUTE_MANIFEST_SIGNING_KEY_BASE64` and labeled by
+`FUN_BACKEND_WARDEN_ROUTE_MANIFEST_SIGNING_KEY_ID`. Hosted clients must pin the
+corresponding Ed25519 public key in
+`VITE_FUN_WARDEN_ROUTE_MANIFEST_PUBLIC_KEY_HEX`; without that pin the client
+refuses protected Warden manifests. The client-side route/body derivation module
+is loaded from `VITE_FUN_WARDEN_DERIVE_WASM_URL` or the default hosted Wasm
+asset path.
+
 Durable encrypted blobs load every configured data key whose environment name
 matches `FUN_BACKEND_DATA_KEY_<KEY_ID>_BASE64`. Key IDs are normalized to
 lowercase strict ASCII labels and `FUN_BACKEND_ACTIVE_DATA_KEY_ID` must match a
@@ -329,7 +348,7 @@ as long as their key material is loaded.
 
 Run a dry-run before changing or retiring data keys:
 
-```powershell
+```text
 cargo run --bin rotate-data-keys -- --from v1 --to v2 --dry-run
 cargo run --bin rotate-data-keys -- --all-old --to active --batch-size 500
 ```
@@ -376,7 +395,7 @@ account, revokes sessions/tickets, deletes credentials and verification tokens,
 removes role/private-metadata/account-history rows, unlinks Warden devices, and
 keeps only pseudonymous audit metadata.
 
-```powershell
+```text
 cargo run --bin privacy-maintenance -- cleanup
 cargo run --bin privacy-maintenance -- delete-account --subject-id <subject_uuid> --confirm-subject-id <subject_uuid> --actor-account-id <actor_account_uuid>
 ```
@@ -400,7 +419,7 @@ auth burst, Warden admin search, and artifact upload smoke tests, and use the
 SQL explain scripts for indexed auth lookup and admin-search query plans. The
 current runbook and baseline table are in [`docs/performance.md`](docs/performance.md).
 
-```powershell
+```text
 $env:DATABASE_URL="postgres://fun_backend:fun_backend_dev_password@127.0.0.1:5432/fun_backend"
 sqlx database create
 sqlx migrate run
@@ -408,7 +427,7 @@ cargo sqlx prepare -- --all-targets --all-features
 cargo run
 ```
 
-```powershell
+```text
 cd frontend
 npm install
 npm run check

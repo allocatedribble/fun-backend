@@ -1980,6 +1980,7 @@ dependencies = [
  "fun-telemetry-proto",
  "object_store",
  "parquet",
+ "prost",
  "schemars",
  "serde",
  "serde_json",
@@ -1988,6 +1989,7 @@ dependencies = [
  "toml",
  "tracing",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -1997,6 +1999,7 @@ dependencies = [
  "async-trait",
  "camino",
  "fun-data",
+ "prost",
  "schemars",
  "serde",
  "serde_json",
@@ -2004,6 +2007,7 @@ dependencies = [
  "time",
  "tracing",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -2013,7 +2017,11 @@ dependencies = [
  "blake3",
  "fun-telemetry-proto",
  "prost",
+ "schemars",
+ "serde",
  "thiserror",
+ "tracing",
+ "tracing-subscriber",
  "zstd",
 ]
 
@@ -2038,13 +2046,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "fun-warden-build-policy"
+version = "0.1.0"
+
+[[package]]
 name = "fun-warden-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "ed25519-dalek",
+ "fun-warden-build-policy",
  "serde",
  "serde_json",
  "sha2",
+ "thiserror",
 ]
 
 [[package]]
@@ -2086,6 +2101,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
+ "fun-warden-build-policy",
  "fun-warden-core",
  "fun-warden-protocol",
  "serde",
@@ -2099,6 +2115,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
+ "fun-warden-build-policy",
  "fun-warden-core",
  "fun-warden-variant-runtime",
  "serde",

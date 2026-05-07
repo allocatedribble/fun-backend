@@ -2,6 +2,7 @@ use salvo::{http::ParseError, prelude::Request};
 use serde::de::DeserializeOwned;
 
 use crate::error::BackendError;
+use fun_warden_core::WardenEncodedBody;
 
 #[derive(Debug, Clone)]
 pub struct CanonicalJsonPayload {
@@ -10,6 +11,10 @@ pub struct CanonicalJsonPayload {
 
 pub fn install_canonical_json_payload(req: &mut Request, bytes: Vec<u8>) {
     req.extensions_mut().insert(CanonicalJsonPayload { bytes });
+}
+
+pub fn install_warden_encoded_body(req: &mut Request, body: WardenEncodedBody) {
+    req.extensions_mut().insert(body);
 }
 
 pub async fn parse_json_limited<T>(
