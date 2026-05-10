@@ -45,6 +45,10 @@ pub(crate) fn config(
         warden_root_key: *b"fun-warden-root-key-dev-00000001",
         data_keys,
         active_data_key_id: "v1".to_owned(),
+        // Tests run on loopback with the in-memory Warden variant store, so
+        // dev_mode is the only configuration that lets `AppState::try_new`
+        // pass the runtime durability guard.
+        dev_mode: true,
         dev_return_verification_token,
         registration_default_role,
         db_pool: DbPoolConfig::test_fast(),

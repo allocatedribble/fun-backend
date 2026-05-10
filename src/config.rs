@@ -436,6 +436,7 @@ pub struct Config {
     pub warden_root_key: [u8; KEY_BYTES],
     pub data_keys: BTreeMap<String, [u8; KEY_BYTES]>,
     pub active_data_key_id: String,
+    pub dev_mode: bool,
     pub dev_return_verification_token: bool,
     pub registration_default_role: RegistrationDefaultRole,
     pub db_pool: DbPoolConfig,
@@ -460,6 +461,7 @@ impl fmt::Debug for Config {
             .field("warden_root_key", &"<redacted:32>")
             .field("data_key_ids", &self.data_keys.keys().collect::<Vec<_>>())
             .field("active_data_key_id", &self.active_data_key_id)
+            .field("dev_mode", &self.dev_mode)
             .field(
                 "dev_return_verification_token",
                 &self.dev_return_verification_token,
@@ -532,6 +534,7 @@ impl Config {
             warden_root_key,
             data_keys,
             active_data_key_id,
+            dev_mode,
             dev_return_verification_token,
             registration_default_role,
             db_pool,
@@ -1281,6 +1284,7 @@ mod tests {
             warden_root_key: *b"fun-warden-root-key-dev-00000001",
             data_keys,
             active_data_key_id: "v1".to_owned(),
+            dev_mode: false,
             dev_return_verification_token: false,
             registration_default_role: RegistrationDefaultRole::None,
             db_pool: DbPoolConfig::test_fast(),

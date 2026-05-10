@@ -658,6 +658,7 @@ mod tests {
             warden_root_key: *b"fun-warden-root-key-dev-00000001",
             data_keys,
             active_data_key_id: active_key_id.to_owned(),
+            dev_mode: false,
             dev_return_verification_token: false,
             registration_default_role: RegistrationDefaultRole::None,
             db_pool: DbPoolConfig::test_fast(),

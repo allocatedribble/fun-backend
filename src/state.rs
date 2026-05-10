@@ -12,7 +12,7 @@ use crate::{
     passwords::PasswordWorkQueue,
     rate_limit::AbuseRateLimiter,
     tokens::{LookupHasher, WardenHmacKeys},
-    warden::variant_service::WardenVariantServiceState,
+    warden::{stores::WardenVariantStoreDurability, variant_service::WardenVariantServiceState},
     wire_api::{WardenRouteNonceReplayCache, WardenRouteVariantCache},
 };
 
@@ -51,6 +51,8 @@ impl AppState {
         let abuse_hasher = warden_hmac
             .hasher(crate::tokens::WardenHmacDomain::AbuseDiscriminator)
             .clone();
+        let warden_variants = Arc::new(WardenVariantServiceState::default());
+        enforce_runtime_durability_guard(config.dev_mode, warden_variants.store_durability())?;
         Ok(Self {
             pool,
             crypto: CryptoRegistry::from_config(&config),
@@ -58,7 +60,7 @@ impl AppState {
             email_lookup_hasher: LookupHasher::new(config.email_lookup_key),
             abuse_hasher,
             warden_hmac,
-            warden_variants: Arc::new(WardenVariantServiceState::default()),
+            warden_variants,
             observer: Arc::new(observer),
             password_work_queue: Arc::new(PasswordWorkQueue::new(config.password_work)),
             rate_limiter: AbuseRateLimiter::with_config(config.rate_limiter.clone()),
@@ -74,5 +76,58 @@ impl AppState {
     #[must_use]
     pub fn uptime_ms(&self) -> u128 {
         self.started_at.elapsed().as_millis()
+    }
+}
+
+/// Enforce that production startup uses a durable Warden variant store. The
+/// only currently shipped store is the in-memory `EphemeralDevOnly` backend,
+/// so production deploys must opt in to dev mode (`FUN_BACKEND_DEV_MODE=true`)
+/// until a durable store is wired. Returning an error here makes startup fail
+/// loudly rather than silently serving Warden traffic from a process-local
+/// catalog that disappears on every restart.
+fn enforce_runtime_durability_guard(
+    dev_mode: bool,
+    durability: WardenVariantStoreDurability,
+) -> Result<(), BackendError> {
+    if dev_mode || durability.production_safe() {
+        return Ok(());
+    }
+    Err(BackendError::Config(
+        "Warden variant store is EphemeralDevOnly but FUN_BACKEND_DEV_MODE=true is not set; \
+         production startup requires a durable Warden variant store backend."
+            .to_owned(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WardenVariantStoreDurability, enforce_runtime_durability_guard};
+
+    #[test]
+    fn ephemeral_store_in_production_fails_runtime_guard() {
+        let result =
+            enforce_runtime_durability_guard(false, WardenVariantStoreDurability::EphemeralDevOnly);
+        let error = result.expect_err("ephemeral store in production must fail startup");
+        // The public-facing safe_message must not echo any internal store
+        // identifiers; the inner Config error string is for operators.
+        assert_eq!(error.code(), "configuration_error");
+    }
+
+    #[test]
+    fn ephemeral_store_in_dev_mode_passes_runtime_guard() {
+        assert!(
+            enforce_runtime_durability_guard(true, WardenVariantStoreDurability::EphemeralDevOnly)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn durable_store_passes_runtime_guard_regardless_of_dev_mode() {
+        assert!(
+            enforce_runtime_durability_guard(false, WardenVariantStoreDurability::Durable).is_ok()
+        );
+        assert!(
+            enforce_runtime_durability_guard(true, WardenVariantStoreDurability::Durable).is_ok()
+        );
     }
 }
