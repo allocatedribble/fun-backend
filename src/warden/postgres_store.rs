@@ -19,7 +19,34 @@ use sqlx::PgPool;
 
 use crate::error::BackendError;
 
-use super::stores::{RouteManifestStore, RuntimeEvidenceStore};
+use super::stores::{
+    EquivalenceKey, EquivalenceStore, RouteManifestStore, RuntimeEvidenceStore,
+    StoredEquivalenceCertification,
+};
+
+/// Split a u128 into the two i64 halves we store in the
+/// `warden_equivalence_certifications` table. PostgreSQL's bigint is i64;
+/// reinterpreting the two halves bit-for-bit (without sign extension) keeps
+/// `(high, low) -> u128` recovery exact in `recover_function_id_u128`.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "u128 to (i64, i64) is a bit-preserving split; recover_function_id_u128 is the inverse"
+)]
+const fn split_function_id_u128(value: u128) -> (i64, i64) {
+    let high = (value >> 64) as u64;
+    let low = (value & 0x_FFFF_FFFF_FFFF_FFFF) as u64;
+    (high as i64, low as i64)
+}
+
+#[allow(
+    clippy::cast_sign_loss,
+    dead_code,
+    reason = "i64 to u64 reinterprets the bits we wrote in split_function_id_u128; will be live once a load-by-package path returns full EquivalenceKeys"
+)]
+const fn recover_function_id_u128(high: i64, low: i64) -> u128 {
+    ((high as u64 as u128) << 64) | (low as u64 as u128)
+}
 
 /// Durable counter-style implementation of [`RuntimeEvidenceStore`] backed by
 /// the `warden_runtime_evidence` audit table introduced in migration 0013.
@@ -160,12 +187,164 @@ impl RouteManifestStore for PostgresRouteManifestStore {
     }
 }
 
+/// Durable Postgres-backed implementation of [`EquivalenceStore`].
+///
+/// Each `(package_digest, function_id, function_descriptor_digest)` row
+/// stores the certification's `function_contract_digest`,
+/// `equivalence_digest`, and the optional `fuzz_seed_summary_digest`. Re-
+/// stores against the same key UPSERT (PRIMARY KEY conflict path).
+#[derive(Debug, Clone)]
+pub(crate) struct PostgresEquivalenceStore {
+    pool: PgPool,
+}
+
+impl PostgresEquivalenceStore {
+    #[allow(
+        dead_code,
+        reason = "wired in once PostgresWardenVariantStores composes all seven sub-stores"
+    )]
+    pub(crate) fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl EquivalenceStore for PostgresEquivalenceStore {
+    async fn store_equivalence_certification(
+        &self,
+        key: EquivalenceKey,
+        certification: StoredEquivalenceCertification,
+    ) {
+        let (function_id_high, function_id_low) = split_function_id_u128(key.function_id);
+        let fuzz_seed = certification
+            .fuzz_seed_summary_digest
+            .as_ref()
+            .map(<[u8; 32]>::as_slice);
+
+        if let Err(error) = sqlx::query!(
+            r#"
+            INSERT INTO warden_equivalence_certifications (
+                package_digest,
+                function_id_high,
+                function_id_low,
+                function_descriptor_digest,
+                function_contract_digest,
+                equivalence_digest,
+                fuzz_seed_summary_digest
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (
+                package_digest,
+                function_id_high,
+                function_id_low,
+                function_descriptor_digest
+            ) DO UPDATE SET
+                function_contract_digest = EXCLUDED.function_contract_digest,
+                equivalence_digest = EXCLUDED.equivalence_digest,
+                fuzz_seed_summary_digest = EXCLUDED.fuzz_seed_summary_digest,
+                updated_at = now()
+            "#,
+            key.package_digest.as_slice(),
+            function_id_high,
+            function_id_low,
+            key.function_descriptor_digest.as_slice(),
+            certification.function_contract_digest.as_slice(),
+            certification.equivalence_digest.as_slice(),
+            fuzz_seed,
+        )
+        .execute(&self.pool)
+        .await
+        {
+            tracing::error!(
+                target: "fun_backend::warden::postgres_store",
+                error = %error,
+                "failed to upsert warden equivalence certification"
+            );
+        }
+    }
+
+    async fn load_equivalence_certification(
+        &self,
+        key: EquivalenceKey,
+    ) -> Option<StoredEquivalenceCertification> {
+        let (function_id_high, function_id_low) = split_function_id_u128(key.function_id);
+
+        let row = match sqlx::query!(
+            r#"
+            SELECT
+                function_contract_digest,
+                equivalence_digest,
+                fuzz_seed_summary_digest
+            FROM warden_equivalence_certifications
+            WHERE package_digest = $1
+              AND function_id_high = $2
+              AND function_id_low = $3
+              AND function_descriptor_digest = $4
+            "#,
+            key.package_digest.as_slice(),
+            function_id_high,
+            function_id_low,
+            key.function_descriptor_digest.as_slice(),
+        )
+        .fetch_optional(&self.pool)
+        .await
+        {
+            Ok(row) => row?,
+            Err(error) => {
+                tracing::error!(
+                    target: "fun_backend::warden::postgres_store",
+                    error = %error,
+                    "failed to load warden equivalence certification"
+                );
+                return None;
+            }
+        };
+
+        let function_contract_digest = bytes_to_digest32(&row.function_contract_digest)?;
+        let equivalence_digest = bytes_to_digest32(&row.equivalence_digest)?;
+        let fuzz_seed_summary_digest = row
+            .fuzz_seed_summary_digest
+            .as_deref()
+            .and_then(bytes_to_digest32);
+
+        Some(StoredEquivalenceCertification {
+            function_contract_digest,
+            equivalence_digest,
+            fuzz_seed_summary_digest,
+        })
+    }
+}
+
+/// Decode a Postgres-fetched bytea slice back into `[u8; 32]` for callers
+/// expecting fixed-size digests. Returns `None` (with a tracing error) if
+/// the row's bytes are corrupt — the call site treats that the same as
+/// "row not found" so partial reads don't crash the runtime.
+fn bytes_to_digest32(bytes: &[u8]) -> Option<[u8; 32]> {
+    match <[u8; 32]>::try_from(bytes) {
+        Ok(digest) => Some(digest),
+        Err(_) => {
+            tracing::error!(
+                target: "fun_backend::warden::postgres_store",
+                actual_len = bytes.len(),
+                "warden store fetched a digest column with unexpected byte length"
+            );
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use sqlx::PgPool;
 
-    use super::{PostgresRouteManifestStore, PostgresRuntimeEvidenceStore};
-    use crate::warden::stores::{RouteManifestStore, RuntimeEvidenceStore};
+    use super::{
+        PostgresEquivalenceStore, PostgresRouteManifestStore, PostgresRuntimeEvidenceStore,
+        recover_function_id_u128, split_function_id_u128,
+    };
+    use crate::warden::stores::{
+        EquivalenceKey, EquivalenceStore, RouteManifestStore, RuntimeEvidenceStore,
+        StoredEquivalenceCertification,
+    };
 
     #[sqlx::test(migrations = "./migrations")]
     async fn record_runtime_evidence_returns_monotonic_count(pool: PgPool) {
@@ -269,5 +448,151 @@ mod tests {
         let error = outcome.expect_err("u64::MAX must not coerce to i64 for the audit table");
 
         assert_eq!(error.code(), "warden_route_manifest_release_epoch_overflow");
+    }
+
+    #[test]
+    fn split_and_recover_round_trip_u128() {
+        for value in [
+            0_u128,
+            1_u128,
+            u128::MAX,
+            u64::MAX as u128,
+            (u64::MAX as u128) + 1,
+            0x_DEAD_BEEF_CAFE_BABE_DEAD_BEEF_CAFE_BABE_u128,
+        ] {
+            let (high, low) = split_function_id_u128(value);
+            assert_eq!(recover_function_id_u128(high, low), value);
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn store_and_load_equivalence_certification_round_trips(pool: PgPool) {
+        let store = PostgresEquivalenceStore::new(pool);
+
+        let key = EquivalenceKey {
+            package_digest: [1_u8; 32],
+            function_id: 0x_DEAD_BEEF_CAFE_BABE_DEAD_BEEF_CAFE_BABE_u128,
+            function_descriptor_digest: [2_u8; 32],
+        };
+        let certification = StoredEquivalenceCertification {
+            function_contract_digest: [3_u8; 32],
+            equivalence_digest: [4_u8; 32],
+            fuzz_seed_summary_digest: Some([5_u8; 32]),
+        };
+
+        store
+            .store_equivalence_certification(key, certification.clone())
+            .await;
+
+        let loaded = store
+            .load_equivalence_certification(key)
+            .await
+            .expect("just-stored certification should round-trip");
+
+        assert_eq!(
+            loaded.function_contract_digest,
+            certification.function_contract_digest
+        );
+        assert_eq!(loaded.equivalence_digest, certification.equivalence_digest);
+        assert_eq!(
+            loaded.fuzz_seed_summary_digest,
+            certification.fuzz_seed_summary_digest
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn load_equivalence_certification_returns_none_for_unknown_key(pool: PgPool) {
+        let store = PostgresEquivalenceStore::new(pool);
+        let key = EquivalenceKey {
+            package_digest: [9_u8; 32],
+            function_id: 12345,
+            function_descriptor_digest: [10_u8; 32],
+        };
+        assert!(store.load_equivalence_certification(key).await.is_none());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn store_equivalence_certification_upserts_on_repeat_key(pool: PgPool) {
+        let store = PostgresEquivalenceStore::new(pool);
+
+        let key = EquivalenceKey {
+            package_digest: [11_u8; 32],
+            function_id: 42,
+            function_descriptor_digest: [12_u8; 32],
+        };
+
+        let first = StoredEquivalenceCertification {
+            function_contract_digest: [13_u8; 32],
+            equivalence_digest: [14_u8; 32],
+            fuzz_seed_summary_digest: None,
+        };
+        let second = StoredEquivalenceCertification {
+            function_contract_digest: [15_u8; 32],
+            equivalence_digest: [16_u8; 32],
+            fuzz_seed_summary_digest: Some([17_u8; 32]),
+        };
+
+        store.store_equivalence_certification(key, first).await;
+        store
+            .store_equivalence_certification(key, second.clone())
+            .await;
+
+        let loaded = store
+            .load_equivalence_certification(key)
+            .await
+            .expect("upserted certification should be present");
+
+        assert_eq!(
+            loaded.function_contract_digest,
+            second.function_contract_digest
+        );
+        assert_eq!(loaded.equivalence_digest, second.equivalence_digest);
+        assert_eq!(
+            loaded.fuzz_seed_summary_digest,
+            second.fuzz_seed_summary_digest
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn store_equivalence_certification_keys_are_independent(pool: PgPool) {
+        // Different (package_digest, function_id, function_descriptor_digest)
+        // tuples must not collide. Lock in: changing one component picks a
+        // different row, never overwrites.
+        let store = PostgresEquivalenceStore::new(pool);
+
+        let key_a = EquivalenceKey {
+            package_digest: [21_u8; 32],
+            function_id: 100,
+            function_descriptor_digest: [22_u8; 32],
+        };
+        let key_b = EquivalenceKey {
+            package_digest: [21_u8; 32],
+            function_id: 101, // only the function id differs
+            function_descriptor_digest: [22_u8; 32],
+        };
+
+        let cert_a = StoredEquivalenceCertification {
+            function_contract_digest: [30_u8; 32],
+            equivalence_digest: [31_u8; 32],
+            fuzz_seed_summary_digest: None,
+        };
+        let cert_b = StoredEquivalenceCertification {
+            function_contract_digest: [40_u8; 32],
+            equivalence_digest: [41_u8; 32],
+            fuzz_seed_summary_digest: None,
+        };
+
+        store
+            .store_equivalence_certification(key_a, cert_a.clone())
+            .await;
+        store
+            .store_equivalence_certification(key_b, cert_b.clone())
+            .await;
+
+        let loaded_a = store.load_equivalence_certification(key_a).await.unwrap();
+        let loaded_b = store.load_equivalence_certification(key_b).await.unwrap();
+
+        assert_eq!(loaded_a.equivalence_digest, cert_a.equivalence_digest);
+        assert_eq!(loaded_b.equivalence_digest, cert_b.equivalence_digest);
     }
 }
