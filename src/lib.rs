@@ -21,6 +21,7 @@ pub mod rate_limit;
 pub mod redaction;
 mod request_body;
 pub mod rotation;
+mod routes;
 pub mod state;
 #[cfg(test)]
 mod test_support;
@@ -101,123 +102,12 @@ fn api_router(
     body_limits: RequestBodyLimits,
     path: impl Fn(WireApiRoute) -> &'static str + Copy,
 ) -> Router {
-    Router::new()
-        .hoop(SecureMaxSize::new(body_limits.max_json_body_bytes()))
-        .push(Router::with_path(path(WireApiRoute::Health)).get(http::ready))
-        .push(Router::with_path(path(WireApiRoute::HealthLive)).get(http::live))
-        .push(Router::with_path(path(WireApiRoute::HealthReady)).get(http::ready))
-        .push(Router::with_path(path(WireApiRoute::Metrics)).get(http::metrics))
-        .push(
-            Router::with_path(path(WireApiRoute::AccountRegister)).post(accounts::register_account),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AccountVerifyEmail)).post(accounts::verify_email),
-        )
-        .push(Router::with_path(path(WireApiRoute::AccountLogin)).post(accounts::login_account))
-        .push(Router::with_path(path(WireApiRoute::AuthTicketIssue)).post(auth::request_ticket))
-        .push(Router::with_path(path(WireApiRoute::AuthTicketVerify)).post(auth::verify_ticket))
-        .push(Router::with_path(path(WireApiRoute::AuthTicketRevoke)).post(auth::revoke_ticket))
-        .push(Router::with_path(path(WireApiRoute::AuthLogout)).post(auth::logout))
-        .push(Router::with_path(path(WireApiRoute::ProfileMe)).get(auth::profile_me))
-        .push(
-            Router::with_path(path(WireApiRoute::ProfileCapabilities))
-                .get(auth::profile_capabilities),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::WardenWireRoutes))
-                .get(wire_api::issue_warden_wire_routes),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverRoutes))
-                .get(observer_bridge::route_discovery),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverArtifactsCollection))
-                .get(observer_bridge::list_artifacts)
-                .post(observer_bridge::register_artifact),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverArtifactDetail))
-                .get(observer_bridge::get_artifact),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverArtifactRaw))
-                .get(observer_bridge::get_raw_artifact),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverTelemetryBundles))
-                .post(observer_bridge::ingest_telemetry_bundle),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverTelemetryBundleDetail))
-                .get(observer_bridge::read_telemetry_bundle),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverTelemetryBundleRaw))
-                .get(observer_bridge::download_telemetry_bundle),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverReportsCollection))
-                .get(observer_bridge::list_reports),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverReportGenerate))
-                .post(observer_bridge::generate_report),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverReportDetail))
-                .get(observer_bridge::get_report),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverBenchmarkRuns))
-                .get(observer_bridge::list_benchmark_runs),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverBenchmarkBundles))
-                .post(observer_bridge::ingest_benchmark_bundle),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverBenchmarkRunDetail))
-                .get(observer_bridge::get_benchmark_run),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverBenchmarkCompare))
-                .get(observer_bridge::compare_benchmarks),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverDiagnosticBundles))
-                .post(observer_bridge::ingest_diagnostic_bundle),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverDx12Parity))
-                .get(observer_bridge::dx12_parity),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverDx12Regression))
-                .get(observer_bridge::dx12_regression),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverDatasetsCollection))
-                .post(observer_bridge::register_dataset),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverDatasetSummary))
-                .get(observer_bridge::dataset_summary),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverDatasetTable))
-                .get(observer_bridge::dataset_table),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminObserverWardenWorkflowBundles))
-                .post(observer_bridge::ingest_warden_workflow_bundle),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminUserRoleGrant))
-                .post(admin_roles::grant_user_role),
-        )
-        .push(
-            Router::with_path(path(WireApiRoute::AdminUserRoleRevoke))
-                .delete(admin_roles::revoke_user_role),
-        )
+    let api = Router::new().hoop(SecureMaxSize::new(body_limits.max_json_body_bytes()));
+    let api = routes::health::register(api, path);
+    let api = routes::accounts::register(api, path);
+    let api = routes::auth::register(api, path);
+    let api = routes::profile::register(api, path);
+    let api = routes::warden::register(api, path);
+    let api = routes::observer::register(api, path);
+    routes::admin::register(api, path)
 }
