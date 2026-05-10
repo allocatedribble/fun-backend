@@ -16,23 +16,47 @@ use crate::{
     wire_api::{WardenRouteNonceReplayCache, WardenRouteVariantCache},
 };
 
+/// Root composition object held by every Salvo handler via `affix_state`.
+///
+/// AppState is the gravitational pull warned against in the project quality
+/// audit: handlers reach into 16 fields covering persistence, configuration,
+/// HTTP-level cryptographic services, observability, application services,
+/// and Warden domain caches. The fields below are grouped by concern so a
+/// future split into focused substates (`WardenAppState`, `RateLimitState`,
+/// etc.) has an obvious starting line. Until that split lands, new service
+/// functions should accept the narrowest dependency set they need rather
+/// than the full `&AppState`.
 #[derive(Debug, Clone)]
 pub struct AppState {
+    // -- persistence + configuration -----------------------------------
     pub pool: PgPool,
     pub config: Arc<Config>,
     pub crypto: CryptoRegistry,
+
+    // -- HTTP-level shared dependencies (token + email lookup hashers,
+    // -- rate limiter that resolves client identity from request headers) -
     pub token_hasher: LookupHasher,
     pub email_lookup_hasher: LookupHasher,
     pub abuse_hasher: LookupHasher,
+    pub rate_limiter: AbuseRateLimiter,
+
+    // -- Warden domain (HMAC roots, variant service, replay/variant
+    // -- caches; this cluster is the natural seed for a `WardenAppState`
+    // -- substate) -----------------------------------------------------
     pub warden_hmac: WardenHmacKeys,
     pub warden_variants: Arc<WardenVariantServiceState>,
-    pub observer: Arc<ObserverCore>,
-    pub password_work_queue: Arc<PasswordWorkQueue>,
-    pub rate_limiter: AbuseRateLimiter,
-    pub db_pool_metrics: DbPoolMetrics,
-    pub metrics: Arc<BackendMetrics>,
     pub warden_route_nonce_cache: Arc<WardenRouteNonceReplayCache>,
     pub warden_route_variant_cache: Arc<WardenRouteVariantCache>,
+
+    // -- application services (long-lived workers + queues) ------------
+    pub password_work_queue: Arc<PasswordWorkQueue>,
+    pub observer: Arc<ObserverCore>,
+
+    // -- observability -------------------------------------------------
+    pub db_pool_metrics: DbPoolMetrics,
+    pub metrics: Arc<BackendMetrics>,
+
+    // -- lifecycle -----------------------------------------------------
     started_at: Instant,
 }
 
