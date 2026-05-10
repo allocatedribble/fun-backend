@@ -1,8 +1,7 @@
 use std::{collections::BTreeMap, time::Duration as StdDuration};
 
-use salvo::prelude::*;
+use salvo::prelude::Request;
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
 use sqlx::{Postgres, Transaction};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -13,9 +12,8 @@ use crate::{
         load_account_capabilities, load_account_role_names, resolve_ticket_capabilities,
         role_display_label,
     },
-    error::{BackendError, render_result},
+    error::BackendError,
     history::{SessionRevokedV1, TicketIssuedV1, TicketRevokedV1, append_account_history},
-    http::state_from_depot,
     idempotency::{self, IdempotencyDecision},
     model::{
         AccountEventKind, AccountStatus, ActorRoleSummary, AuthAudience, AuthCapability,
@@ -25,11 +23,12 @@ use crate::{
     observability::observe_authenticated_actor,
     profile::{ProfileRecord, load_profile_by_account_id},
     rate_limit::{AbuseBucket, AbuseCheck, AbuseLimit, ClientIdentity, labeled_discriminator},
-    request_body::{parse_json_limited, parse_optional_json_limited},
     state::AppState,
     tokens::{generate_secret_token, generate_ticket_token},
     validation::{validate_audience, validate_capabilities},
 };
+
+use super::types::{ActiveSession, ActiveTicket, LogoutSession, TicketRequest};
 
 const REQUEST_TICKET_LIMIT: AbuseLimit = AbuseLimit::new(60, StdDuration::from_secs(60));
 const VERIFY_TICKET_LIMIT: AbuseLimit = AbuseLimit::new(120, StdDuration::from_secs(60));
@@ -37,162 +36,6 @@ const REVOKE_TICKET_LIMIT: AbuseLimit = AbuseLimit::new(20, StdDuration::from_se
 const AUTH_ACCOUNT_LIMIT: AbuseLimit = AbuseLimit::new(120, StdDuration::from_secs(60));
 const AUTH_CLIENT_LIMIT: AbuseLimit = AbuseLimit::new(600, StdDuration::from_secs(60));
 const AUTH_GLOBAL_LIMIT: AbuseLimit = AbuseLimit::new(10_000, StdDuration::from_secs(60));
-
-#[derive(Deserialize)]
-struct TicketRequest {
-    session_token: String,
-    audience: Option<String>,
-    requested_capabilities: Option<Vec<String>>,
-}
-
-#[derive(Deserialize)]
-struct TicketVerifyRequest {
-    ticket: Option<String>,
-    expected_audience: String,
-}
-
-#[derive(Deserialize)]
-struct TicketRevokeRequest {
-    ticket: String,
-}
-
-#[derive(Deserialize)]
-struct LogoutRequest {
-    session_token: Option<String>,
-}
-
-struct ActiveSession {
-    session_id: Uuid,
-    account_id: Uuid,
-    profile: ProfileRecord,
-    status: AccountStatus,
-}
-
-struct ActiveTicket {
-    ticket_id: Uuid,
-    profile: ProfileRecord,
-    expires_at: OffsetDateTime,
-}
-
-struct LogoutSession {
-    session_id: Uuid,
-    account_id: Uuid,
-    profile: ProfileRecord,
-    revoked: bool,
-}
-
-#[handler]
-pub async fn request_ticket(depot: &Depot, req: &mut Request, res: &mut Response) {
-    let result = async {
-        let state = state_from_depot(depot)?;
-        let client = state.rate_limiter.client_identity(req);
-        let payload = parse_json_limited::<TicketRequest>(
-            req,
-            state.config.request_body_limits.max_json_body_bytes(),
-            "invalid_ticket_request",
-            "Could not parse ticket request.",
-        )
-        .await?;
-        let result = request_ticket_inner(state, &client, payload).await;
-        state.metrics.record_ticket_issue_result(result.is_ok());
-        result
-    }
-    .await;
-    render_result(res, result);
-}
-
-#[handler]
-pub async fn verify_ticket(depot: &Depot, req: &mut Request, res: &mut Response) {
-    let result = async {
-        let state = state_from_depot(depot)?;
-        let client = state.rate_limiter.client_identity(req);
-        let payload = parse_json_limited::<TicketVerifyRequest>(
-            req,
-            state.config.request_body_limits.max_json_body_bytes(),
-            "invalid_ticket_request",
-            "Could not parse ticket verification request.",
-        )
-        .await?;
-        let ticket = match payload.ticket {
-            Some(ticket) => SecretString::from(ticket),
-            None => bearer_token(req)?,
-        };
-        let audience = payload
-            .expected_audience
-            .parse::<AuthAudience>()
-            .map_err(|_| {
-                BackendError::bad_request("invalid_audience", "Audience is not supported.")
-            })?;
-        verify_ticket_inner(state, &client, &ticket, audience).await
-    }
-    .await;
-    render_result(res, result);
-}
-
-#[handler]
-pub async fn revoke_ticket(depot: &Depot, req: &mut Request, res: &mut Response) {
-    let result = async {
-        let state = state_from_depot(depot)?;
-        let client = state.rate_limiter.client_identity(req);
-        let payload = parse_json_limited::<TicketRevokeRequest>(
-            req,
-            state.config.request_body_limits.max_json_body_bytes(),
-            "invalid_ticket_request",
-            "Could not parse ticket revoke request.",
-        )
-        .await?;
-        revoke_ticket_inner(
-            state,
-            &client,
-            SecretString::from(payload.ticket),
-            Some(req),
-        )
-        .await
-    }
-    .await;
-    render_result(res, result);
-}
-
-#[handler]
-pub async fn logout(depot: &Depot, req: &mut Request, res: &mut Response) {
-    let result = async {
-        let state = state_from_depot(depot)?;
-        let payload = parse_optional_json_limited::<LogoutRequest>(
-            req,
-            state.config.request_body_limits.max_json_body_bytes(),
-        )
-        .await?;
-        let token = match payload.and_then(|payload| payload.session_token) {
-            Some(token) => SecretString::from(token),
-            None => bearer_token(req)?,
-        };
-        logout_inner(state, &token, Some(req)).await
-    }
-    .await;
-    render_result(res, result);
-}
-
-#[handler]
-pub async fn profile_me(depot: &Depot, req: &mut Request, res: &mut Response) {
-    let result = async {
-        let state = state_from_depot(depot)?;
-        let token = bearer_token(req)?;
-        authenticate_bearer(state, req, &token).await
-    }
-    .await;
-    render_result(res, result);
-}
-
-#[handler]
-pub async fn profile_capabilities(depot: &Depot, req: &mut Request, res: &mut Response) {
-    let result = async {
-        let state = state_from_depot(depot)?;
-        let token = bearer_token(req)?;
-        profile_capabilities_inner(state, &token, Some(req)).await
-    }
-    .await;
-    render_result(res, result);
-}
 
 pub async fn create_session_and_ticket(
     tx: &mut Transaction<'_, Postgres>,
@@ -229,7 +72,7 @@ pub async fn create_session_and_ticket(
     Ok((session_id, session_token, ticket))
 }
 
-async fn request_ticket_inner(
+pub(super) async fn request_ticket_inner(
     state: &AppState,
     client: &ClientIdentity,
     payload: TicketRequest,
@@ -436,7 +279,7 @@ async fn load_active_session(
     })
 }
 
-async fn verify_ticket_inner(
+pub(super) async fn verify_ticket_inner(
     state: &AppState,
     client: &ClientIdentity,
     ticket: &SecretString,
@@ -600,7 +443,7 @@ async fn load_ticket_capabilities(
     Ok(rows.into_iter().map(|row| row.capability).collect())
 }
 
-async fn revoke_ticket_inner(
+pub(super) async fn revoke_ticket_inner(
     state: &AppState,
     client: &ClientIdentity,
     ticket: SecretString,
@@ -708,7 +551,7 @@ async fn revoke_ticket_inner(
     idempotency::complete_or_abandon(state, reservation.as_ref(), mutation).await
 }
 
-async fn logout_inner(
+pub(super) async fn logout_inner(
     state: &AppState,
     session_token: &SecretString,
     req: Option<&Request>,
@@ -783,7 +626,7 @@ async fn logout_inner(
     idempotency::complete_or_abandon(state, reservation.as_ref(), mutation).await
 }
 
-async fn authenticate_bearer(
+pub(super) async fn authenticate_bearer(
     state: &AppState,
     req: &mut Request,
     token: &SecretString,
@@ -818,7 +661,7 @@ async fn authenticate_bearer(
     ))
 }
 
-async fn profile_capabilities_inner(
+pub(super) async fn profile_capabilities_inner(
     state: &AppState,
     token: &SecretString,
     mut req: Option<&mut Request>,
@@ -906,27 +749,6 @@ fn capability_discovery_response(
     }
 }
 
-fn bearer_token(req: &Request) -> Result<SecretString, BackendError> {
-    let value = req
-        .headers()
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| BackendError::unauthorized("session_required", "Missing bearer token."))?;
-    let mut parts = value.split_whitespace();
-    let scheme = parts.next();
-    let token = parts.next();
-    if scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("bearer"))
-        && token.is_some_and(|token| !token.is_empty())
-        && parts.next().is_none()
-    {
-        return Ok(SecretString::from(token.unwrap().to_owned()));
-    }
-    Err(BackendError::unauthorized(
-        "session_required",
-        "Authorization must use a single bearer token.",
-    ))
-}
-
 fn unix_ms(value: OffsetDateTime) -> i128 {
     value.unix_timestamp_nanos() / 1_000_000
 }
@@ -941,299 +763,5 @@ fn inactive_account_error(status: AccountStatus) -> BackendError {
             "verification_required",
             "Email verification is required before ticket issuance.",
         ),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use secrecy::{ExposeSecret, SecretString};
-    use sqlx::PgPool;
-    use uuid::Uuid;
-
-    use crate::{
-        authorization::{ADMIN_ROLE, DEVELOPER_ROLE, grant_role},
-        config::RegistrationDefaultRole,
-        error::BackendError,
-        model::{AccountStatus, AuthAudience, AuthCapability, BackendAuthTicket},
-        profile::ProfileRecord,
-        rate_limit::ClientIdentity,
-        test_support,
-        tokens::TICKET_TOKEN_PREFIX,
-    };
-
-    use super::{
-        create_session_and_ticket, logout_inner, profile_capabilities_inner, verify_ticket_inner,
-    };
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn issued_ticket_response_includes_prefixed_ticket_token(
-        pool: PgPool,
-    ) -> Result<(), BackendError> {
-        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
-        let (_session_token, ticket, _profile) =
-            issue_test_ticket(&state, "ticket_token_shape", AuthAudience::FunBackend).await?;
-        let json = serde_json::to_value(&ticket).unwrap();
-
-        assert!(ticket.ticket_token.starts_with(TICKET_TOKEN_PREFIX));
-        assert_eq!(json["ticket_token"], ticket.ticket_token);
-        assert_eq!(json["ticket_id"], ticket.ticket_token);
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn ticket_cannot_access_audience_outside_issued_scope(
-        pool: PgPool,
-    ) -> Result<(), BackendError> {
-        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
-        let (_session_token, ticket, _profile) =
-            issue_test_ticket(&state, "ticket_wrong_audience", AuthAudience::FunBackend).await?;
-
-        let same_audience = verify_ticket(&state, &ticket, AuthAudience::FunBackend).await?;
-        let wrong_audience = verify_ticket(&state, &ticket, AuthAudience::FunEditor).await?;
-
-        assert!(same_audience.active);
-        assert!(!wrong_audience.active);
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn ticket_cannot_be_used_after_expiration(pool: PgPool) -> Result<(), BackendError> {
-        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
-        let (_session_token, ticket, profile) =
-            issue_test_ticket(&state, "ticket_expired", AuthAudience::FunBackend).await?;
-
-        sqlx::query!(
-            r#"
-            UPDATE auth_tickets
-            SET created_at = now() - interval '2 minutes',
-                expires_at = now() - interval '1 minute'
-            WHERE account_id = $1
-            "#,
-            profile.account_id
-        )
-        .execute(&state.pool)
-        .await?;
-
-        let verification = verify_ticket(&state, &ticket, AuthAudience::FunBackend).await?;
-
-        assert!(!verification.active);
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn ticket_cannot_be_used_after_logout(pool: PgPool) -> Result<(), BackendError> {
-        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
-        let (session_token, ticket, _profile) =
-            issue_test_ticket(&state, "ticket_logout", AuthAudience::FunBackend).await?;
-
-        assert!(
-            verify_ticket(&state, &ticket, AuthAudience::FunBackend)
-                .await?
-                .active
-        );
-
-        logout_inner(&state, &session_token, None).await?;
-
-        let verification = verify_ticket(&state, &ticket, AuthAudience::FunBackend).await?;
-
-        assert!(!verification.active);
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn capability_discovery_returns_session_effective_capabilities(
-        pool: PgPool,
-    ) -> Result<(), BackendError> {
-        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
-        let profile = insert_active_profile(&state, "capability_discovery_session").await?;
-        let mut tx = state.pool.begin().await?;
-        grant_role(&mut tx, profile.account_id, DEVELOPER_ROLE).await?;
-        let (_session_id, session_token, _ticket) =
-            create_session_and_ticket(&mut tx, &state, &profile, AuthAudience::FunBackend, &[])
-                .await?;
-        tx.commit().await?;
-
-        let discovery = profile_capabilities_inner(&state, &session_token, None).await?;
-        let backend_capabilities = discovered_capabilities(&discovery, AuthAudience::FunBackend);
-        let editor_capabilities = discovered_capabilities(&discovery, AuthAudience::FunEditor);
-
-        assert_eq!(discovery.actor_id, profile.subject_id.to_string());
-        assert!(
-            discovery
-                .roles
-                .iter()
-                .any(|role| role.role == DEVELOPER_ROLE)
-        );
-        assert_eq!(
-            backend_capabilities,
-            sorted_developer_backend_capabilities()
-        );
-        assert_eq!(editor_capabilities, sorted_developer_editor_capabilities());
-        Ok(())
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn capability_discovery_with_ticket_is_limited_to_ticket_scope(
-        pool: PgPool,
-    ) -> Result<(), BackendError> {
-        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
-        let profile = insert_active_profile(&state, "capability_discovery_ticket").await?;
-        let mut tx = state.pool.begin().await?;
-        grant_role(&mut tx, profile.account_id, ADMIN_ROLE).await?;
-        tx.commit().await?;
-
-        let mut tx = state.pool.begin().await?;
-        let (_session_id, _session_token, ticket) = create_session_and_ticket(
-            &mut tx,
-            &state,
-            &profile,
-            AuthAudience::FunBackend,
-            &[AuthCapability::WardenRead],
-        )
-        .await?;
-        tx.commit().await?;
-
-        let discovery = profile_capabilities_inner(
-            &state,
-            &SecretString::from(ticket.ticket_token.clone()),
-            None,
-        )
-        .await?;
-        let backend_capabilities = discovered_capabilities(&discovery, AuthAudience::FunBackend);
-
-        assert_eq!(discovery.actor_id, profile.subject_id.to_string());
-        assert!(discovery.roles.is_empty());
-        assert_eq!(backend_capabilities, vec![AuthCapability::WardenRead]);
-        Ok(())
-    }
-
-    async fn verify_ticket(
-        state: &crate::state::AppState,
-        ticket: &BackendAuthTicket,
-        audience: AuthAudience,
-    ) -> Result<crate::model::TicketVerificationResponse, BackendError> {
-        verify_ticket_inner(
-            state,
-            &ClientIdentity::loopback(),
-            &SecretString::from(ticket.ticket_token.clone()),
-            audience,
-        )
-        .await
-    }
-
-    async fn issue_test_ticket(
-        state: &crate::state::AppState,
-        handle: &str,
-        audience: AuthAudience,
-    ) -> Result<(SecretString, BackendAuthTicket, ProfileRecord), BackendError> {
-        let profile = insert_active_profile(state, handle).await?;
-        let mut tx = state.pool.begin().await?;
-        let (_session_id, session_token, ticket) =
-            create_session_and_ticket(&mut tx, state, &profile, audience, &[]).await?;
-        tx.commit().await?;
-        assert!(session_token.expose_secret().len() >= 43);
-        Ok((session_token, ticket, profile))
-    }
-
-    async fn insert_active_profile(
-        state: &crate::state::AppState,
-        handle: &str,
-    ) -> Result<ProfileRecord, BackendError> {
-        let account_id = Uuid::new_v4();
-        let subject_id = Uuid::new_v4();
-        let email_lookup_hash = state.email_lookup_hasher.hash_bytes(handle.as_bytes())?;
-        let email_nonce = [0_u8; 12];
-        let email_ciphertext = b"encrypted-email";
-        sqlx::query!(
-            r#"
-            INSERT INTO accounts (
-              id,
-              subject_id,
-              status,
-              email_lookup_hash,
-              email_ciphertext,
-              email_nonce,
-              email_key_id,
-              email_verified_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, 'v1', now())
-            "#,
-            account_id,
-            subject_id,
-            AccountStatus::Active as AccountStatus,
-            email_lookup_hash.as_slice(),
-            email_ciphertext.as_slice(),
-            email_nonce.as_slice()
-        )
-        .execute(&state.pool)
-        .await?;
-
-        sqlx::query!(
-            r#"
-            INSERT INTO account_profiles (
-              account_id,
-              display_name,
-              handle,
-              avatar_seed
-            )
-            VALUES ($1, 'Test Operator', $2, 'TO')
-            "#,
-            account_id,
-            handle
-        )
-        .execute(&state.pool)
-        .await?;
-
-        Ok(ProfileRecord {
-            account_id,
-            subject_id,
-            display_name: "Test Operator".to_owned(),
-            handle: handle.to_owned(),
-            avatar_seed: "TO".to_owned(),
-            email_verified: true,
-        })
-    }
-
-    fn discovered_capabilities(
-        discovery: &crate::model::CapabilityDiscoveryResponse,
-        audience: AuthAudience,
-    ) -> Vec<AuthCapability> {
-        discovery
-            .effective_capabilities_by_audience
-            .get(audience.as_str())
-            .unwrap()
-            .iter()
-            .map(|summary| summary.capability)
-            .collect()
-    }
-
-    fn sorted_developer_editor_capabilities() -> Vec<AuthCapability> {
-        let mut capabilities = AuthCapability::DEVELOPER_CAPABILITIES
-            .iter()
-            .copied()
-            .filter(|capability| {
-                crate::authorization::capability_allowed_for_audience(
-                    AuthAudience::FunEditor,
-                    *capability,
-                )
-            })
-            .collect::<Vec<_>>();
-        capabilities.sort_by_key(|capability| capability.as_str());
-        capabilities
-    }
-
-    fn sorted_developer_backend_capabilities() -> Vec<AuthCapability> {
-        let mut capabilities = AuthCapability::DEVELOPER_CAPABILITIES
-            .iter()
-            .copied()
-            .filter(|capability| {
-                crate::authorization::capability_allowed_for_audience(
-                    AuthAudience::FunBackend,
-                    *capability,
-                )
-            })
-            .collect::<Vec<_>>();
-        capabilities.sort_by_key(|capability| capability.as_str());
-        capabilities
     }
 }
