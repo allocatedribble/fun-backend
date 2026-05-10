@@ -8,6 +8,7 @@ pub mod challenge;
 pub mod device_subjects;
 pub(crate) mod equivalence_report;
 pub mod policy;
+pub(crate) mod postgres_store;
 pub mod repository;
 pub(crate) mod route_manifest;
 pub(crate) mod route_verify;

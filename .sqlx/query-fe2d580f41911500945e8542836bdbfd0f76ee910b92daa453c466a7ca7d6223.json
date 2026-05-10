@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO warden_runtime_evidence (package_digest, runtime_binary_digest)\n            VALUES ($1, $2)\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fe2d580f41911500945e8542836bdbfd0f76ee910b92daa453c466a7ca7d6223"
+}

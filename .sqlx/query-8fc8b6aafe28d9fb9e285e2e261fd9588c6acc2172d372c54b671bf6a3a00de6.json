@@ -26,7 +26,17 @@
                 "warden_block",
                 "warden_artifact_upload",
                 "admin_users_read",
-                "admin_users_write"
+                "admin_users_write",
+                "observer_artifacts_read",
+                "observer_artifacts_write",
+                "observer_artifacts_raw_read",
+                "observer_reports_read",
+                "observer_reports_generate",
+                "observer_benchmarks_read",
+                "observer_dx12_read",
+                "observer_datasets_read",
+                "observer_datasets_write",
+                "observer_diagnostics_live"
               ]
             }
           }
