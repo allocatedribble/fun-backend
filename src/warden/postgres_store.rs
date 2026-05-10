@@ -20,8 +20,9 @@ use sqlx::PgPool;
 use crate::error::BackendError;
 
 use super::stores::{
-    EquivalenceKey, EquivalenceStore, RouteManifestStore, RuntimeEvidenceStore,
-    StoredEquivalenceCertification,
+    BundleKey, EquivalenceKey, EquivalenceStore, RouteManifestStore, RuntimeEvidenceStore,
+    StoredEquivalenceCertification, StoredVmProgramBundle, VmProgramBundleStore,
+    WardenBundleDiagnostics,
 };
 
 /// Split a u128 into the two i64 halves we store in the
@@ -315,6 +316,141 @@ impl EquivalenceStore for PostgresEquivalenceStore {
     }
 }
 
+/// Durable Postgres-backed implementation of [`VmProgramBundleStore`].
+///
+/// One table replaces the in-memory backend's `bundles` + `bundle_refs`
+/// pair: each row is keyed by `sealed_bundle_ref` (the public-facing ref
+/// the issuer prints), with the `(package_digest, strategy_digest)` pair
+/// stored alongside. Storing both fields directly makes the
+/// reference-collision check (a ref already pointing at a *different*
+/// strategy) a single SELECT, and updating an existing bundle for the
+/// same ref+key pair just rewrites the JSON columns.
+#[derive(Debug, Clone)]
+pub(crate) struct PostgresVmProgramBundleStore {
+    pool: PgPool,
+}
+
+impl PostgresVmProgramBundleStore {
+    #[allow(
+        dead_code,
+        reason = "wired in once PostgresWardenVariantStores composes all seven sub-stores"
+    )]
+    pub(crate) fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl VmProgramBundleStore for PostgresVmProgramBundleStore {
+    async fn store_bundle(
+        &self,
+        sealed_bundle_ref: String,
+        key: BundleKey,
+        bundle: StoredVmProgramBundle,
+    ) -> Result<(), BackendError> {
+        // First, surface the ref-collision error explicitly so callers
+        // see the same `BackendError::forbidden` they got from the
+        // in-memory backend. Without this branch, ON CONFLICT DO UPDATE
+        // would silently rebind an existing ref to a different strategy.
+        let existing = sqlx::query!(
+            r#"
+            SELECT package_digest, strategy_digest
+            FROM warden_vm_program_bundles
+            WHERE sealed_bundle_ref = $1
+            "#,
+            sealed_bundle_ref.as_str(),
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(row) = existing
+            && (row.package_digest != key.package_digest.as_slice()
+                || row.strategy_digest != key.strategy_digest.as_slice())
+        {
+            return Err(BackendError::forbidden(
+                "warden_bundle_reference_collision",
+                "Warden sealed bundle reference is already bound to another strategy.",
+            ));
+        }
+
+        sqlx::query!(
+            r#"
+            INSERT INTO warden_vm_program_bundles (
+                sealed_bundle_ref,
+                package_digest,
+                strategy_digest,
+                signed_package_metadata,
+                sealed_vm_program_bundle,
+                package_digest_prefix,
+                strategy_digest_prefix,
+                sealed_bundle_present,
+                plaintext_bytecode_present
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (sealed_bundle_ref) DO UPDATE SET
+                signed_package_metadata = EXCLUDED.signed_package_metadata,
+                sealed_vm_program_bundle = EXCLUDED.sealed_vm_program_bundle,
+                package_digest_prefix = EXCLUDED.package_digest_prefix,
+                strategy_digest_prefix = EXCLUDED.strategy_digest_prefix,
+                sealed_bundle_present = EXCLUDED.sealed_bundle_present,
+                plaintext_bytecode_present = EXCLUDED.plaintext_bytecode_present,
+                updated_at = now()
+            "#,
+            sealed_bundle_ref.as_str(),
+            key.package_digest.as_slice(),
+            key.strategy_digest.as_slice(),
+            bundle.signed_package_metadata.clone(),
+            bundle.sealed_vm_program_bundle.clone(),
+            bundle.diagnostics.package_digest_prefix.as_str(),
+            bundle.diagnostics.strategy_digest_prefix.as_str(),
+            bundle.diagnostics.sealed_bundle_present,
+            bundle.diagnostics.plaintext_bytecode_present,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    async fn load_bundle_by_ref(
+        &self,
+        sealed_bundle_ref: &str,
+    ) -> Result<StoredVmProgramBundle, BackendError> {
+        let Some(row) = sqlx::query!(
+            r#"
+            SELECT
+                signed_package_metadata,
+                sealed_vm_program_bundle,
+                package_digest_prefix,
+                strategy_digest_prefix,
+                sealed_bundle_present,
+                plaintext_bytecode_present
+            FROM warden_vm_program_bundles
+            WHERE sealed_bundle_ref = $1
+            "#,
+            sealed_bundle_ref,
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Err(BackendError::bad_request(
+                "warden_bundle_not_found",
+                "Sealed VM program bundle was not found.",
+            ));
+        };
+
+        Ok(StoredVmProgramBundle {
+            signed_package_metadata: row.signed_package_metadata,
+            sealed_vm_program_bundle: row.sealed_vm_program_bundle,
+            diagnostics: WardenBundleDiagnostics {
+                package_digest_prefix: row.package_digest_prefix,
+                strategy_digest_prefix: row.strategy_digest_prefix,
+                sealed_bundle_present: row.sealed_bundle_present,
+                plaintext_bytecode_present: row.plaintext_bytecode_present,
+            },
+        })
+    }
+}
+
 /// Decode a Postgres-fetched bytea slice back into `[u8; 32]` for callers
 /// expecting fixed-size digests. Returns `None` (with a tracing error) if
 /// the row's bytes are corrupt — the call site treats that the same as
@@ -339,12 +475,31 @@ mod tests {
 
     use super::{
         PostgresEquivalenceStore, PostgresRouteManifestStore, PostgresRuntimeEvidenceStore,
-        recover_function_id_u128, split_function_id_u128,
+        PostgresVmProgramBundleStore, recover_function_id_u128, split_function_id_u128,
     };
     use crate::warden::stores::{
-        EquivalenceKey, EquivalenceStore, RouteManifestStore, RuntimeEvidenceStore,
-        StoredEquivalenceCertification,
+        BundleKey, EquivalenceKey, EquivalenceStore, RouteManifestStore, RuntimeEvidenceStore,
+        StoredEquivalenceCertification, StoredVmProgramBundle, VmProgramBundleStore,
+        WardenBundleDiagnostics,
     };
+
+    fn sample_bundle(
+        package_prefix: &str,
+        strategy_prefix: &str,
+        sealed_present: bool,
+        plaintext_present: bool,
+    ) -> StoredVmProgramBundle {
+        StoredVmProgramBundle {
+            signed_package_metadata: serde_json::json!({"signed": true, "package": package_prefix}),
+            sealed_vm_program_bundle: serde_json::json!({"sealed": true, "strategy": strategy_prefix}),
+            diagnostics: WardenBundleDiagnostics {
+                package_digest_prefix: package_prefix.to_owned(),
+                strategy_digest_prefix: strategy_prefix.to_owned(),
+                sealed_bundle_present: sealed_present,
+                plaintext_bytecode_present: plaintext_present,
+            },
+        }
+    }
 
     #[sqlx::test(migrations = "./migrations")]
     async fn record_runtime_evidence_returns_monotonic_count(pool: PgPool) {
@@ -551,6 +706,123 @@ mod tests {
             loaded.fuzz_seed_summary_digest,
             second.fuzz_seed_summary_digest
         );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn store_and_load_vm_program_bundle_round_trips(pool: PgPool) {
+        let store = PostgresVmProgramBundleStore::new(pool);
+        let key = BundleKey {
+            package_digest: [50_u8; 32],
+            strategy_digest: [51_u8; 32],
+        };
+        let bundle = sample_bundle("pkg32", "strat33", true, false);
+
+        store
+            .store_bundle("ref-roundtrip".to_owned(), key, bundle.clone())
+            .await
+            .expect("store should succeed");
+
+        let loaded = store
+            .load_bundle_by_ref("ref-roundtrip")
+            .await
+            .expect("just-stored bundle should round-trip");
+
+        assert_eq!(
+            loaded.signed_package_metadata,
+            bundle.signed_package_metadata
+        );
+        assert_eq!(
+            loaded.sealed_vm_program_bundle,
+            bundle.sealed_vm_program_bundle
+        );
+        assert_eq!(
+            loaded.diagnostics.package_digest_prefix,
+            bundle.diagnostics.package_digest_prefix
+        );
+        assert_eq!(
+            loaded.diagnostics.strategy_digest_prefix,
+            bundle.diagnostics.strategy_digest_prefix
+        );
+        assert_eq!(
+            loaded.diagnostics.sealed_bundle_present,
+            bundle.diagnostics.sealed_bundle_present
+        );
+        assert_eq!(
+            loaded.diagnostics.plaintext_bytecode_present,
+            bundle.diagnostics.plaintext_bytecode_present
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn load_bundle_by_ref_returns_not_found_for_unknown_ref(pool: PgPool) {
+        let store = PostgresVmProgramBundleStore::new(pool);
+        let error = store
+            .load_bundle_by_ref("ref-does-not-exist")
+            .await
+            .expect_err("unknown ref must produce a typed not-found error");
+        assert_eq!(error.code(), "warden_bundle_not_found");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn store_bundle_rejects_ref_collision_with_different_strategy(pool: PgPool) {
+        let store = PostgresVmProgramBundleStore::new(pool);
+
+        let key_a = BundleKey {
+            package_digest: [60_u8; 32],
+            strategy_digest: [61_u8; 32],
+        };
+        let key_b = BundleKey {
+            package_digest: [60_u8; 32],
+            strategy_digest: [62_u8; 32], // different strategy
+        };
+
+        store
+            .store_bundle(
+                "ref-collide".to_owned(),
+                key_a,
+                sample_bundle("pkg60", "strat61", true, false),
+            )
+            .await
+            .expect("first store should succeed");
+
+        let error = store
+            .store_bundle(
+                "ref-collide".to_owned(),
+                key_b,
+                sample_bundle("pkg60", "strat62", true, false),
+            )
+            .await
+            .expect_err("re-binding the same ref to a different key must error");
+        assert_eq!(error.code(), "warden_bundle_reference_collision");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn store_bundle_replaces_payload_when_ref_and_key_match(pool: PgPool) {
+        let store = PostgresVmProgramBundleStore::new(pool);
+        let key = BundleKey {
+            package_digest: [70_u8; 32],
+            strategy_digest: [71_u8; 32],
+        };
+
+        store
+            .store_bundle(
+                "ref-replace".to_owned(),
+                key,
+                sample_bundle("pkg-old", "strat-old", false, true),
+            )
+            .await
+            .unwrap();
+
+        let updated = sample_bundle("pkg-new", "strat-new", true, false);
+        store
+            .store_bundle("ref-replace".to_owned(), key, updated.clone())
+            .await
+            .expect("re-storing same ref+key must succeed (UPSERT)");
+
+        let loaded = store.load_bundle_by_ref("ref-replace").await.unwrap();
+        assert_eq!(loaded.diagnostics.package_digest_prefix, "pkg-new");
+        assert!(loaded.diagnostics.sealed_bundle_present);
+        assert!(!loaded.diagnostics.plaintext_bytecode_present);
     }
 
     #[sqlx::test(migrations = "./migrations")]

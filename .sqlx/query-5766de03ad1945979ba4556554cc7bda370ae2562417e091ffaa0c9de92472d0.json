@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO warden_vm_program_bundles (\n                sealed_bundle_ref,\n                package_digest,\n                strategy_digest,\n                signed_package_metadata,\n                sealed_vm_program_bundle,\n                package_digest_prefix,\n                strategy_digest_prefix,\n                sealed_bundle_present,\n                plaintext_bytecode_present\n            )\n            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)\n            ON CONFLICT (sealed_bundle_ref) DO UPDATE SET\n                signed_package_metadata = EXCLUDED.signed_package_metadata,\n                sealed_vm_program_bundle = EXCLUDED.sealed_vm_program_bundle,\n                package_digest_prefix = EXCLUDED.package_digest_prefix,\n                strategy_digest_prefix = EXCLUDED.strategy_digest_prefix,\n                sealed_bundle_present = EXCLUDED.sealed_bundle_present,\n                plaintext_bytecode_present = EXCLUDED.plaintext_bytecode_present,\n                updated_at = now()\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bytea",
+        "Bytea",
+        "Jsonb",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5766de03ad1945979ba4556554cc7bda370ae2562417e091ffaa0c9de92472d0"
+}
