@@ -175,4 +175,73 @@ mod tests {
         assert_eq!(error.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(error.code(), "payload_too_large");
     }
+
+    #[tokio::test]
+    async fn malformed_json_returns_invalid_code_without_echoing_payload() {
+        // Lock in: a future refactor of error mapping must not relax the
+        // bad-request path into echoing attacker-controlled payload bytes.
+        let leak_marker = "malformed-payload-leak-marker";
+        let body = format!(r#"{{"value":{leak_marker}"unterminated"#);
+        let mut request = TestClient::post("http://127.0.0.1/test")
+            .raw_json(body)
+            .build();
+
+        let error = parse_json_limited::<TestPayload>(
+            &mut request,
+            1024,
+            "invalid_test",
+            "Could not parse test request.",
+        )
+        .await
+        .expect_err("malformed JSON should be rejected");
+
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error.code(), "invalid_test");
+        assert!(!error.safe_message().contains(leak_marker));
+
+        let mut response = Response::default();
+        render_error(&mut response, error);
+        let rendered = response.take_string().await.unwrap();
+        assert!(!rendered.contains(leak_marker));
+    }
+
+    #[tokio::test]
+    async fn parse_optional_json_limited_rejects_oversized_canonical_payload() {
+        use super::parse_optional_json_limited;
+
+        let leak_marker = "optional-payload-leak-marker";
+        let body = format!(r#"{{"value":"{leak_marker}{leak_marker}"}}"#);
+        let mut request = TestClient::post("http://127.0.0.1/test")
+            .raw_json(r#"{"value":"wire"}"#)
+            .build();
+        install_canonical_json_payload(&mut request, body.into_bytes());
+
+        let error = parse_optional_json_limited::<TestPayload>(&mut request, 16)
+            .await
+            .expect_err("oversized canonical optional JSON should be rejected");
+
+        assert_eq!(error.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error.code(), "payload_too_large");
+        assert!(!error.safe_message().contains(leak_marker));
+    }
+
+    #[tokio::test]
+    async fn parse_optional_json_limited_returns_none_on_malformed_wire_body() {
+        // Lock in: optional parse swallows non-PayloadTooLarge ParseError
+        // variants and returns Ok(None). The bad-request path is reserved
+        // for the canonical-extension branch; wire-body malformed input
+        // is treated as "not present" so callers can apply their own
+        // missing-field policy without leaking parser internals.
+        use super::parse_optional_json_limited;
+
+        let mut request = TestClient::post("http://127.0.0.1/test")
+            .raw_json(r#"{"value":}"#)
+            .build();
+
+        let parsed = parse_optional_json_limited::<TestPayload>(&mut request, 1024)
+            .await
+            .expect("optional parse must not surface a malformed-wire error");
+
+        assert!(parsed.is_none());
+    }
 }

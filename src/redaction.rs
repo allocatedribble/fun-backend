@@ -99,4 +99,94 @@ mod tests {
         assert!(!redacted.contains("fun_tkt_log_secret"));
         assert!(redacted.contains("safe"));
     }
+
+    #[test]
+    fn each_known_secret_field_name_is_redacted() {
+        // Lock in: every entry in SECRET_FIELD_NAMES gets replaced. If a
+        // future refactor renames or drops one, this test forces the rename
+        // through here rather than leaving a silent gap.
+        let mut value = json!({
+            "authorization": "auth-secret",
+            "password": "password-secret",
+            "session_token": "session-secret",
+            "ticket_token": "ticket-secret",
+            "ticket_id": "ticket-id-secret",
+        });
+
+        redact_json_value(&mut value);
+        let rendered = serde_json::to_string(&value).unwrap();
+
+        for marker in [
+            "auth-secret",
+            "password-secret",
+            "session-secret",
+            "ticket-secret",
+            "ticket-id-secret",
+        ] {
+            assert!(
+                !rendered.contains(marker),
+                "expected {marker} to be redacted, got {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_string_values_at_secret_keys_are_replaced_with_redacted_marker() {
+        // Lock in: a future refactor must not skip non-string values at a
+        // secret key (e.g. raw bytes serialized as a number, a boolean
+        // capability flag with a misnamed field).
+        let mut value = json!({
+            "password": 1234,
+            "session_token": true,
+            "ticket_token": null,
+        });
+
+        redact_json_value(&mut value);
+
+        assert_eq!(value["password"], json!("<redacted>"));
+        assert_eq!(value["session_token"], json!("<redacted>"));
+        assert_eq!(value["ticket_token"], json!("<redacted>"));
+    }
+
+    #[test]
+    fn mixed_case_secret_field_names_are_redacted() {
+        // Lock in: ASCII case-insensitive match on field names. Bearer tokens
+        // and HTTP headers commonly arrive as Authorization / AUTHORIZATION.
+        let mut value = json!({
+            "AUTHORIZATION": "header-secret-1",
+            "Password": "header-secret-2",
+            "Session_Token": "header-secret-3",
+        });
+
+        redact_json_value(&mut value);
+        let rendered = serde_json::to_string(&value).unwrap();
+
+        for marker in ["header-secret-1", "header-secret-2", "header-secret-3"] {
+            assert!(!rendered.contains(marker));
+        }
+    }
+
+    #[test]
+    fn deeply_nested_secret_values_are_redacted_at_every_level() {
+        let mut value = json!({
+            "outer": {
+                "middle": {
+                    "inner": {
+                        "password": "deep-secret",
+                        "label": "kept"
+                    },
+                    "items": [
+                        { "ticket_token": "deep-array-secret" }
+                    ]
+                }
+            }
+        });
+
+        redact_json_value(&mut value);
+        let rendered = serde_json::to_string(&value).unwrap();
+
+        assert!(!rendered.contains("deep-secret"));
+        assert!(!rendered.contains("deep-array-secret"));
+        assert!(rendered.contains("kept"));
+    }
 }

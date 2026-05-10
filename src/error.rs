@@ -193,7 +193,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use salvo::prelude::Response;
+    use std::io;
+
+    use salvo::{http::StatusCode, prelude::Response, test::ResponseExt};
 
     use super::{BackendError, render_error};
 
@@ -232,5 +234,88 @@ mod tests {
             error.safe_message(),
             "Client update is required before protected Warden access."
         );
+    }
+
+    #[test]
+    fn database_error_safe_message_does_not_leak_sqlx_details() {
+        let leak_marker = "secret-database-connection-leak";
+        let sqlx_error = sqlx::Error::Io(io::Error::other(leak_marker));
+        let error = BackendError::Database(sqlx_error);
+
+        assert_eq!(error.code(), "database_unavailable");
+        assert_eq!(error.safe_message(), "The database is unavailable.");
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!error.safe_message().contains(leak_marker));
+    }
+
+    #[test]
+    fn config_error_safe_message_does_not_leak_configuration_string() {
+        let leak_marker = "DATABASE_URL=postgres://user:hunter2@host/db";
+        let error = BackendError::Config(leak_marker.to_owned());
+
+        assert_eq!(error.code(), "configuration_error");
+        assert_eq!(error.safe_message(), "Backend configuration is incomplete.");
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!error.safe_message().contains("hunter2"));
+        assert!(!error.safe_message().contains("DATABASE_URL"));
+    }
+
+    #[test]
+    fn crypto_and_password_errors_emit_stable_codes_and_safe_messages() {
+        assert_eq!(BackendError::Crypto.code(), "crypto_failed");
+        assert_eq!(
+            BackendError::Crypto.safe_message(),
+            "A protected data operation failed."
+        );
+        assert_eq!(
+            BackendError::Crypto.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        assert_eq!(BackendError::Password.code(), "password_verifier_failed");
+        assert_eq!(
+            BackendError::Password.safe_message(),
+            "Could not prepare the password verifier."
+        );
+        assert_eq!(
+            BackendError::Password.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[tokio::test]
+    async fn rendered_database_error_response_omits_source_chain_and_internal_marker() {
+        let leak_marker = "rendered-internal-leak-marker";
+        let sqlx_error = sqlx::Error::Io(io::Error::other(leak_marker));
+        let error = BackendError::Database(sqlx_error);
+
+        let mut response = Response::default();
+        render_error(&mut response, error);
+        let rendered = response.take_string().await.unwrap();
+
+        assert_eq!(
+            response.status_code.unwrap(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(rendered.contains("\"error\""));
+        assert!(rendered.contains("\"message\""));
+        assert!(!rendered.contains(leak_marker));
+        assert!(!rendered.contains("\"source\""));
+        assert!(!rendered.contains("\"cause\""));
+        assert!(!rendered.contains("\"backtrace\""));
+    }
+
+    #[tokio::test]
+    async fn rendered_api_error_without_retry_after_omits_field() {
+        let mut response = Response::default();
+        render_error(
+            &mut response,
+            BackendError::bad_request("invalid_email", "Email is not valid."),
+        );
+        let rendered = response.take_string().await.unwrap();
+
+        assert_eq!(response.status_code.unwrap(), StatusCode::BAD_REQUEST);
+        assert!(rendered.contains("\"error\":\"invalid_email\""));
+        assert!(!rendered.contains("retry_after_seconds"));
     }
 }
