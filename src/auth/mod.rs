@@ -156,6 +156,106 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
+    async fn verify_ticket_with_unknown_token_reports_inactive_without_error(
+        pool: PgPool,
+    ) -> Result<(), BackendError> {
+        // Lock in: an unknown ticket token must surface as
+        // `active=false` rather than as an error variant. That keeps the
+        // verify endpoint a pure existence probe and prevents callers
+        // from learning whether a token *was ever issued* vs revoked.
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let unknown_ticket = SecretString::from("fun_tkt_never_existed_token_value");
+        let response = verify_ticket_inner(
+            &state,
+            &ClientIdentity::loopback(),
+            &unknown_ticket,
+            AuthAudience::FunBackend,
+        )
+        .await?;
+        assert!(!response.active);
+        assert!(response.subject.is_none());
+        assert!(response.capabilities.is_empty());
+        assert!(response.expires_unix_ms.is_none());
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn revoke_ticket_with_unknown_token_returns_generic_unauthorized(
+        pool: PgPool,
+    ) -> Result<(), BackendError> {
+        // Lock in: revoking a non-existent ticket must not distinguish
+        // "never existed" from "already revoked" in the public error.
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let unknown_ticket = SecretString::from("fun_tkt_never_existed_revoke_target");
+        let error = super::service::revoke_ticket_inner(
+            &state,
+            &ClientIdentity::loopback(),
+            unknown_ticket,
+            None,
+        )
+        .await
+        .expect_err("unknown ticket should not be revocable");
+        // Generic ticket_expired code, generic message — no internal
+        // distinction leaked.
+        assert_eq!(error.code(), "ticket_expired");
+        assert_eq!(error.safe_message(), "Ticket is not active.");
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn logout_with_unknown_session_token_returns_generic_unauthorized(
+        pool: PgPool,
+    ) -> Result<(), BackendError> {
+        // Lock in: logging out with a session token that never existed
+        // must surface the same generic `session_required` rejection as
+        // a missing/expired session, so callers cannot probe for valid
+        // session-token shapes.
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let unknown_session = SecretString::from("fun_ses_never_existed_logout_target");
+        let error = logout_inner(&state, &unknown_session, None)
+            .await
+            .expect_err("unknown session must reject logout");
+        assert_eq!(error.code(), "session_required");
+        assert_eq!(error.safe_message(), "A valid account session is required.");
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn revoking_an_already_revoked_ticket_returns_generic_unauthorized(
+        pool: PgPool,
+    ) -> Result<(), BackendError> {
+        // Lock in: the second revoke against a previously-revoked
+        // ticket emits the same generic ticket_expired error as the
+        // unknown-token path. A divergence here would let callers
+        // determine whether a ticket was *ever* issued.
+        let state = test_support::app_state(pool, RegistrationDefaultRole::None, false).await?;
+        let (_session_token, ticket, _profile) =
+            issue_test_ticket(&state, "ticket_double_revoke", AuthAudience::FunBackend).await?;
+
+        // First revoke succeeds.
+        super::service::revoke_ticket_inner(
+            &state,
+            &ClientIdentity::loopback(),
+            SecretString::from(ticket.ticket_token.clone()),
+            None,
+        )
+        .await?;
+
+        // Second revoke must look identical to the unknown-token path.
+        let error = super::service::revoke_ticket_inner(
+            &state,
+            &ClientIdentity::loopback(),
+            SecretString::from(ticket.ticket_token.clone()),
+            None,
+        )
+        .await
+        .expect_err("already-revoked ticket must not double-revoke");
+        assert_eq!(error.code(), "ticket_expired");
+        assert_eq!(error.safe_message(), "Ticket is not active.");
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
     async fn capability_discovery_with_ticket_is_limited_to_ticket_scope(
         pool: PgPool,
     ) -> Result<(), BackendError> {
