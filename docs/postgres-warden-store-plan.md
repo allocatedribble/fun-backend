@@ -11,6 +11,43 @@ This document is the contract a follow-up agent should pick up. It is
 deliberately written as a checklist rather than as flowing prose so each
 piece is reviewable on its own.
 
+## Progress: 4 of 7 stores landed
+
+Migration / impl / test trios already in `main`:
+
+| Store | Migration | Impl | Tests |
+|---|---|---|---|
+| RuntimeEvidenceStore     | `0013_warden_runtime_evidence.sql`             | `PostgresRuntimeEvidenceStore`     | 2 |
+| RouteManifestStore       | `0014_warden_route_manifest_issues.sql`        | `PostgresRouteManifestStore`       | 3 |
+| EquivalenceStore         | `0015_warden_equivalence_certifications.sql`   | `PostgresEquivalenceStore`         | 4 + u128 split unit test |
+| VmProgramBundleStore     | `0016_warden_vm_program_bundles.sql`           | `PostgresVmProgramBundleStore`     | 4 |
+
+Remaining work:
+
+| Store | Notes |
+|---|---|
+| VariantCatalogStore   | Compound 2-table schema (catalog + entries). Each entry carries 12+ digest/enum fields; enum types (`WardenServerSelectedVariantFamily`, `WardenProtectionCoverage`, `WardenVmProgramUnlockClass`, `WardenCodeVariantProfile`) need text-column encoding helpers. |
+| AdminRevocationStore  | Single-method UPDATE on the catalog entries table introduced by VariantCatalogStore. Land it in the same commit as VariantCatalogStore. |
+| UnlockMaterialStore   | `WardenIssuedVmProgramUnlockMaterial` carries server secrets and ships with a custom `Debug` that explicitly redacts them. **Do not** add Serialize/Deserialize. The right design is either a "durable projection" type that strips secrets before persisting (matching what the in-memory backend keeps in process memory), or store the material in encrypted bytea using the existing `CryptoRegistry`. Decide explicitly with the security owner before implementing. |
+
+## Composition
+
+`PostgresWardenVariantStores` (the type that impls the composed
+`WardenVariantStores: VariantCatalogStore + UnlockMaterialStore + ... +
+AdminRevocationStore`) cannot be constructed until all seven sub-impls
+are in place. The four landed impls are usable standalone today
+(constructed via `PostgresXxxStore::new(pool)`), but composition into
+the single `WardenVariantStores` entry point that
+`AppState::try_new` selects waits on the remaining three.
+
+If you need a partial production rollout before all seven land, the
+suggested approach is a `HybridWardenVariantStores` that holds the
+landed Postgres impls plus an `InMemoryWardenVariantStores` for the
+rest, and reports a new `WardenVariantStoreDurability::PartiallyDurable`
+state. `enforce_runtime_durability_guard` in `state.rs` would need to
+treat that as production-unsafe (same as `EphemeralDevOnly`) so
+production deploys still fail loudly until composition is complete.
+
 ## Goal
 
 Replace `InMemoryWardenVariantStores` with a Postgres-backed
