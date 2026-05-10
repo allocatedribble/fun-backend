@@ -768,6 +768,7 @@ fn observer_error(error: ObserverError) -> BackendError {
         ObserverStatusCode::NotFound => BackendError::not_found(error.code(), error.safe_message()),
         ObserverStatusCode::Conflict => BackendError::conflict(error.code(), error.safe_message()),
         ObserverStatusCode::PayloadTooLarge => BackendError::payload_too_large(),
+        ObserverStatusCode::TooManyRequests => BackendError::rate_limited(60),
         ObserverStatusCode::InternalServerError | ObserverStatusCode::NotImplemented => {
             BackendError::service_unavailable(error.code(), error.safe_message())
         }

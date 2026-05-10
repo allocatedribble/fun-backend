@@ -5,6 +5,11 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 
+[lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
 [lints.clippy]
 print_stdout = "deny"
 print_stderr = "deny"
@@ -23,6 +28,9 @@ to_string_in_format_args = "deny"
 manual_string_new = "deny"
 redundant_clone = "deny"
 implicit_clone = "warn"
+undocumented_unsafe_blocks = "deny"
+await_holding_lock = "warn"
+large_futures = "warn"
 
 [dependencies]
 argon2 = "0.5"
