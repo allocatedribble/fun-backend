@@ -1,4 +1,10 @@
+# Path dependencies on `fun-data`, `fun-observer-core`, and the
+# `fun-telemetry-*` crates declare `rust-version = "1.97"`, which is
+# currently ahead of stable. The whole project compiles only on nightly
+# today; the umbrella's other workspaces (`fun-cli`, `fun-warden`'s rust
+# job) make the same choice. Pinning here keeps `cargo` in this checkout
+# from silently landing on whatever rustup default is configured.
 [toolchain]
-channel = "stable"
+channel = "nightly"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
