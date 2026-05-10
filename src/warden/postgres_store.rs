@@ -17,7 +17,9 @@
 use async_trait::async_trait;
 use sqlx::PgPool;
 
-use super::stores::RuntimeEvidenceStore;
+use crate::error::BackendError;
+
+use super::stores::{RouteManifestStore, RuntimeEvidenceStore};
 
 /// Durable counter-style implementation of [`RuntimeEvidenceStore`] backed by
 /// the `warden_runtime_evidence` audit table introduced in migration 0013.
@@ -94,12 +96,76 @@ impl RuntimeEvidenceStore for PostgresRuntimeEvidenceStore {
     }
 }
 
+/// Durable Postgres-backed implementation of [`RouteManifestStore`].
+///
+/// Each `record_route_manifest_issue` call appends a row to
+/// `warden_route_manifest_issues` keyed by `(route_family_digest,
+/// release_epoch)`. The primary-key constraint surfaces a duplicate
+/// issuance under retry as a typed `BackendError::conflict` rather than
+/// silently overwriting the audit timestamp — operators can decide
+/// retry-vs-skip policy from the surfaced error.
+#[derive(Debug, Clone)]
+pub(crate) struct PostgresRouteManifestStore {
+    pool: PgPool,
+}
+
+impl PostgresRouteManifestStore {
+    #[allow(
+        dead_code,
+        reason = "wired in once PostgresWardenVariantStores composes all seven sub-stores"
+    )]
+    pub(crate) fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl RouteManifestStore for PostgresRouteManifestStore {
+    async fn record_route_manifest_issue(
+        &self,
+        route_family_digest: [u8; 32],
+        release_epoch: u64,
+    ) -> Result<(), BackendError> {
+        let release_epoch_i64 = i64::try_from(release_epoch).map_err(|_| {
+            BackendError::bad_request(
+                "warden_route_manifest_release_epoch_overflow",
+                "Route manifest release epoch is out of range for the audit table.",
+            )
+        })?;
+
+        let outcome = sqlx::query!(
+            r#"
+            INSERT INTO warden_route_manifest_issues
+                (route_family_digest, release_epoch)
+            VALUES ($1, $2)
+            ON CONFLICT (route_family_digest, release_epoch) DO NOTHING
+            "#,
+            route_family_digest.as_slice(),
+            release_epoch_i64,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        if outcome.rows_affected() == 0 {
+            // The pkey already existed. Surface that explicitly so callers
+            // can choose retry-vs-skip rather than silently masking a
+            // duplicate issuance.
+            return Err(BackendError::conflict(
+                "warden_route_manifest_already_issued",
+                "A route manifest with this family digest and release epoch was already issued.",
+            ));
+        }
+
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use sqlx::PgPool;
 
-    use super::PostgresRuntimeEvidenceStore;
-    use crate::warden::stores::RuntimeEvidenceStore;
+    use super::{PostgresRouteManifestStore, PostgresRuntimeEvidenceStore};
+    use crate::warden::stores::{RouteManifestStore, RuntimeEvidenceStore};
 
     #[sqlx::test(migrations = "./migrations")]
     async fn record_runtime_evidence_returns_monotonic_count(pool: PgPool) {
@@ -141,5 +207,67 @@ mod tests {
 
         assert_eq!(row.package_digest, package_digest.as_slice());
         assert_eq!(row.runtime_binary_digest, runtime_binary_digest.as_slice());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn record_route_manifest_issue_persists_digest_and_epoch(pool: PgPool) {
+        let store = PostgresRouteManifestStore::new(pool.clone());
+
+        let digest = [3_u8; 32];
+        let epoch: u64 = 2026050501;
+
+        store
+            .record_route_manifest_issue(digest, epoch)
+            .await
+            .expect("first issuance must succeed");
+
+        let row = sqlx::query!(
+            r#"
+            SELECT route_family_digest, release_epoch
+            FROM warden_route_manifest_issues
+            WHERE route_family_digest = $1 AND release_epoch = $2
+            "#,
+            digest.as_slice(),
+            i64::try_from(epoch).expect("test epoch fits in i64"),
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("row should be present after record");
+
+        assert_eq!(row.route_family_digest, digest.as_slice());
+        assert_eq!(row.release_epoch, i64::try_from(epoch).unwrap());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn record_route_manifest_issue_rejects_duplicate_with_conflict(pool: PgPool) {
+        let store = PostgresRouteManifestStore::new(pool);
+
+        let digest = [4_u8; 32];
+        let epoch: u64 = 2026050502;
+
+        store
+            .record_route_manifest_issue(digest, epoch)
+            .await
+            .expect("first issuance must succeed");
+
+        let duplicate = store.record_route_manifest_issue(digest, epoch).await;
+        let error = duplicate.expect_err("duplicate issuance must surface as conflict");
+
+        assert_eq!(error.code(), "warden_route_manifest_already_issued");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn record_route_manifest_issue_rejects_overflowing_epoch(pool: PgPool) {
+        let store = PostgresRouteManifestStore::new(pool);
+
+        let digest = [5_u8; 32];
+        let overflowing_epoch = u64::MAX;
+
+        let outcome = store
+            .record_route_manifest_issue(digest, overflowing_epoch)
+            .await;
+        let error = outcome.expect_err("u64::MAX must not coerce to i64 for the audit table");
+
+        assert_eq!(error.code(), "warden_route_manifest_release_epoch_overflow");
     }
 }

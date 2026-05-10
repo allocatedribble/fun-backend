@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            INSERT INTO warden_route_manifest_issues\n                (route_family_digest, release_epoch)\n            VALUES ($1, $2)\n            ON CONFLICT (route_family_digest, release_epoch) DO NOTHING\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Bytea",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "27ce34e8f3d9f86ab9ee60d563ea211151c2ac485de93b84ad45e33e2262957a"
+}
