@@ -234,8 +234,7 @@ pub fn redact_token(token: &SecretString) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
+    use hashbrown::HashSet;
     use secrecy::{ExposeSecret, SecretString};
 
     use super::{

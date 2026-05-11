@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use hashbrown::HashSet;
 
 use salvo::Request;
 use secrecy::SecretString;

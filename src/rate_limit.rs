@@ -1,5 +1,5 @@
+use hashbrown::HashMap;
 use std::{
-    collections::HashMap,
     fmt::{self, Debug, Formatter},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{

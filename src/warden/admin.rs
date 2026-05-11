@@ -1187,7 +1187,7 @@ fn validate_optional_notes(value: &str) -> Result<(), BackendError> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use hashbrown::HashSet;
 
     use sqlx::PgPool;
     use time::{Duration, OffsetDateTime};

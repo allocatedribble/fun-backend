@@ -1,4 +1,6 @@
-use std::{collections::HashSet, time::Duration as StdDuration};
+use std::time::Duration as StdDuration;
+
+use hashbrown::HashSet;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use salvo::prelude::*;

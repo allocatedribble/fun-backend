@@ -42,6 +42,7 @@ dotenvy = "0.15"
 ed25519-dalek = "2.2.0"
 email_address = "0.2"
 fun-data = { path = "../fun-data" }
+hashbrown = { version = "0.17.1", features = ["nightly"] }
 fun-warden-core = { path = "../fun-warden/crates/fun-warden-core" }
 fun-warden-protocol = { path = "../fun-warden/crates/fun-warden-protocol" }
 fun-warden-variant-authority = { path = "../fun-warden/crates/fun-warden-variant-authority" }
