@@ -1885,6 +1885,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "fling-auth"
+version = "0.0.1"
+dependencies = [
+ "fling-core",
+ "fun-scheduler-types",
+]
+
+[[package]]
+name = "fling-body"
+version = "0.0.1"
+dependencies = [
+ "fling-core",
+]
+
+[[package]]
+name = "fling-core"
+version = "0.0.1"
+
+[[package]]
+name = "fling-rvelte-ssr"
+version = "0.0.1"
+dependencies = [
+ "fling-body",
+ "fling-core",
+]
+
+[[package]]
 name = "flume"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1940,8 +1967,11 @@ dependencies = [
  "dotenvy",
  "ed25519-dalek",
  "email_address",
+ "fling-auth",
+ "fling-rvelte-ssr",
  "fun-data",
  "fun-observer-core",
+ "fun-scheduler-types",
  "fun-warden-core",
  "fun-warden-protocol",
  "fun-warden-variant-authority",
@@ -1979,7 +2009,6 @@ dependencies = [
  "datafusion",
  "fun-telemetry-core",
  "fun-telemetry-proto",
- "object_store",
  "parquet",
  "prost",
  "schemars",
@@ -2006,11 +2035,14 @@ dependencies = [
  "serde_json",
  "thiserror",
  "time",
- "tokio",
  "tracing",
  "uuid",
  "zstd",
 ]
+
+[[package]]
+name = "fun-scheduler-types"
+version = "0.0.1"
 
 [[package]]
 name = "fun-telemetry-core"
@@ -4518,16 +4550,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
-name = "signal-hook-registry"
-version = "1.4.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
-dependencies = [
- "errno",
- "libc",
-]
-
-[[package]]
 name = "signature"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5048,7 +5070,6 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
- "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

@@ -1,0 +1,136 @@
+schema_version: rvelte.manifest.v1
+manifest_id: fun_backend.hosted_account_page.v1
+component_id: hosted_account_page
+owner: fun-backend
+scope: fun-backend/rvelte/HostedAccountPage
+status: draft
+source_kind: rvelte_source
+human_authored: false
+agent_generated: true
+migrated_from_svelte: false
+generated_fixture: false
+intent: Provide the Fling/rvelte SSR source contract for hosted account pages.
+summary: Hosted account SSR renders a sink-safe account shell while account authority stays in fun-backend service code.
+goals:
+- serve hosted account pages through Fling SSR
+- keep account authority in fun-backend
+- keep browser and JavaScript non-authoritative
+non_goals:
+- replace the existing Svelte hosted account frontend before parity
+- execute browser DOM or JavaScript component logic on the server
+provenance:
+  origin: fun_backend_fling_adapter
+  created_turn: pass_11_port_fun_backend
+  input_refs:
+  - fun-backend/frontend/src/App.svelte
+  - fling/crates/fling-rvelte-ssr/src/lib.rs
+prompt_records:
+- prompt_id: prompt_0001
+  prompt_class: project_internal_prompt
+  prompt_summary: Port fun-backend account hosting toward Fling and rvelte SSR.
+  prompt_sha256: pending_pass_11_redacted_prompt_hash
+  prompt_text_redacted: Create the Fling backend adapter and hosted account SSR route.
+  agent_tool: codex
+  timestamp_or_turn_id: pass_11_port_fun_backend
+  resulting_files:
+  - fun-backend/src/fling_adapter.rs
+  - fun-backend/rvelte/HostedAccountPage.rvt
+  - fun-backend/rvelte/HostedAccountPage.rvelte.yaml
+  validation_outcome: passed
+  prompt_effect: Adds source-matched hosted account SSR manifest and adapter contract.
+source_files:
+- file_id: hosted_account_page_source
+  path: rvelte/HostedAccountPage.rvt
+  canonical: true
+  sha256: pending_pass_11_hosted_account_source_hash
+- file_id: hosted_account_page_source_rvelte_workspace
+  path: ../fun-backend/rvelte/HostedAccountPage.rvt
+  canonical: false
+  sha256: pending_pass_11_hosted_account_source_hash
+generator:
+  name: fun-backend-fling
+  version: 0.0.1
+  mode: fling_rvelte_ssr
+review:
+  status: pending
+  reviewer: fun-backend
+  notes: Fling SSR parity route is available before Salvo removal.
+data_contracts:
+  data_manifest: []
+props:
+- name: notice
+  type_label: String
+  data_class: operational_non_identifying_data
+  required: true
+  purpose: Safe account-page status copy rendered through SSR escaping.
+events: []
+resources: []
+context:
+- name: principal
+  purpose: Optional authenticated principal class for route policy only.
+stores: []
+interactions: []
+states:
+- state_id: rendered
+  kind: lifecycle
+  owner: fling-rvelte-ssr
+controls: []
+event_routes: []
+side_effects: []
+security:
+  authority_owner: fun-backend
+  validation_rules:
+  - parse .rvt into typed AST
+  - render SSR from typed props only
+  - escape all text
+  secret_policy: raw credentials prohibited
+trust_boundaries:
+- boundary_id: hosted_account_notice
+  input: route-provided status copy
+  validator: fling-rvelte-ssr text escaping
+  fail_policy: reject_render
+data_classes:
+- operational_non_identifying_data
+redaction:
+  default_class: non_identifying
+  redact_fields:
+  - prompt_text_redacted
+unsafe_html_policy: prohibited
+external_resource_policy: bundled_only
+generation:
+  profile: fling_ssr
+  deterministic: true
+runtime_mode: fixture
+dom_commit_mode: not_applicable
+emitted_artifacts:
+- artifact_id: hosted_account_ssr_plan
+  path: fun-backend/src/fling_adapter.rs
+  kind: ssr_plan
+  canonical: true
+source_hashes:
+- path: rvelte/HostedAccountPage.rvt
+  sha256: pending_pass_11_hosted_account_source_hash
+validation:
+  outcome: passed
+  summary: Adapter tests render the Fling SSR projection and verify escaping.
+commands:
+- command_id: hosted_account_rvelte_check
+  command: cargo run -p rvelte-cli -- check ../fun-backend/rvelte/HostedAccountPage.rvt ../fun-backend/rvelte/HostedAccountPage.rvelte.yaml
+  outcome: passed
+golden_tests:
+- test_id: hosted_account_ssr_escape
+  status: pass
+  summary: Adapter test proves attacker-controlled notice text is escaped.
+browser_tests: []
+benchmarks: []
+handoff:
+  owner: fun-backend
+  notes: Use this manifest with the Fling adapter SSR route until hosted account parity allows Salvo frontend removal.
+known_limitations:
+- Existing Svelte hosted frontend remains served by Salvo until parity is complete.
+- The SSR plan is handwritten in the adapter until rvelte compiler SSR artifacts are generated.
+next_actions:
+- wire the Fling server driver route table to this adapter
+- replace handwritten SSR plan with generated rvelte SSR artifact
+- run full Salvo/Fling parity before removing Salvo
+blockers: []

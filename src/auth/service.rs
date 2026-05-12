@@ -72,7 +72,7 @@ pub async fn create_session_and_ticket(
     Ok((session_id, session_token, ticket))
 }
 
-pub(super) async fn request_ticket_inner(
+pub(crate) async fn request_ticket_inner(
     state: &AppState,
     client: &ClientIdentity,
     payload: TicketRequest,
@@ -279,7 +279,7 @@ async fn load_active_session(
     })
 }
 
-pub(super) async fn verify_ticket_inner(
+pub(crate) async fn verify_ticket_inner(
     state: &AppState,
     client: &ClientIdentity,
     ticket: &SecretString,
@@ -443,7 +443,7 @@ async fn load_ticket_capabilities(
     Ok(rows.into_iter().map(|row| row.capability).collect())
 }
 
-pub(super) async fn revoke_ticket_inner(
+pub(crate) async fn revoke_ticket_inner(
     state: &AppState,
     client: &ClientIdentity,
     ticket: SecretString,
@@ -551,7 +551,7 @@ pub(super) async fn revoke_ticket_inner(
     idempotency::complete_or_abandon(state, reservation.as_ref(), mutation).await
 }
 
-pub(super) async fn logout_inner(
+pub(crate) async fn logout_inner(
     state: &AppState,
     session_token: &SecretString,
     req: Option<&Request>,
@@ -626,9 +626,9 @@ pub(super) async fn logout_inner(
     idempotency::complete_or_abandon(state, reservation.as_ref(), mutation).await
 }
 
-pub(super) async fn authenticate_bearer(
+pub(crate) async fn authenticate_bearer(
     state: &AppState,
-    req: &mut Request,
+    mut req: Option<&mut Request>,
     token: &SecretString,
 ) -> Result<crate::model::AccountProfileSummary, BackendError> {
     if let Ok(session) = load_active_session(state, token).await {
@@ -636,23 +636,27 @@ pub(super) async fn authenticate_bearer(
             return Err(inactive_account_error(session.status));
         }
         let profile = load_profile_by_account_id(&state.pool, session.account_id).await?;
-        observe_authenticated_actor(
-            req,
-            &state.abuse_hasher,
-            profile.account_id,
-            profile.subject_id,
-            BackendAuthKind::Session.as_str(),
-        )?;
+        if let Some(req) = req.as_mut() {
+            observe_authenticated_actor(
+                req,
+                &state.abuse_hasher,
+                profile.account_id,
+                profile.subject_id,
+                BackendAuthKind::Session.as_str(),
+            )?;
+        }
         return Ok(profile.summary(true, None));
     }
     if let Some(ticket) = load_active_ticket(state, token, AuthAudience::FunBackend).await? {
-        observe_authenticated_actor(
-            req,
-            &state.abuse_hasher,
-            ticket.profile.account_id,
-            ticket.profile.subject_id,
-            BackendAuthKind::FunBackendTicket.as_str(),
-        )?;
+        if let Some(req) = req.as_mut() {
+            observe_authenticated_actor(
+                req,
+                &state.abuse_hasher,
+                ticket.profile.account_id,
+                ticket.profile.subject_id,
+                BackendAuthKind::FunBackendTicket.as_str(),
+            )?;
+        }
         return Ok(ticket.profile.summary(true, None));
     }
     Err(BackendError::unauthorized(
@@ -661,7 +665,7 @@ pub(super) async fn authenticate_bearer(
     ))
 }
 
-pub(super) async fn profile_capabilities_inner(
+pub(crate) async fn profile_capabilities_inner(
     state: &AppState,
     token: &SecretString,
     mut req: Option<&mut Request>,

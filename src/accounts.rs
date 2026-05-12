@@ -47,26 +47,26 @@ const VERIFICATION_TOKEN_TTL_MINUTES: i64 = 30;
 const VERIFICATION_RESEND_WINDOW_MINUTES: i64 = 5;
 
 #[derive(Deserialize)]
-struct AccountRequest {
-    email: String,
-    password: String,
-    display_name: Option<String>,
-    audience: Option<String>,
-    requested_capabilities: Option<Vec<String>>,
+pub(crate) struct AccountRequest {
+    pub(crate) email: String,
+    pub(crate) password: String,
+    pub(crate) display_name: Option<String>,
+    pub(crate) audience: Option<String>,
+    pub(crate) requested_capabilities: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
-struct VerifyEmailRequest {
-    token: String,
+pub(crate) struct VerifyEmailRequest {
+    pub(crate) token: String,
 }
 
 #[derive(Debug, Serialize)]
-struct RegistrationResponse {
-    status: &'static str,
-    message: &'static str,
-    verification_required: bool,
+pub(crate) struct RegistrationResponse {
+    pub(crate) status: &'static str,
+    pub(crate) message: &'static str,
+    pub(crate) verification_required: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    dev_only_verification_token: Option<String>,
+    pub(crate) dev_only_verification_token: Option<String>,
 }
 
 #[handler]
@@ -131,7 +131,7 @@ async fn parse_account_request(
     .await
 }
 
-async fn register_account_inner(
+pub(crate) async fn register_account_inner(
     state: &AppState,
     client: &ClientIdentity,
     payload: AccountRequest,
@@ -428,7 +428,7 @@ fn record_duplicate_registration(
     );
 }
 
-async fn login_account_inner(
+pub(crate) async fn login_account_inner(
     state: &AppState,
     client: &ClientIdentity,
     payload: AccountRequest,
@@ -577,7 +577,7 @@ async fn login_account_inner(
     })
 }
 
-async fn verify_email_inner(
+pub(crate) async fn verify_email_inner(
     state: &AppState,
     client: &ClientIdentity,
     payload: VerifyEmailRequest,

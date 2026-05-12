@@ -33,6 +33,14 @@ The backend is also the natural integration point for observer principal
 injection and hosted account UX. That keeps the observer analytical and keeps
 browser UI from becoming the source of security truth.
 
+The Fling port now has a concrete adapter surface in
+[`src/fling_adapter.rs`](src/fling_adapter.rs). It inventories the current Salvo
+routes, delegates account/session/admin authority back into `fun-backend`
+services, classifies password and crypto work as scheduler-visible blocking
+work, exposes observer principal injection helpers, and renders the hosted
+account shell through the Fling/rvelte SSR contract. Salvo remains present until
+full route parity and server-driver cutover are complete.
+
 ## Goals
 
 - Own account and customer authority for hosted flows.

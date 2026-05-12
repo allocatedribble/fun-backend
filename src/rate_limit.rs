@@ -331,6 +331,20 @@ impl ClientIdentity {
         }
     }
 
+    #[must_use]
+    pub(crate) fn from_fling_parts(
+        source_ip: IpAddr,
+        user_agent: Option<&str>,
+        request_id: Option<&str>,
+    ) -> Self {
+        Self {
+            source_ip,
+            trusted_proxy_chain: Vec::new(),
+            user_agent_hash: user_agent.map(|value| *blake3::hash(value.as_bytes()).as_bytes()),
+            request_id: request_id.and_then(sanitize_request_id),
+        }
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn synthetic(source_ip: IpAddr) -> Self {

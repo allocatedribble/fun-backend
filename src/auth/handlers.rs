@@ -112,7 +112,7 @@ pub async fn profile_me(depot: &Depot, req: &mut Request, res: &mut Response) {
     let result = async {
         let state = state_from_depot(depot)?;
         let token = bearer_token(req)?;
-        authenticate_bearer(state, req, &token).await
+        authenticate_bearer(state, Some(req), &token).await
     }
     .await;
     render_result(res, result);

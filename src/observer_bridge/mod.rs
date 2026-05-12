@@ -582,7 +582,7 @@ async fn bridge_auth_for_capability(
     Ok(auth_context_from_actor(&actor))
 }
 
-fn auth_context_from_actor(actor: &AuthorizedBackendActor) -> AuthContext {
+pub(crate) fn auth_context_from_actor(actor: &AuthorizedBackendActor) -> AuthContext {
     AuthContext {
         principal: Principal {
             subject: actor.subject_id.to_string(),

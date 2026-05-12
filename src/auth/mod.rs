@@ -19,8 +19,8 @@
 //!   `super::service::*` to reach the inner orchestration helpers.
 
 mod handlers;
-mod service;
-mod types;
+pub(crate) mod service;
+pub(crate) mod types;
 
 pub use handlers::{
     logout, profile_capabilities, profile_me, request_ticket, revoke_ticket, verify_ticket,

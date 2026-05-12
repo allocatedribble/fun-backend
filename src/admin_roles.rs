@@ -22,16 +22,16 @@ use crate::{
 };
 
 #[derive(Debug, Deserialize)]
-struct RoleGrantRequest {
-    role: String,
+pub(crate) struct RoleGrantRequest {
+    pub(crate) role: String,
 }
 
 #[derive(Debug, Serialize)]
-struct RoleMutationResponse {
-    subject_id: Uuid,
-    role: &'static str,
-    changed: bool,
-    tickets_revoked: u64,
+pub(crate) struct RoleMutationResponse {
+    pub(crate) subject_id: Uuid,
+    pub(crate) role: &'static str,
+    pub(crate) changed: bool,
+    pub(crate) tickets_revoked: u64,
 }
 
 struct RoleAuditInput {
@@ -117,7 +117,7 @@ pub async fn revoke_user_role(depot: &Depot, req: &mut Request, res: &mut Respon
     render_result(res, result);
 }
 
-async fn grant_user_role_inner(
+pub(crate) async fn grant_user_role_inner(
     state: &AppState,
     actor: &AuthorizedBackendActor,
     subject_id: Uuid,
@@ -153,7 +153,7 @@ async fn grant_user_role_inner(
     })
 }
 
-async fn revoke_user_role_inner(
+pub(crate) async fn revoke_user_role_inner(
     state: &AppState,
     actor: &AuthorizedBackendActor,
     subject_id: Uuid,

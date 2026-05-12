@@ -507,30 +507,15 @@ pub async fn require_backend_actor(
     req: &mut Request,
 ) -> Result<AuthorizedBackendActor, BackendError> {
     let token = bearer_token(req)?;
-    if let Some(actor) = load_backend_actor_from_session(state, &token).await? {
-        observe_authenticated_actor(
-            req,
-            &state.abuse_hasher,
-            actor.account_id,
-            actor.subject_id,
-            actor.auth_kind.as_str(),
-        )?;
-        return Ok(actor);
-    }
-    if let Some(actor) = load_backend_actor_from_ticket(state, &token).await? {
-        observe_authenticated_actor(
-            req,
-            &state.abuse_hasher,
-            actor.account_id,
-            actor.subject_id,
-            actor.auth_kind.as_str(),
-        )?;
-        return Ok(actor);
-    }
-    Err(BackendError::unauthorized(
-        "session_required",
-        "A valid bearer session or fun_backend ticket is required.",
-    ))
+    let actor = authenticate_backend_bearer(state, &token).await?;
+    observe_authenticated_actor(
+        req,
+        &state.abuse_hasher,
+        actor.account_id,
+        actor.subject_id,
+        actor.auth_kind.as_str(),
+    )?;
+    Ok(actor)
 }
 
 pub async fn require_backend_capability(
@@ -549,6 +534,43 @@ pub async fn require_backend_capability(
         return Ok(actor);
     }
     audit_denied_backend_capability(state, req, &actor, capability).await?;
+    Err(BackendError::forbidden(
+        "capability_denied",
+        "Requested capability is not authorized.",
+    ))
+}
+
+pub async fn authenticate_backend_bearer(
+    state: &AppState,
+    token: &SecretString,
+) -> Result<AuthorizedBackendActor, BackendError> {
+    if let Some(actor) = load_backend_actor_from_session(state, token).await? {
+        return Ok(actor);
+    }
+    if let Some(actor) = load_backend_actor_from_ticket(state, token).await? {
+        return Ok(actor);
+    }
+    Err(BackendError::unauthorized(
+        "session_required",
+        "A valid bearer session or fun_backend ticket is required.",
+    ))
+}
+
+pub async fn require_backend_capability_for_token(
+    state: &AppState,
+    token: &SecretString,
+    capability: AuthCapability,
+) -> Result<AuthorizedBackendActor, BackendError> {
+    if !capability_allowed_for_audience(AuthAudience::FunBackend, capability) {
+        return Err(BackendError::forbidden(
+            "capability_denied",
+            "Capability is not valid for backend administration.",
+        ));
+    }
+    let actor = authenticate_backend_bearer(state, token).await?;
+    if actor.capabilities.contains(&capability) {
+        return Ok(actor);
+    }
     Err(BackendError::forbidden(
         "capability_denied",
         "Requested capability is not authorized.",

@@ -13,35 +13,35 @@ pub fn state_from_depot(depot: &Depot) -> Result<&AppState, BackendError> {
 }
 
 #[derive(Debug, Serialize)]
-struct HealthLiveResponse {
-    status: &'static str,
-    service: &'static str,
-    uptime_ms: u128,
+pub(crate) struct HealthLiveResponse {
+    pub(crate) status: &'static str,
+    pub(crate) service: &'static str,
+    pub(crate) uptime_ms: u128,
 }
 
 #[derive(Debug, Serialize)]
-struct HealthReadyResponse {
-    status: &'static str,
-    service: &'static str,
-    database: &'static str,
-    migration_version: Option<i64>,
-    expected_migration_version: i64,
-    migrations_applied: bool,
-    crypto_config: &'static str,
-    rate_limiter: &'static str,
-    pool: PoolHealthResponse,
-    uptime_ms: u128,
+pub(crate) struct HealthReadyResponse {
+    pub(crate) status: &'static str,
+    pub(crate) service: &'static str,
+    pub(crate) database: &'static str,
+    pub(crate) migration_version: Option<i64>,
+    pub(crate) expected_migration_version: i64,
+    pub(crate) migrations_applied: bool,
+    pub(crate) crypto_config: &'static str,
+    pub(crate) rate_limiter: &'static str,
+    pub(crate) pool: PoolHealthResponse,
+    pub(crate) uptime_ms: u128,
 }
 
 #[derive(Debug, Serialize)]
-struct PoolHealthResponse {
-    max_connections: u32,
-    min_connections: u32,
-    size: u32,
-    active: u32,
-    idle: u32,
-    acquire_latency_ms: u64,
-    acquire_timeout_count: u64,
+pub(crate) struct PoolHealthResponse {
+    pub(crate) max_connections: u32,
+    pub(crate) min_connections: u32,
+    pub(crate) size: u32,
+    pub(crate) active: u32,
+    pub(crate) idle: u32,
+    pub(crate) acquire_latency_ms: u64,
+    pub(crate) acquire_timeout_count: u64,
 }
 
 #[handler]
@@ -92,7 +92,7 @@ pub async fn metrics(depot: &Depot, res: &mut Response) {
     }
 }
 
-fn live_response(uptime_ms: u128) -> HealthLiveResponse {
+pub(crate) fn live_response(uptime_ms: u128) -> HealthLiveResponse {
     HealthLiveResponse {
         status: "live",
         service: "fun-backend",
@@ -100,7 +100,7 @@ fn live_response(uptime_ms: u128) -> HealthLiveResponse {
     }
 }
 
-async fn ready_response(state: &AppState) -> Result<HealthReadyResponse, BackendError> {
+pub(crate) async fn ready_response(state: &AppState) -> Result<HealthReadyResponse, BackendError> {
     let database = db::readiness(&state.pool, state.config.db_pool, &state.db_pool_metrics).await?;
     let pool = pool_health_response(state);
     let rate_limiter = if state.config.rate_limiter.backend() == RateLimiterBackend::Postgres {
@@ -147,7 +147,7 @@ fn pool_health_response(state: &AppState) -> PoolHealthResponse {
     }
 }
 
-fn metrics_text(state: &AppState) -> String {
+pub(crate) fn metrics_text(state: &AppState) -> String {
     let pool = state
         .db_pool_metrics
         .snapshot(&state.pool, state.config.db_pool);

@@ -1,0 +1,18 @@
+<script lang="rust">
+#[prop]
+pub notice: String;
+</script>
+
+<template>
+  <main class="hosted-account">
+    <h1>Fun Account</h1>
+    <p>{notice}</p>
+  </main>
+</template>
+
+<style scoped>
+.hosted-account {
+  display: grid;
+  gap: 12px;
+}
+</style>
